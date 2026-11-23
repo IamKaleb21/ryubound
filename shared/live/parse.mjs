@@ -479,6 +479,18 @@ function findGen3Party(read, T, state, hint = null, base = null) {
     const r = pk3Run(b, 0, T, state);
     return !r.torn && r.n === n;
   };
+  // A team found by the search, not at the base game's address: while the game loads a save – the base game's count
+  // still 0 – a lone copy of a Pokémon with a byte from 1 to 6 in front of it passes for a team (Unbound keeps one of the
+  // party in a buffer: a team of one, Rillaboom, read for the whole session – the real six at FireRed's gPlayerParty
+  // never came in; the board saw no catches, no deaths, partners "in the box"). Every few seconds the base game's
+  // address is looked at again, and once it holds a whole team it is the team (Complete FireRed Upgrade keeps it there).
+  if (state.party3 && base?.party && base.count && state.party3 !== base.party && Date.now() - (state.baseCheck3 || 0) >= 3000) {
+    state.baseCheck3 = Date.now();
+    if (okBase(base.count, base.party)) {
+      Object.assign(state, { count3: base.count, enemy3: base.enemy || base.party + team });
+      return (state.party3 = base.party);
+    }
+  }
   if (state.party3) {
     if (state.count3 === null) {
       // (a static array: kept unless it holds no team any more – a torn read is read again by readGen3)
