@@ -292,6 +292,7 @@ export function locateCtrParty(entry, mem, state, { team = null } = {}) {
 // made after Continue). Nothing makes the game keep them there, though: the game data holds the party object's address
 // at a fixed place (partyAddrs[].root, per update like the party address) and souldew follows the pointers like the game
 // does – the team is read wherever the game builds it, and the diagnostics say when that isn't the fixed address.
+// Only in the updates whose root was checked live (1.0 – the cartridge without an update).
 const HEAP = { 6: [0x08000000, 0x10000000], 7: [0x30000000, 0x38000000] };
 const CHAIN_PARTY = 0x1c; // 6 pointers + the count
 const CHAIN_MON = 0x10; // vtable, box data, party stats, …
@@ -310,13 +311,14 @@ function mergeRegions(list) {
 }
 
 /**
- * The roots to follow: the update the game runs (runningVersion) when its root is known – otherwise every known one, the
- * one whose pointers lead to a party object is taken.
+ * The roots to follow: only the one checked live for the update the game runs (runningVersion – the built-in player
+ * knows it). An update not known, or one whose root wasn't checked: none – the fixed address is read. (Another update's
+ * game data could point at another party object at that place – an opponent's, a daycare's – a plausible team that
+ * isn't the player's.)
  */
 function chainRoots(entry, version) {
-  const all = (entry?.partyAddrs || []).filter((a) => a.root);
-  const mine = version ? all.filter((a) => a.version === version || !a.version) : [];
-  return (mine.length ? mine : all).map((a) => ({ root: hex(a.root), a }));
+  if (!version) return [];
+  return (entry?.partyAddrs || []).filter((a) => a.root && (a.rootVersion || a.version) === version).map((a) => ({ root: hex(a.root), a }));
 }
 
 /** The party object one root points at, as far as the memory read so far allows – or null when it is none. */
@@ -361,9 +363,9 @@ function chainAt(entry, read, root, need) {
 }
 
 /**
- * Follow a 3DS game's party pointers as far as the memory read so far allows (`version`: the update it runs, if
- * known). → { chain: null (no root for this game or version, or none leads to a party object – the fixed address is
- * read then) | { party: address of the party object, count, slots: [{ pk, stats, box, st }] (those read), full: every
+ * Follow a 3DS game's party pointers as far as the memory read so far allows (`version`: the update it runs –
+ * runningVersion). → { chain: null (no root checked for this update, or it leads to no party object – the fixed address
+ * is read then) | { party: address of the party object, count, slots: [{ pk, stats, box, st }] (those read), full: every
  * slot of the count read, a: the partyAddrs entry }, need: the regions to watch for the next step }.
  */
 export function ctrChain(entry, read, version = null) {
@@ -373,7 +375,7 @@ export function ctrChain(entry, read, version = null) {
     need.push({ addr: root, len: 4, name: 'partyRoot' });
     const tried = [];
     const ch = chainAt(entry, read, root, tried);
-    // (all read but slot 0 is no Pokémon: not the party object – another update's game data; the next root)
+    // (all read but slot 0 is no Pokémon: not the party object)
     if (ch?.full && ch.count && !pk6Mon(slotRaw(ch.slots[0]), entry.gen)) continue;
     if (ch) {
       chain = { ...ch, a };
@@ -745,7 +747,7 @@ export function readGen67Battle(entry, read, party = null, state = {}) {
  * before the first Pokémon; 'unread' – no memory there), and the zone.
  * Nothing about the Pokémon itself.
  */
-export function probeGen67(entry, read) {
+export function probeGen67(entry, read, version = null) {
   const addrs = (entry?.partyAddrs || []).map((a) => {
     const region = read(hex(a.addr ?? a), PARTY_BYTES);
     if (!region || region.length < PARTY_BYTES) return { version: a.version || null, slot0: 'unread' };
@@ -756,7 +758,7 @@ export function probeGen67(entry, read) {
   });
   const z = entry?.zoneAddr ? read(hex(entry.zoneAddr), 2) : null;
   // how far the party's pointers could be followed – the party object's address, the count, the update
-  const ch = (entry?.partyAddrs || []).some((a) => a.root) ? ctrChain(entry, read).chain : undefined;
+  const ch = (entry?.partyAddrs || []).some((a) => a.root) ? ctrChain(entry, read, version).chain : undefined;
   const chain = ch === undefined ? {} : { chain: ch ? { party: `0x${ch.party.toString(16).toUpperCase()}`, count: ch.count, full: ch.full, version: ch.a.version || null } : null };
   return { addrs, zone: z && z.length >= 2 ? u16(z, 0) : null, ...chain };
 }
