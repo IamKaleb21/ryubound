@@ -2513,7 +2513,7 @@ export function readLiveBattle(entry, read, T, state = {}, party = null) {
   try {
     if (entry.gen <= 2) return withCatchRates(holdEnemy(state, entry.battleEnemy && entry.inBattle ? battleGB(entry, read, T, state, party) : null), entry, T);
     if (entry.gen === 3) return withCatchRates(holdEnemy(state, entry.enemyPartyAddr && entry.inBattle ? battleGen3(entry, read, T, state) : null), entry, T);
-    if (entry.gen >= 6) return withCatchRates(readGen67Battle(entry, read, party), entry, T);
+    if (entry.gen >= 6) return withCatchRates(readGen67Battle(entry, read, party, state), entry, T);
     return withCatchRates(battleDS(entry, read, T, state, party), entry, T);
   } catch {
     return null;
