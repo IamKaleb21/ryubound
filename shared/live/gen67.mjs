@@ -283,6 +283,129 @@ export function locateCtrParty(entry, mem, state, { team = null } = {}) {
   return state.g67Search;
 }
 
+// ---- the party through the game's own pointers ----------------------------------------------------------------------
+// The 3DS games don't keep the team in one block (checked live in Y 1.0, Omega Ruby 1.0, Sun 1.0 and Ultra Moon 1.0, US
+// cartridges): the party object is { 6 pointers, u32 count }, each pointer to a Pokémon object { vtable, → its 232 box
+// bytes, → its 28 bytes of party stats, → … }, every piece a heap block of its own. In a new game they lie one after
+// another – the slots 0x1E4 apart from the party address in addresses.json – and in Sun 1.0 they lay there after Continue
+// on a save, a soft reset and a loaded state too (checked while looking into #79/#81: the fixed address followed a catch
+// made after Continue). Nothing makes the game keep them there, though: the game data holds the party object's address
+// at a fixed place (partyAddrs[].root, per update like the party address) and souldew follows the pointers like the game
+// does – the team is read wherever the game builds it, and the diagnostics say when that isn't the fixed address.
+const HEAP = { 6: [0x08000000, 0x10000000], 7: [0x30000000, 0x38000000] };
+const CHAIN_PARTY = 0x1c; // 6 pointers + the count
+const CHAIN_MON = 0x10; // vtable, box data, party stats, …
+const CHAIN_GAP = 0x400; // regions closer than this are read as one
+
+/** Regions to read (sorted, near ones merged into one, each at most 64 KB). */
+function mergeRegions(list) {
+  const out = [];
+  for (const r of [...list].sort((a, b) => a.addr - b.addr)) {
+    const last = out.at(-1);
+    const end = Math.max(last ? last.addr + last.len : 0, r.addr + r.len);
+    if (last && r.addr <= last.addr + last.len + CHAIN_GAP && end - last.addr <= 0x10000) last.len = end - last.addr;
+    else out.push({ ...r });
+  }
+  return out;
+}
+
+/**
+ * The roots to follow: the update the game runs (runningVersion) when its root is known – otherwise every known one, the
+ * one whose pointers lead to a party object is taken.
+ */
+function chainRoots(entry, version) {
+  const all = (entry?.partyAddrs || []).filter((a) => a.root);
+  const mine = version ? all.filter((a) => a.version === version || !a.version) : [];
+  return (mine.length ? mine : all).map((a) => ({ root: hex(a.root), a }));
+}
+
+/** The party object one root points at, as far as the memory read so far allows – or null when it is none. */
+function chainAt(entry, read, root, need) {
+  const [lo, hi] = HEAP[entry.gen] || [1, 0];
+  const inHeap = (a) => a >= lo && a < hi && !(a & 3);
+  const rb = read(root, 4);
+  if (!rb) return undefined; // (not read yet)
+  const party = u32(rb, 0);
+  if (!inHeap(party)) return null; // (the title screen, or no party object there – another update's game data)
+  need.push({ addr: party, len: CHAIN_PARTY, name: 'party' });
+  const pb = read(party, CHAIN_PARTY);
+  if (!pb) return { party, count: null, slots: [], full: false };
+  const ptrs = [0, 1, 2, 3, 4, 5].map((i) => u32(pb, i * 4));
+  const count = u32(pb, 0x18);
+  if (count > 6 || !ptrs.every(inHeap)) return null;
+  const slots = [];
+  let full = true;
+  let vtable = null;
+  // (the slot after the count too – a catch fills it)
+  for (let i = 0; i < Math.min(6, count + 1); i++) {
+    need.push({ addr: ptrs[i], len: CHAIN_MON, name: 'party' });
+    const ob = read(ptrs[i], CHAIN_MON);
+    if (!ob) {
+      if (i < count) full = false;
+      continue;
+    }
+    const pk = u32(ob, 4);
+    const stats = u32(ob, 8);
+    // every Pokémon object of the same kind (one vtable), its pieces on the heap – else this is no party object
+    if (vtable !== null && u32(ob, 0) !== vtable) return null;
+    vtable = u32(ob, 0);
+    if (!inHeap(pk) || !inHeap(stats)) return null;
+    need.push({ addr: pk, len: BOX_SIZE, name: 'party' }, { addr: stats, len: STATS_SIZE, name: 'party' });
+    if (i >= count) continue;
+    const box = read(pk, BOX_SIZE);
+    const st = read(stats, STATS_SIZE);
+    if (!box || !st) full = false;
+    else slots.push({ pk, stats, box, st });
+  }
+  return { party, count, slots, full };
+}
+
+/**
+ * Follow a 3DS game's party pointers as far as the memory read so far allows (`version`: the update it runs, if
+ * known). → { chain: null (no root for this game or version, or none leads to a party object – the fixed address is
+ * read then) | { party: address of the party object, count, slots: [{ pk, stats, box, st }] (those read), full: every
+ * slot of the count read, a: the partyAddrs entry }, need: the regions to watch for the next step }.
+ */
+export function ctrChain(entry, read, version = null) {
+  const need = [];
+  let chain = null;
+  for (const { root, a } of chainRoots(entry, version)) {
+    need.push({ addr: root, len: 4, name: 'partyRoot' });
+    const tried = [];
+    const ch = chainAt(entry, read, root, tried);
+    // (all read but slot 0 is no Pokémon: not the party object – another update's game data; the next root)
+    if (ch?.full && ch.count && !pk6Mon(slotRaw(ch.slots[0]), entry.gen)) continue;
+    if (ch) {
+      chain = { ...ch, a };
+      need.push(...tried);
+      break;
+    }
+  }
+  return { chain, need: mergeRegions(need) };
+}
+
+/** The memory the next poll needs to follow the party's pointers (the play view watches it – key 'party7'). */
+export function ctrChainRegions(entry, read, version = null) {
+  return ctrChain(entry, read, version).need;
+}
+
+const slotRaw = (sl) => {
+  const out = new Uint8Array(BOX_SIZE + STATS_SIZE);
+  out.set(sl.box, 0);
+  out.set(sl.st, BOX_SIZE);
+  return out;
+};
+
+/** The party read through the pointers, in the 6-slot layout partyFromRegion reads (the slots after the count empty). */
+function chainRegion(ch) {
+  const region = new Uint8Array(PARTY_BYTES);
+  ch.slots.forEach((s, i) => {
+    region.set(s.box, i * SLOT_STRIDE);
+    region.set(s.st, i * SLOT_STRIDE + STATS_OFFSET);
+  });
+  return region;
+}
+
 const popcount = (n) => n.toString(2).replace(/0/g, '').length;
 
 /**
@@ -322,6 +445,32 @@ function regionSig(b) {
  * @returns {{party, badges?, version}|null}
  */
 export function readGen67(entry, read, state = {}) {
+  // the game's own pointers lead to its party – wherever it lies; the fixed address only while they can't be followed
+  // (not read yet, no root known for this update, not a party object there)
+  const { chain: ch } = ctrChain(entry, read, state.ctrVersion);
+  if (ch?.full) {
+    const pk0 = ch.slots[0]?.pk ?? null;
+    // (diagnostics: once per party object – when it doesn't lie where the fixed address reads)
+    if (pk0 != null && state.g67Chain !== ch.party) {
+      const fixed = pk0 === hex(ch.a.addr);
+      if (state.g67Chain !== undefined || !fixed) (state.g67Log ||= []).push({ from: state.g67Chain === undefined ? 'fixed' : 'chain', to: 'chain', why: 'pointer', at: `0x${pk0.toString(16).toUpperCase()}`, fixed, version: ch.a.version || null });
+      state.g67Chain = ch.party;
+    }
+    // (the update whose game data led there – the cheats look for the bag at that update's address first)
+    state.g67 = entry.partyAddrs.indexOf(ch.a);
+    if (!ch.count) return null;
+    const bad = (state.g67ChainBad ||= {});
+    const party = partyFromRegion(chainRegion(ch), entry.gen, bad);
+    if (party) {
+      // fewer than the count says (and no Bad Egg skipped): a slot the game is rewriting – no party this poll
+      if (party.length < ch.count && !Object.values(bad).some((b) => b.n >= BAD_EGG_READS)) return null;
+      return confirmed(entry, read, state, party, ch.a);
+    }
+    // (slot 0 no Pokémon: not what this root should lead to – the fixed address below)
+  }
+  // once the pointers led to the party in this session, a poll they don't (a slot being rewritten, a reset to the title
+  // screen) reads nothing – the fixed address may hold an old copy, which would take a catch away for a moment
+  if (state.g67Chain !== undefined) return null;
   // (a party object found by locateCtrParty is read next to the known addresses)
   const addrs = [...(entry.partyAddrs || []), ...(state.g67Extra || [])];
   if (!addrs.length) return null;
@@ -369,8 +518,12 @@ export function readGen67(entry, read, state = {}) {
     state.g67Shrink = null;
   }
   state.g67 = pick.i;
-  const { party, a } = pick;
-  // fewer Pokémon than last time: only once a second read agrees (a slot the game is rewriting ends the party early)
+  return confirmed(entry, read, state, pick.party, pick.a);
+}
+
+/** The party read → the result, once it can be trusted: fewer Pokémon than last time only once a second read agrees. */
+function confirmed(entry, read, state, party, a) {
+  // (a slot the game is rewriting ends the party early)
   const sig = party.map((m) => m.key).join();
   if (state.g67Len && party.length < state.g67Len && state.g67Shrink !== sig) {
     state.g67Shrink = sig;
@@ -378,8 +531,8 @@ export function readGen67(entry, read, state = {}) {
   }
   state.g67Shrink = null;
   state.g67Len = party.length;
-  const res = { party, version: a.version || null };
-  if (a.badges) {
+  const res = { party, version: a?.version || null };
+  if (a?.badges) {
     const b = read(hex(a.badges), 1);
     if (b) res.badges = popcount(b[0]);
   }
@@ -602,5 +755,8 @@ export function probeGen67(entry, read) {
     return { version: a.version || null, slot0: pk6Mon(raw, entry.gen) ? 'ok' : 'invalid' };
   });
   const z = entry?.zoneAddr ? read(hex(entry.zoneAddr), 2) : null;
-  return { addrs, zone: z && z.length >= 2 ? u16(z, 0) : null };
+  // how far the party's pointers could be followed – the party object's address, the count, the update
+  const ch = (entry?.partyAddrs || []).some((a) => a.root) ? ctrChain(entry, read).chain : undefined;
+  const chain = ch === undefined ? {} : { chain: ch ? { party: `0x${ch.party.toString(16).toUpperCase()}`, count: ch.count, full: ch.full, version: ch.a.version || null } : null };
+  return { addrs, zone: z && z.length >= 2 ? u16(z, 0) : null, ...chain };
 }
