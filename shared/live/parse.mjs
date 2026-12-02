@@ -76,6 +76,16 @@ export function regionsFor(entry) {
   if (entry.gen >= 6) {
     // every update's party address, and its badge byte (Gen 6)
     const badges = (entry.partyAddrs || []).filter((a) => a.badges).map((a) => ({ addr: hex(a.badges), len: 1, name: 'badges' }));
+    // the save data's zone where it is known (Omega Ruby/Alpha Sapphire 1.0: location.mjs readCtr) – in one region with
+    // its update's badge byte (0x3623 bytes in all): the 3DS player watches 16 regions at most, and the bag and party
+    // searches count on the game's own taking no more than before
+    for (const a of entry.partyAddrs || []) {
+      if (!a.zoneSave || !a.badges) continue;
+      const r = badges.find((x) => x.addr === hex(a.badges));
+      const lo = Math.min(r.addr, hex(a.zoneSave));
+      const hi = Math.max(r.addr + r.len, hex(a.zoneSave) + 2);
+      if (hi - lo <= 0x4000) Object.assign(r, { addr: lo, len: hi - lo });
+    }
     const zone = entry.zoneAddr ? [{ addr: hex(entry.zoneAddr), len: 2, name: 'zone' }] : [];
     return [...regions67(entry).map((r) => ({ ...r, name: 'party' })), ...badges, ...battleRegions(entry), ...zone];
   }
