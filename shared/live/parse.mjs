@@ -2054,7 +2054,7 @@ function battleDS(entry, read, T, state, party) {
     note(state, 'overworld', flag);
     if (state.candidates?.length) retireCopies(read, size, entry.gen, T, state);
     state.battle = null;
-    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = null;
+    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = null;
     state.scan = null;
     state.candidates = null;
     return null;
@@ -2165,7 +2165,7 @@ function battleDS(entry, read, T, state, party) {
     if (flag === null && state.battle) retireCopies(read, size, entry.gen, T, state); // battle ended (no flag)
     state.battleStartSig = undefined;
     state.battle = null;
-    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = null;
+    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = null;
     return null;
   }
   // The active opponent: first one still standing (trainers send them in order). Gen 5: the copies keep the HP the
@@ -2208,9 +2208,14 @@ function battleDS(entry, read, T, state, party) {
     // (a Pokémon that grew a level in this battle: its struct has the new max HP, the save party the old one until the end)
     if (i >= 0 && hps.has(party[i].pid)) active = { index: i, hp: Math.min(hps.get(party[i].pid), party[i].maxHp), maxHp: party[i].maxHp, status: active?.status ?? party[i].status };
   }
+  // (Gen 5: a Pokémon with Illusion – Zorua, Zoroark, any with it in a randomized game – looks like another of its side
+  // until a hit breaks it: the panel shows what the game shows, its real self only in `real` – illusion5)
+  const as = structs ? illusion5(state, enemy.mons, foe, hpOf) : null;
+  const look = as ? { species: as.species, shiny: as.shiny, ...(as.form ? { form: as.form } : {}), real: { species: foe.species, ...(foe.form ? { form: foe.form } : {}) } }
+    : { species: foe.species, shiny: foe.shiny, moves: foe.moves, ...(foe.form ? { form: foe.form } : {}) };
   state.battle = {
     kind: enemy.mons.length > 1 || foe.key.split('-')[1] !== tid ? 'trainer' : 'wild',
-    enemy: { species: foe.species, level: foe.level, hp: foeHp ?? foe.hp, maxHp: foe.maxHp, shiny: foe.shiny, moves: foe.moves, ...(foe.form ? { form: foe.form } : {}), ...(structs ? foeStatus5(structs.get(foe.pid)) : foeStatusDS(entry, read, state, foe)) },
+    enemy: { ...look, level: foe.level, hp: foeHp ?? foe.hp, maxHp: foe.maxHp, ...(structs ? foeStatus5(structs.get(foe.pid)) : foeStatusDS(entry, read, state, foe)) },
     active,
     // the battle's own party copy: HP and status conditions as they are now (the save party gets them at the end)
     party: live && live.map((m) => ({ pid: m.pid, hp: m.hp, maxHp: m.maxHp, status: m.status })),
@@ -2454,6 +2459,7 @@ function gen5Foe(read, state, mons, hpOf, structs) {
   const { o, orders } = gen5Orders(read, state, 'g5foeOrder', mons, structs);
   if (!orders.length) return o?.last ?? null;
   const moved = orders.find((x) => x.some((i, k) => i !== k));
+  o.order = moved || orders[0]; // (the side's battle order now – illusion5)
   let out = moved ? moved[0] : 0;
   if (hpOf(mons[out]) === 0) {
     const up = mons.map((m, i) => i).filter((i) => hpOf(mons[i]) > 0);
@@ -2461,6 +2467,38 @@ function gen5Foe(read, state, mons, hpOf, structs) {
   }
   o.last = out;
   return out;
+}
+
+/**
+ * Gen 5: the Pokémon an opponent with the ability Illusion (149) looks like, or null. The game disguises it as it is sent
+ * out – as the last Pokémon of its side, in the battle's order, that can still fight (not itself; none: no disguise) –
+ * and the disguise breaks once a move hits it. So it is worked out when that Pokémon comes out (kept in state.g5ill
+ * while it stays) and dropped for good once its HP falls below what it came out with (a hit – damage over time breaks it
+ * here too, a little early). A wild Pokémon has no side to copy (one Pokémon): never disguised here. #83 (Black 2: the
+ * panel showed Zoroark while the game still showed the disguise).
+ */
+const ILLUSION = 149;
+function illusion5(state, mons, foe, hpOf) {
+  if (foe.summary?.ability !== ILLUSION || mons.length < 2) {
+    state.g5ill = null;
+    return null;
+  }
+  if (state.g5ill?.pid !== foe.pid) {
+    const order = state.g5foeOrder?.order?.length === mons.length ? state.g5foeOrder.order : mons.map((m, i) => i);
+    let as = null;
+    for (let k = order.length - 1; k >= 0 && !as; k--) {
+      const m = mons[order[k]];
+      if (m && m.pid !== foe.pid && !m.isEgg && hpOf(m) > 0) as = m;
+    }
+    state.g5ill = { pid: foe.pid, hp: hpOf(foe), as, broken: false };
+  }
+  const s = state.g5ill;
+  if (!s.as || s.broken) return null;
+  if (hpOf(foe) < s.hp) {
+    s.broken = true;
+    return null;
+  }
+  return s.as;
 }
 
 /** The battle from the battle structs; `live` is the battle's party copy (HP of the mons that aren't out). */
