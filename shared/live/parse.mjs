@@ -1912,12 +1912,17 @@ const noBalls3 = (f) => !!(f & (0x80 | 0x200 | 0x10)) || ((f & 0x8000) !== 0 && 
  * copies found are re-read directly in between.
  */
 const SCAN_STEP = 0x100000;
-function scanStep(read, size, gen, T, state) {
-  const sc = state.scan || (state.scan = { off: 0, hits: [] });
+function scanStep(read, size, gen, T, state, code = null) {
+  const sc = state.scan || (state.scan = { off: 0, hits: [], code: [] });
   const ram = read(0x02000000 + sc.off, Math.min(SCAN_STEP + 8 + size, 0x400000 - sc.off)); // overlap: structs on the seam
   if (ram) for (const a of scanPartyCore(ram, size, gen, T, { limit: 16 })) sc.hits.push(a + sc.off);
+  // (Black/White, Black 2/White 2 in another language: where the battle code sits – battleCode5, on the same reads)
+  if (ram && code && !state.g5codeAt) for (const a of findBytes(ram, code.bytes)) sc.code.push(0x02000000 + sc.off + a);
   sc.off += SCAN_STEP;
   if (sc.off < 0x400000) return;
+  // the battle code found once in all of RAM (the battle runs): from now on that address says whether one does
+  const at = [...new Set(sc.code || [])];
+  if (code && at.length === 1) state.g5codeAt = at[0];
   // a copy the game was writing while the scan passed it doesn't look like one: keep the ones still held (below)
   const keep = [...(state.heldCopies?.keys() || [])];
   state.candidates = [...new Set([...sc.hits, ...keep])].slice(0, 24);
@@ -1927,7 +1932,68 @@ function scanStep(read, size, gen, T, state) {
 /** Odd battle-flag reads in a row (Gen 5) after a battle value before the battle counts as over. */
 const OTHER_STREAK = 3;
 
+/**
+ * Black/White and Black 2/White 2: the "battle flag" of the English games (addresses.json inBattle, 0x2100 in battle)
+ * is a word of the battle's own code – the game loads its battle overlay (Black/White overlay 93, Black 2/White 2
+ * overlay 167) over the field's overlay for each battle, and the field's code comes back when it ends. The other
+ * languages (scanOnly) load it elsewhere, so the English address says nothing there, and the heap copies alone ended
+ * every battle after 90 s (their HP never changes in Gen 5) – the "not caught" question came in the middle of the fight
+ * (#87, forum). So the reader looks for these bytes of that code (Thumb, without any address in them; the English flag
+ * word is the one at `flag`) on the reads of the heap search, and once they stand at exactly one place in RAM, that
+ * place is the flag: those bytes there – battle; anything else – none (with the English flag's few odd reads in a row).
+ * Checked against the overlays and ARM9 code of the four US/EU ROMs: in each, the bytes occur once – in that overlay,
+ * at the English flag (Black 0x021D0798, White 0x021D07B8, Black 2 0x021B5138, White 2 0x021B5178) – and in the RAM
+ * of White only during its battles (both rival battles, a wild battle), never in the house, town, lab or on Route 1.
+ * The other languages' overlays haven't been checked (no such ROMs here): where these bytes aren't found, the reader
+ * stays with the heap copies as before.
+ */
+const BATTLE_CODE5 = {
+  bw: { bytes: Uint8Array.from([0x00, 0x21, 0x21, 0x54, 0x92, 0x30, 0x21, 0x54, 0x01, 0x20, 0x28, 0x60, 0x75, 0x4e, 0x70, 0x1e]), flag: 0 },
+  b2w2: { bytes: Uint8Array.from([0x30, 0x1c, 0xfc, 0x30, 0x03, 0x60, 0x20, 0x1f, 0x32, 0x50, 0x10, 0x1c, 0x00, 0x21, 0x03, 0x22, 0x00, 0x23, 0x00, 0x24]), flag: 12 },
+};
+export function battleCode5(entry) {
+  if (entry?.gen !== 5 || !entry.scanOnly) return null;
+  const c = String(entry.match?.gameCode || '').slice(0, 3).toUpperCase();
+  return BATTLE_CODE5[c === 'IRB' || c === 'IRA' ? 'bw' : c === 'IRE' || c === 'IRD' ? 'b2w2' : ''] || null;
+}
+function findBytes(hay, needle) {
+  const out = [];
+  const n = needle.length;
+  // (one plain pass over two bytes that aren't zero – RAM is mostly zeros: ~1 ms per MB)
+  let k = 0;
+  while (k < n - 2 && (!needle[k] || !needle[k + 1])) k++;
+  const a = needle[k];
+  const b = needle[k + 1];
+  const end = hay.length - n + k;
+  outer: for (let i = k; i < end; i++) {
+    if (hay[i] !== a || hay[i + 1] !== b) continue;
+    const s = i - k;
+    for (let j = 0; j < n; j++) if (hay[s + j] !== needle[j]) continue outer;
+    out.push(s);
+    if (out.length > 4) break; // (more than one is no answer anyway)
+  }
+  return out;
+}
+function codeFlag(read, state, code) {
+  const b = read(state.g5codeAt, code.bytes.length);
+  if (!b) return null;
+  let on = true;
+  for (let k = 0; k < code.bytes.length && on; k++) on = b[k] === code.bytes[k];
+  if (on) {
+    state.flagOn = true;
+    state.otherStreak = 0;
+    return true;
+  }
+  state.otherStreak = (state.otherStreak || 0) + 1;
+  if (state.flagOn && state.otherStreak < OTHER_STREAK) return true;
+  state.flagOn = false;
+  return false;
+}
+
 function battleFlag(entry, read, state = {}) {
+  // Black/White, Black 2/White 2 in another language: the battle code, once found (battleCode5)
+  const code = state.g5codeAt ? battleCode5(entry) : null;
+  if (code) return codeFlag(read, state, code);
   // only flags checked in a running game (addresses.json `verified`: HeartGold, Platinum, Pearl) – the community
   // addresses of the others haven't been, and a wrong flag would hide every battle
   if (!entry.inBattle?.addr || !entry.inBattle.verified) return null;
@@ -2059,8 +2125,9 @@ function battleDS(entry, read, T, state, party) {
     state.candidates = null;
     return null;
   }
-  scanStep(read, size, entry.gen, T, state);
-  if (flag && !state.candidates?.length) scanStep(read, size, entry.gen, T, state); // battle just began: hurry
+  const code = battleCode5(entry);
+  scanStep(read, size, entry.gen, T, state, code);
+  if (flag && !state.candidates?.length) scanStep(read, size, entry.gen, T, state, code); // battle just began: hurry
   // one of the player's Pokémon: its PID *and* its species (a copy is never mid-evolution). Wild Pokémon carry the player's
   // trainer ID, so the PID alone decides – and a wild one whose PID happens to be one of the team's (the game's random
   // numbers repeat after a reset or a reloaded state) made its one-Pokémon copy pass as the player's: the knocked-out
