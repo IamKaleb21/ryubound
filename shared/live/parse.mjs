@@ -1051,27 +1051,45 @@ function readDS(entry, read, T, state) {
       return dsResult(entry, read, T, state, own.party);
     }
   }
-  // 2) remembered address from a previous scan
+  // 2) remembered address from a previous scan (Gen 5: one that isn't the trainer's own – picked before the save blocks
+  // were filled in – gives way to the trainer's own party once a scan finds it)
+  let kept = null;
   if (state.partyAddr) {
-    const party = readPartyCore(read, state.partyAddr, size, gen, T);
-    if (party) return scannedResult(entry, read, T, state, party, size);
-    state.partyAddr = null;
+    kept = readPartyCore(read, state.partyAddr, size, gen, T);
+    // (a few times at the scan's pace, then every 30 s: a game whose save blocks lie otherwise must not pay a 4 MB scan every 3 s)
+    const since = state.lastScan ? Date.now() - state.lastScan : Infinity;
+    const recheck = gen === 5 && !state.ownedTeam && since >= ((state.ownRechecks || 0) < 5 ? 3000 : 30000);
+    if (recheck) state.ownRechecks = (state.ownRechecks || 0) + 1;
+    if (kept && !recheck) return scannedResult(entry, read, T, state, kept, size);
+    if (!kept) state.partyAddr = null;
   }
   // 3) full scan (throttled by the caller)
   if (state.lastScan && Date.now() - state.lastScan < 3000) return null;
   state.lastScan = Date.now();
   const ram = read(0x02000000, 0x400000);
-  if (!ram) return null;
-  const hits = scanPartyCore(ram, size, gen, T, { limit: 24 });
-  if (!hits.length) return null;
-  // The canonical party is the lowest stable hit; battle copies come and go. Gen 4: the one in the save data of a
+  const hits = ram ? scanPartyCore(ram, size, gen, T, { limit: 24 }) : [];
+  if (!hits.length) return kept ? scannedResult(entry, read, T, state, kept, size) : null;
+  // The canonical party is the lowest stable hit; battle copies come and go. Gen 4/5: the one in the save data of a
   // trainer who owns a Pokémon of it – the lowest hit may be an opponent's party left in the heap after a battle (#89:
-  // a German HeartGold took the beaten trainer's team for the player's and the run ended)
-  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : null;
-  state.partyAddr = owned || hits[0];
+  // a German HeartGold took the beaten trainer's team for the player's and the run ended). Gen 5: the party block of the
+  // save data in RAM, with the trainer data block behind it (ownedCopy5) – a battle's copy has none.
+  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : gen === 5 ? hits.find((a) => ownedCopy5(read, T, a)) : null;
+  if (gen === 5) state.ownedTeam = !!owned;
+  state.partyAddr = owned || (gen === 5 && state.partyAddr && hits.includes(state.partyAddr) ? state.partyAddr : hits[0]);
   const party = readPartyCore(read, state.partyAddr, size, gen, T);
   if (!party) return null;
   return scannedResult(entry, read, T, state, party, size);
+}
+
+/**
+ * Gen 5: the party core at `addr` is the party block of the save data in RAM – the trainer data block behind it (TID/SID
+ * at +0x14, as readBadgesGen5 reads it) is the trainer of one of its Pokémon. A battle's copy of the party has nothing
+ * there, nor has an opponent's party.
+ */
+function ownedCopy5(read, T, addr) {
+  const party = readPartyCore(read, addr, G5_PK, 5, T);
+  const tr = party && read(addr + GEN5_TRAINER + 0x14, 4);
+  return !!tr && party.some((m) => m.key?.endsWith(`-${u16le(tr, 0)}-${u16le(tr, 2)}`));
 }
 
 /** Gen 4: the party core at `addr` lies in a save image whose trainer owns a Pokémon of it. */
