@@ -9,6 +9,7 @@ import { summaryGB, summaryPk3, summaryPk45 } from '../monstats.mjs';
 import { readGen67, regions67, readGen67Battle, battleRegions } from './gen67.mjs';
 import { catchRate3ds } from './catch3ds.mjs';
 import { QUETZAL_PK3 } from './quetzal.mjs';
+import { hackProfile } from '../hackprofiles.mjs';
 
 const hex = (v) => (typeof v === 'string' ? parseInt(v, 16) : Number(v));
 const u16le = (b, o) => b[o] | (b[o + 1] << 8);
@@ -50,6 +51,14 @@ export function findEntry(table, header) {
   for (const g of games) {
     const m = g.match || {};
     if (m.title && title && (g.platform === 'gb' || g.platform === 'gbc') && long.startsWith(String(m.title).toUpperCase())) return g;
+  }
+  // a hack with a game code of its own (shared/hackprofiles.mjs – Boundless Black 2's IMWE): its base game's entry, found
+  // through the party search like another-language DS games – and marked as the hack (`hack`), so that what isn't safe
+  // for it stays off (raids, cheats …) and nothing takes it for the base game
+  const prof = header.platform === 'nds' && code ? hackProfile({ system: 'nds', code }) : null;
+  if (prof) {
+    const base = games.find((g) => g.platform === 'nds' && String(g.match?.gameCode || '').toUpperCase() === prof.baseCode);
+    if (base) return { ...base, id: `${base.id}~${code}`, saveDataPtrAddr: null, partyBaseAddr: null, scanOnly: true, hack: prof.hackId };
   }
   // Same game code family on DS (e.g. IPKD German HeartGold → IPKE layout via scan)
   if (header.platform === 'nds' && code.length === 4) {
@@ -149,6 +158,13 @@ export class LiveTables {
   withSpecies(sp, own = null) {
     if (!sp?.map) return this;
     const t = Object.create(this);
+    // a Gen 5 hack with Pokémon past 649 (romspecies.mjs gen5Species – Boundless Black 2): the game's species numbers
+    // → National Dex by the ROM's names, its own item names (server/lib/romloc.mjs romData `items`); its moves are the
+    // National numbers already (the hack follows Generation 9's), its abilities up to 298 too (see pkMon)
+    if (sp.gen === 5) {
+      t.sp5 = { map: sp.map, fake: sp.unknown && Object.keys(sp.unknown).length ? sp.unknown : null, max: sp.count || sp.map.length - 1, items: own?.items?.names || null };
+      return t;
+    }
     t.idx3 = sp.map;
     t.fake3 = sp.unknown && Object.keys(sp.unknown).length ? sp.unknown : null;
     t.expanded3 = sp.engine === 'expanded';
@@ -934,8 +950,12 @@ function battleStatsOk(d, isEgg) {
 function pkMon(raw, gen, T) {
   const { data: d, checksumOk } = decryptPK4(raw);
   if (!checksumOk) return null;
-  const species = u16le(d, 0x08);
-  if (!species || species > 649) return null;
+  // (a Gen 5 hack with Pokémon of its own past 649 – LiveTables.withSpecies `sp5`: the game's number → National Dex)
+  const S = gen === 5 ? T.sp5 : null;
+  const num = u16le(d, 0x08);
+  if (!num || num > (S ? S.max : 649)) return null;
+  const species = S ? S.map[num] || (S.fake?.[num] ? FAKEMON + num : 0) : num;
+  if (!species) return null;
   if (raw.length > 136 && !battleStatsOk(d, !!(u32le(d, 0x38) & 0x40000000))) return null;
   const pid = u32le(d, 0);
   const tid = u16le(d, 0x0c);
@@ -951,17 +971,22 @@ function pkMon(raw, gen, T) {
   const metLocation = gen === 5 ? u16le(d, 0x80) : metExt || u16le(d, 0x80);
   // where the egg came from (0: not from an egg) – Platinum/HGSS's own places in the extended field, like the met place
   const eggLocation = gen === 5 ? u16le(d, 0x7e) : u16le(d, 0x44) || u16le(d, 0x7e);
+  const item = u16le(d, 0x0a);
   return {
     key: `${pid.toString(16).padStart(8, '0')}-${tid}-${sid}`,
-    pid, species, nickname, isEgg: !!(iv32 & 0x40000000), item: u16le(d, 0x0a),
-    moves: [u16le(d, 0x28), u16le(d, 0x2a), u16le(d, 0x2c), u16le(d, 0x2e)].filter(Boolean),
+    pid, species, nickname, isEgg: !!(iv32 & 0x40000000), item,
+    // (the hack numbers its items its own way: the retail names would be wrong ones – its own name where its text has one)
+    ...(S ? { itemOwn: true, ...(item && S.items?.[item] ? { itemName: S.items[item] } : {}) } : {}),
+    // (Boundless Black 2's moves go up to 919, Generation 9's numbers)
+    moves: [u16le(d, 0x28), u16le(d, 0x2a), u16le(d, 0x2c), u16le(d, 0x2e)].filter((m) => m && (!S || m <= 919)),
     metLocation, eggLocation, metLevel: d[0x84] & 0x7f, gender: ['M', 'F', '-'][(d[0x40] >> 1) & 3],
     shiny: isShiny(pid, ((sid << 16) | tid) >>> 0, T),
     status: gen === 5 ? gen5Status(d[0x88]) : d[0x88], level: d[0x8c], hp: u16le(d, 0x8e), maxHp: u16le(d, 0x90),
     // the alternate form (+0x40 bits 3–7: Rotom's appliances, Wormadam's cloaks, Shaymin's Sky Forme … – shared/forms.mjs)
     ...(d[0x40] >> 3 ? { form: d[0x40] >> 3 } : {}),
     // nature, ability, IVs, EVs (shared/monstats.mjs)
-    summary: summaryPk45(d, gen),
+    // (a hack's abilities past 255 – summaryPk45 – are the National numbers only up to 298 in Boundless Black 2)
+    summary: summaryPk45(d, gen, S ? { maxAbility: 298 } : {}),
   };
 }
 
@@ -1119,7 +1144,10 @@ function savedParty4(entry, read, T) {
 function dsResult(entry, read, T, state, party) {
   if (entry.gen === 5) {
     const boxes = readBoxesGen5(entry, read, T, state, party);
-    return { party, ...(boxes ? { boxes } : {}), badges: readBadgesGen5(entry, read, state, party) };
+    // a hack with more boxes than these 24 (shared/hackprofiles.mjs – Boundless Black 2's 40): only part of the PC, so
+    // handed on as catches (`box`), never as the whole PC – a Pokémon moved to box 25 isn't gone
+    const part = boxes && (hackProfile({ hackId: entry.hack })?.boxes || 24) > 24;
+    return { party, ...(boxes ? (part ? { box: boxes } : { boxes }) : {}), badges: readBadgesGen5(entry, read, state, party) };
   }
   return { party, boxes: readBoxesGen4(entry, read, T, state), badges: readBadgesGen4(entry, read, state, party) };
 }

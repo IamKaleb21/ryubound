@@ -69,9 +69,18 @@ export function summaryPk3(pid, ivWord, evBytes, ability = null) {
  * Gen 4/5 decrypted PK4/PK5 (PKHeX): ability +0x15, EVs +0x18–0x1D, IVs +0x38, Gen 5's nature byte +0x41 (Gen 4: the
  * personality value mod 25 – no nature of its own before Gen 5, no mints before Gen 8).
  */
-export function summaryPk45(d, gen) {
+export function summaryPk45(d, gen, { maxAbility = 0 } = {}) {
   const nature = gen === 5 ? d[0x41] : u32(d, 0) % 25;
-  return withAbility({ ...(nature < 25 ? { nature } : {}), ivs: ivsOfWord(u32(d, 0x38)), evs: fromGameOrder(Array.from(d.subarray(0x18, 0x1e))) }, d[0x15], gen);
+  const out = { ...(nature < 25 ? { nature } : {}), ivs: ivsOfWord(u32(d, 0x38)), evs: fromGameOrder(Array.from(d.subarray(0x18, 0x1e))) };
+  // a Gen 5 hack with abilities past 255 (Boundless Black 2): the high byte at +0x43 when "B2A" and version 1 stand at
+  // +0x44–0x47 (unused in the retail games) – `maxAbility`: the highest of them that is the National number
+  if (gen === 5 && maxAbility) {
+    const tag = d[0x44] === 0x42 && d[0x45] === 0x32 && d[0x46] === 0x41 && d[0x47] === 0x01;
+    const id = d[0x15] | (tag ? d[0x43] << 8 : 0);
+    if (id >= 1 && id <= maxAbility) out.ability = id;
+    return out;
+  }
+  return withAbility(out, d[0x15], gen);
 }
 
 /** Gen 6/7 decrypted PK6/PK7 (PKHeX): ability +0x14, nature +0x1C, EVs +0x1E–0x23, IVs +0x74. */
