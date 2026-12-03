@@ -6,25 +6,27 @@
 // A profile says what the hack is built on (`baseCode`: every reader that goes by the game code reads it as that game –
 // baseCodeOf), which catalog hack it is (`hackId`) and what isn't safe for it (`off`: features souldew
 // switches off and says so). `verified` stays false until the profile was checked against a real patched ROM – until
-// then its fields come from the hack's documentation and other tools, not from souldew's own measurements.
+// then its fields come from the hack's documentation and other tools, not from souldew's own measurements; `unchecked`
+// names what the real game hasn't shown yet.
 
 /**
  * Pokémon Boundless Black 2 (magickappy, released 28 November 2026): a Black 2 hack with all 1,025 Pokémon, Megas,
  * regional forms and a second region (Johto).
  *
- * NOT YET VERIFIED – no patched ROM was at hand. What it says comes from public sources only:
- * - game code IMWE instead of Black 2's IREO: a community randomizer for the hack checks for exactly this code and
- *   patches it back to IREO so that UPR loads the file (github.com/sidtharthj/boundless-black-randomiser,
- *   bb2rando/randomizer.py GAMECODE, devtools/spoof_gamecode.py);
- * - the Black 2 file layout, party struct (PK5, 220 bytes) and save blocks: the same tools read it with Black 2's
- *   offsets (tracker/savefile.py, Volcano08/Boundless-Black-2-PKHeX extract_rom_data.py);
- * - species 1–649 at their National Dex numbers, 650–709 unused, 710–1085 the Pokémon of Gen 6–9 in an order of its
- *   own – which is why souldew maps them by the names in the ROM (shared/live/romspecies.mjs gen5Species), never by
- *   number;
- * - abilities above 255: the high byte at +0x43 of the Pokémon's data when "B2A\x01" stands at +0x44 (shared/monstats.mjs).
- * The patch is boundless-black-2-v1.0.8.xdelta from github.com/magickappy/boundless-black-2 (download/), for Black 2
- * (USA, Europe), CRC32 D4427FD1; its result is "Boundless Black 2 v1.0.8.nds" (SHA-256 dccaf33c… per the author's
- * download page). docs/TESTED_GAMES.md › "Boundless Black 2" lists what to check once that file is here.
+ * Checked with the real game – v1.0.8, boundless-black-2-v1.0.8.xdelta from the download/ folder of
+ * github.com/magickappy/boundless-black-2 (not a release) on Black 2 (USA, Europe) CRC32 D4427FD1, the result's
+ * SHA-256 dccaf33c… (in full in docs/TESTED_GAMES.md) – from a new game to Route 19
+ * (scripts/rom-matrix/plans/boundless-black-2.json, docs/TESTED_GAMES.md › "Boundless Black 2"):
+ * - game code IMWE instead of Black 2's IREO (as a community randomizer for the hack checks for it,
+ *   github.com/sidtharthj/boundless-black-randomiser bb2rando/randomizer.py GAMECODE);
+ * - Black 2's party struct (PK5, 220 bytes) and save blocks; species 1–649 at their National Dex numbers, the later
+ *   ones by the names in the ROM (shared/live/romspecies.mjs gen5Species: all 1,025 found) – Skwovet and Pawmi live;
+ * - abilities at +0x15 (Blaze, Cheek Pouch, Water Absorb read live); the high byte at +0x43 for abilities past 255
+ *   ("B2A\x01" at +0x44, shared/monstats.mjs) comes from the community's PKHeX fork and wasn't met yet;
+ * - regional forms as the form number at +0x40 (Galarian Zigzagoon, Paldean Wooper: form 1), their types from the
+ *   ROM's form entries.
+ * Not checked yet (`unchecked`): the PC boxes, places in Johto, Megas, faints, badges past 0 and an item the hack
+ * numbers differently from Black 2.
  */
 const BOUNDLESS_BLACK_2 = Object.freeze({
   hackId: 'boundless-black-2',
@@ -50,7 +52,9 @@ const BOUNDLESS_BLACK_2 = Object.freeze({
     leaders: Object.freeze(['Cheren', 'Roxie', 'Burgh', 'Elesa', 'Clay', 'Skyla', 'Drayden', 'Marlon']),
     final: Object.freeze({ name: 'Champion', cap: 74 }),
   }),
-  verified: false,
+  verified: true,
+  // what the real game hasn't shown yet: the profile's fields for these still come from the hack's documentation
+  unchecked: Object.freeze(['boxes', 'johto', 'mega', 'faint', 'badges', 'renumbered items', 'abilities past 255']),
 });
 
 export const HACK_PROFILES = Object.freeze([BOUNDLESS_BLACK_2]);
