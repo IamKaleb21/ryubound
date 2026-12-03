@@ -41,6 +41,15 @@ const BOUNDLESS_BLACK_2 = Object.freeze({
   boxes: 40,
   // souldew's randomizer (UPR ZX 4.6.1) only knows Black 2's 649 Pokémon and its file sizes: it can't randomize it
   randomizer: 'unsupported',
+  // its own level caps, built into the game (experience stops at them): the hack's documentation (magickappy.github.io/
+  // boundless-black-2/docs › Level caps) – the same in every mode. Not read from its trainers: its trainer-class text has
+  // 445 classes and its leaders come back in other classes (the Johto post-game, the PWT), and the caps are the
+  // hack's, not a leader's ace (Cheren's is 14, the cap 15). The ROM test checks each against its leader's ace.
+  caps: Object.freeze({
+    caps: Object.freeze([15, 21, 28, 34, 38, 45, 53, 58]),
+    leaders: Object.freeze(['Cheren', 'Roxie', 'Burgh', 'Elesa', 'Clay', 'Skyla', 'Drayden', 'Marlon']),
+    final: Object.freeze({ name: 'Champion', cap: 74 }),
+  }),
   verified: false,
 });
 
