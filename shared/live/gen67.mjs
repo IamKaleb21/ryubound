@@ -459,7 +459,8 @@ const BATTLE_FORM = { 6: 0x14b, 7: 0x231 };
 // Who is out (Gen 6, found by souldew in Pokémon Y 1.0 with scripted switches – ticket #90): u16 at +0x152 is the turn
 // the battler was last sent out on – 0 for the lead, 10000 while it hasn't been out in this battle. Sending it in again
 // sets it anew, the one sent after a knockout too, so the one sent out last is the one out. (The block order and the
-// slot byte at +0x11 never change in a battle.) Gen 7 keeps it elsewhere – not known; there the HP and PP changes tell.
+// slot byte at +0x11 never change in a battle.) Gen 7 keeps it elsewhere – not known; there the battle's party table
+// tells (outByTable), else the HP changes.
 const SENT_OUT = { 6: 0x152 };
 const NEVER_OUT = 10000;
 // The four moves' PP (Gen 6: 14 bytes a move from +0x10E, { u16 move, u8 PP, u8 max PP, … } twice): only the one out
@@ -476,6 +477,7 @@ export function battleRegions(entry) {
   return [
     ...bases.map((addr) => ({ addr, len, name: 'battle' })),
     ...[b.inBattle, b.isTrainer].filter(Boolean).map((a) => ({ addr: hex(a), len: 1, name: 'battleFlag' })),
+    ...(b.partyTable ? [{ addr: hex(b.partyTable), len: 4 * 6, name: 'battleTable' }] : []),
   ];
 }
 
@@ -569,6 +571,57 @@ function outByChanges(mine, sig, state, partyIndex) {
   return me;
 }
 
+// Gen 7 (#90): the battle's party – six pointers to the player's battlers in the battle's own order (Multi-
+// PokemonFramework, semaj14: Battle::offset 0x30000484 in Sun/Moon and Ultra Sun/Ultra Moon; the battler's block starts
+// 8 bytes after where it points). The battle swaps its members when one is sent in, so the first is the one out in a
+// single battle (the same as Brilliant Diamond's BTL_PARTY.SwapMembers). Not seen live by souldew (no 3DS game to test
+// with), so it is taken strictly: every pointer must name one of the player's blocks, each once, all of them; and it is
+// trusted only once its first member was seen to change within a battle (until then the HP guess stays, as before).
+// A battler that can't be out (third or later in the order) taking a hit means the table doesn't say who is out in
+// this game: it isn't used again until the game is started anew.
+function tableOrder(entry, read, mons, mine) {
+  const b = entry.battle;
+  const raw = read(hex(b.partyTable), 4 * 6);
+  if (!raw || raw.length < 4 * 6) return null;
+  const base = hex(b.wild || b.trainer);
+  const stride = b.stride || 580;
+  const order = [];
+  let end = false;
+  for (let i = 0; i < 6; i++) {
+    const p = u32(raw, i * 4);
+    if (!p) {
+      end = true;
+      continue;
+    }
+    const off = p + 8 - base;
+    if (end || off < 0 || off % stride || off / stride >= BATTLE_BLOCKS) return null;
+    const m = mine.find((x) => x.block === off / stride);
+    if (!m || order.includes(m)) return null;
+    order.push(m);
+  }
+  return order.length && order.length === mine.length && mons.length ? order : null;
+}
+
+function outByTable(entry, read, mons, mine, sig, state) {
+  if (!entry.battle.partyTable || state.g67TableBad) return null;
+  const order = tableOrder(entry, read, mons, mine);
+  let t = state.g67Table;
+  if (!t || t.sig !== sig) t = state.g67Table = { sig, first: null, hp: {} };
+  if (!order) return null;
+  if (t.first !== null && order[0].block !== t.first) state.g67TableOk = true;
+  t.first = order[0].block;
+  if (state.g67TableOk) {
+    for (const m of order.slice(2)) {
+      if (t.hp[m.block] !== undefined && m.hp < t.hp[m.block]) {
+        state.g67TableBad = true;
+        return null;
+      }
+    }
+  }
+  for (const m of order) t.hp[m.block] = m.hp;
+  return state.g67TableOk ? order[0] : null;
+}
+
 /**
  * The battle running now: { kind: 'wild' | 'trainer', enemy: { species, level, hp, maxHp }, active: { index, hp,
  * maxHp, guess? } | null } (the shape of shared/live/parse.mjs readLiveBattle) – or null outside battle. `party` maps
@@ -611,7 +664,7 @@ export function readGen67Battle(entry, read, party = null, state = {}) {
   const mine = mons.filter((x, i) => x.slot < 6 && mons.findIndex((y) => y.slot === x.slot) === i);
   const foes = mons.filter((x) => x.slot >= 12);
   if (!kind || !mine.length || !foes.length) {
-    state.g67Out = state.g67Sent = null;
+    state.g67Out = state.g67Sent = state.g67Table = null;
     return null;
   }
   const alike = (p, m) => p && p.species === m.species && p.level === m.level && p.maxHp === m.maxHp;
@@ -621,7 +674,7 @@ export function readGen67Battle(entry, read, party = null, state = {}) {
   // (one battle: the same opponents – a trainer's whole team is there from the start)
   const sig = `${kind}:${foes.map((f) => `${f.species}/${f.level}/${f.maxHp}`).join()}`;
   if (state.g67Sent?.sig !== sig) state.g67Sent = { sig, sent: {}, last: null };
-  let me = sentOutLast(mine, state.g67Sent);
+  let me = sentOutLast(mine, state.g67Sent) || outByTable(entry, read, mons, mine, sig, state);
   let guess = false;
   if (me && me.hp === 0 && standing.length) me = null; // down: the next one is still to be chosen
   if (!me) {
