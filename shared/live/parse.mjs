@@ -2206,8 +2206,10 @@ function battleDS(entry, read, T, state, party) {
   }
   state.heldCopies = nextHeld;
   const live = mine?.mons || null;
-  // a catching demo: someone else's battle, never the player's (no encounter, no death, no catch chance)
-  const demo = !mine && flag !== false ? catchingDemo(entry, foreign) : null;
+  // a catching demo: someone else's battle, never the player's (no encounter, no death, no catch chance). Boundless
+  // Black 2 keeps an untouched copy of the player's party in the heap during Bianca's demo (measured live) – one that
+  // hasn't changed in this battle and agrees with the save party doesn't make it the player's battle
+  const demo = (!mine || !mine.rank) && flag !== false ? catchingDemo(entry, foreign) : null;
   if (demo) {
     note(state, `demo ${demo.species}/${demo.level}`, flag);
     return (state.battle = { kind: 'wild', tutorial: true, enemy: { species: demo.species, level: demo.level, hp: demo.hp, maxHp: demo.maxHp, shiny: demo.shiny, moves: demo.moves }, active: null });
