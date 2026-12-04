@@ -2275,7 +2275,13 @@ function battleDS(entry, read, T, state, party) {
       // wild mons carry the player's ID too. The opponent also has a frozen copy (the battle setup) next to
       // the live one – the live one is the one that has taken damage.
       const hp = mons.reduce((n, m) => n + m.hp, 0);
-      if (!enemy || (enemy.sig === mons.map((m) => m.pid).join() && hp < enemy.hp)) enemy = { addr, mons, hp, sig: mons.map((m) => m.pid).join() };
+      // (a lone Pokémon without any trainer – ID 0 / 0 – is a catching demo's, left in the heap: Bianca's Lillipup and
+      // Purrloin in Boundless Black 2, measured. Never the opponent while there is another party: a session that began
+      // after the demo never saw it end, so its copies weren't put aside – the panel showed the demo's Purrloin while the
+      // player fought a Skwovet, and "Purrloin not caught?" would have followed)
+      const lone = mons.length === 1 && /-0-0$/.test(mons[0].key || '');
+      const sig = mons.map((m) => m.pid).join();
+      if (!enemy || (enemy.lone && !lone) || (enemy.lone === lone && enemy.sig === sig && hp < enemy.hp)) enemy = { addr, mons, hp, sig, lone };
     }
   }
   state.heldCopies = nextHeld;
@@ -2457,7 +2463,12 @@ function catchingDemo(entry, foreign) {
   if (!d || ones.length < 2) return null;
   const wild = ones.find((m) => m.level === 2 && d.wild.includes(m.species));
   const tutor = ones.find((m) => m !== wild && m.level >= 5 && d.tutor.includes(m.species));
-  return wild && tutor ? wild : null;
+  if (!wild || !tutor) return null;
+  // (Gen 5: only the demo's two parties – their copies – and nothing else: a battle with an opponent of its own next to
+  // the demo's leftovers is the player's. Boundless Black 2, a session that began after the demo: a wild Skwovet's
+  // battle read as the demo again, measured)
+  if (entry.gen === 5 && !foreign.every((mons) => mons.length === 1 && (mons[0].pid === wild.pid || mons[0].pid === tutor.pid))) return null;
+  return wild;
 }
 /**
  * One Pokémon of a catching demo's (DS_DEMOS): the NPC's (its species, Lv. 5 or more, not the player's – `trainer`
