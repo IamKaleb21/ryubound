@@ -1086,6 +1086,8 @@ function readDS(entry, read, T, state) {
   let kept = null;
   if (state.partyAddr) {
     kept = readPartyCore(read, state.partyAddr, size, gen, T);
+    // (Gen 5: a party that isn't the player's – a catching demo's, another trainer's – is never kept, #18)
+    if (kept && gen === 5 && !playerParty5(entry, kept, state)) kept = null;
     // (a few times at the scan's pace, then every 30 s: a game whose save blocks lie otherwise must not pay a 4 MB scan every 3 s)
     const since = state.lastScan ? Date.now() - state.lastScan : Infinity;
     const recheck = gen === 5 && !state.ownedTeam && since >= ((state.ownRechecks || 0) < 5 ? 3000 : 30000);
@@ -1097,18 +1099,45 @@ function readDS(entry, read, T, state) {
   if (state.lastScan && Date.now() - state.lastScan < 3000) return null;
   state.lastScan = Date.now();
   const ram = read(0x02000000, 0x400000);
-  const hits = ram ? scanPartyCore(ram, size, gen, T, { limit: 24 }) : [];
+  // (Gen 5: more of them – a few battles leave a dozen copies in the heap below the save data, and the trainer's own party
+  // must not be cut off the list)
+  const hits = ram ? scanPartyCore(ram, size, gen, T, { limit: gen === 5 ? 64 : 24 }) : [];
   if (!hits.length) return kept ? scannedResult(entry, read, T, state, kept, size) : null;
   // The canonical party is the lowest stable hit; battle copies come and go. Gen 4/5: the one in the save data of a
   // trainer who owns a Pokémon of it – the lowest hit may be an opponent's party left in the heap after a battle (#89:
   // a German HeartGold took the beaten trainer's team for the player's and the run ended). Gen 5: the party block of the
   // save data in RAM, with the trainer data block behind it (ownedCopy5) – a battle's copy has none.
-  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : gen === 5 ? hits.find((a) => ownedCopy5(read, T, a)) : null;
-  if (gen === 5) state.ownedTeam = !!owned;
-  state.partyAddr = owned || (gen === 5 && state.partyAddr && hits.includes(state.partyAddr) ? state.partyAddr : hits[0]);
+  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : gen === 5 ? hits.find((a) => ownedCopy5(read, T, a, state)) : null;
+  if (gen === 5) {
+    state.ownedTeam = !!owned;
+    // Not the trainer's own copy this time (being rewritten, not filled in yet): a party of the player's only – one with a
+    // Pokémon of the trainer met in this session, or of the team read last; never a catching demo's (Boundless Black 2
+    // showed Bianca's Lillipup from her demo on Route 19 as the player's whole team, #18) – else none this poll.
+    const mine = (a) => {
+      const p = readPartyCore(read, a, size, gen, T);
+      return !!p && playerParty5(entry, p, state);
+    };
+    state.partyAddr = owned || (state.partyAddr && hits.includes(state.partyAddr) && mine(state.partyAddr) ? state.partyAddr : hits.find(mine)) || null;
+    if (!state.partyAddr) return null;
+  } else state.partyAddr = owned || hits[0];
   const party = readPartyCore(read, state.partyAddr, size, gen, T);
   if (!party) return null;
   return scannedResult(entry, read, T, state, party, size);
+}
+
+/**
+ * Gen 5, a scanned party: could it be the player's? Never a catching demo's (catchingDemo: an NPC's one-Pokémon party, or
+ * the demo's wild Pokémon – which carries the player's trainer ID), unless a Pokémon of it was in the team read last;
+ * once the trainer is known (state.g5trainer, from their own save data – ownedCopy5), only a party with one of the
+ * trainer's Pokémon or one of the team read last (a team of traded Pokémon). Before that, any other party (a new game,
+ * a layout not known yet – as before).
+ */
+function playerParty5(entry, party, state) {
+  const last = state.g5keys;
+  if (last && party.some((m) => last.has(m.key))) return true;
+  if (party.length === 1 && demoMon(entry, party[0], state.g5trainer)) return false;
+  const tr = state.g5trainer;
+  return !tr || party.some((m) => m.key?.endsWith(`-${tr}`));
 }
 
 /**
@@ -1116,10 +1145,18 @@ function readDS(entry, read, T, state) {
  * at +0x14, as readBadgesGen5 reads it) is the trainer of one of its Pokémon. A battle's copy of the party has nothing
  * there, nor has an opponent's party.
  */
-function ownedCopy5(read, T, addr) {
+function ownedCopy5(read, T, addr, state = null) {
   const party = readPartyCore(read, addr, G5_PK, 5, T);
   const tr = party && read(addr + GEN5_TRAINER + 0x14, 4);
-  return !!tr && party.some((m) => m.key?.endsWith(`-${u16le(tr, 0)}-${u16le(tr, 2)}`));
+  // (no trainer at all – zeros: no save data there. The NPC's Pokémon of a catching demo has trainer ID 0 / 0 too, and
+  // its copy in the heap, with zeros 0x600 after it, passed for the trainer's own party – Boundless Black 2 showed
+  // Bianca's Lillipup as the team for good, measured live after her demo on Route 19, #18)
+  if (!tr || (!u16le(tr, 0) && !u16le(tr, 2))) return false;
+  const ot = `${u16le(tr, 0)}-${u16le(tr, 2)}`;
+  if (!party.some((m) => m.key?.endsWith(`-${ot}`))) return false;
+  // (the trainer of this game, for the parties found while their own copy can't be read – playerParty5)
+  if (state) state.g5trainer = ot;
+  return true;
 }
 
 /** Gen 4: the party core at `addr` lies in a save image whose trainer owns a Pokémon of it. */
@@ -1148,6 +1185,7 @@ function savedParty4(entry, read, T) {
 /** Party, PC boxes and badges of a DS game whose party was found at state.partyAddr. */
 function dsResult(entry, read, T, state, party) {
   if (entry.gen === 5) {
+    state.g5keys = new Set(party.map((m) => m.key)); // (the team read last – playerParty5)
     const boxes = readBoxesGen5(entry, read, T, state, party);
     // a hack with more boxes than these 24 (shared/hackprofiles.mjs – Boundless Black 2's 40): only part of the PC, so
     // handed on as catches (`box`), never as the whole PC – a Pokémon moved to box 25 isn't gone
@@ -2412,6 +2450,16 @@ function catchingDemo(entry, foreign) {
   const wild = ones.find((m) => m.level === 2 && d.wild.includes(m.species));
   const tutor = ones.find((m) => m !== wild && m.level >= 5 && d.tutor.includes(m.species));
   return wild && tutor ? wild : null;
+}
+/**
+ * One Pokémon of a catching demo's (DS_DEMOS): the NPC's (its species, Lv. 5 or more, not the player's – `trainer`
+ * "TID-SID" where known) or the wild one it catches (Lv. 2). The parties of the demo stay in the heap after it.
+ */
+function demoMon(entry, m, trainer = null) {
+  const d = DS_DEMOS.find((x) => x.games.test(String(entry.id || '')));
+  if (!d || !m) return false;
+  if (m.level === 2 && d.wild.includes(m.species)) return true;
+  return m.level >= 5 && d.tutor.includes(m.species) && !(trainer && m.key?.endsWith(`-${trainer}`));
 }
 
 /** Gen 5: the opponent's status condition from its battle struct (gen5Sick) – none when the struct isn't found. */
