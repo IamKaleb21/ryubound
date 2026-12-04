@@ -2218,6 +2218,14 @@ function battleDS(entry, read, T, state, party) {
     state.candidates = null;
     return null;
   }
+  // The flag reads odd but still counts as the battle (a few odd reads in a row end it – OTHER_STREAK): nothing new is
+  // taken from the copies meanwhile. The battle may be over already – a caught Pokémon's copy is one of the player's
+  // now, and the "opponent" would be whatever party is left in the heap: White 2 showed Bianca's Lillipup from the
+  // catching demo for a moment after a Patrat was caught (measured), and the question asked about it as "not caught".
+  if (flag === true && state.otherStreak > 0 && state.battle?.enemy) {
+    note(state, 'held (odd flag)', flag);
+    return { ...state.battle, held: true };
+  }
   // (the battle code looked for in RAM only where the ROM didn't say where it is)
   const code = T?.battle5 ? null : battleCode5(entry);
   scanStep(read, size, entry.gen, T, state, code);
