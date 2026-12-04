@@ -10,6 +10,7 @@ import { readGen67, regions67, readGen67Battle, battleRegions } from './gen67.mj
 import { catchRate3ds } from './catch3ds.mjs';
 import { QUETZAL_PK3 } from './quetzal.mjs';
 import { hackProfile } from '../hackprofiles.mjs';
+import { BATTLE_CODE5, gen5CodeFamily, validBattleCode5 } from './battle5.mjs';
 
 const hex = (v) => (typeof v === 'string' ? parseInt(v, 16) : Number(v));
 const u16le = (b, o) => b[o] | (b[o + 1] << 8);
@@ -181,7 +182,8 @@ export class LiveTables {
    * battle's current types are named with them) and the badge flags its leaders' scripts set (`badges3`, romcaps.mjs).
    */
   withRom(rom) {
-    if (!rom?.types && !rom?.caps && !rom?.layout3) return this;
+    const battle5 = validBattleCode5(rom?.battle5);
+    if (!rom?.types && !rom?.caps && !rom?.layout3 && !battle5) return this;
     const t = Object.create(this);
     // an engine with a party struct of its own (server/lib/romloc.mjs romData `layout3`): Pokémon Quetzal's 104 bytes
     t.pk3 = rom.layout3 === 'quetzal' ? QUETZAL_PK3 : this.pk3 || null;
@@ -189,6 +191,9 @@ export class LiveTables {
     t.badges3 = Number.isInteger(rom.caps?.badgeFlags) ? rom.caps.badgeFlags : null;
     // each species' two abilities (romtypes.mjs gbaAbilities: the retail base stats layout)
     t.abilities3 = Array.isArray(rom.types?.abilities?.slots) ? rom.types.abilities : null;
+    // Black/White, Black 2/White 2 (any language, a hack built on one): where this ROM's battle code stands while a
+    // battle runs – the battle flag (shared/live/battle5.mjs gen5BattleCode)
+    t.battle5 = battle5;
     return t;
   }
 
@@ -1081,6 +1086,8 @@ function readDS(entry, read, T, state) {
   let kept = null;
   if (state.partyAddr) {
     kept = readPartyCore(read, state.partyAddr, size, gen, T);
+    // (Gen 5: a party that isn't the player's – a catching demo's, another trainer's – is never kept, #18)
+    if (kept && gen === 5 && !playerParty5(entry, kept, state)) kept = null;
     // (a few times at the scan's pace, then every 30 s: a game whose save blocks lie otherwise must not pay a 4 MB scan every 3 s)
     const since = state.lastScan ? Date.now() - state.lastScan : Infinity;
     const recheck = gen === 5 && !state.ownedTeam && since >= ((state.ownRechecks || 0) < 5 ? 3000 : 30000);
@@ -1092,18 +1099,45 @@ function readDS(entry, read, T, state) {
   if (state.lastScan && Date.now() - state.lastScan < 3000) return null;
   state.lastScan = Date.now();
   const ram = read(0x02000000, 0x400000);
-  const hits = ram ? scanPartyCore(ram, size, gen, T, { limit: 24 }) : [];
+  // (Gen 5: more of them – a few battles leave a dozen copies in the heap below the save data, and the trainer's own party
+  // must not be cut off the list)
+  const hits = ram ? scanPartyCore(ram, size, gen, T, { limit: gen === 5 ? 64 : 24 }) : [];
   if (!hits.length) return kept ? scannedResult(entry, read, T, state, kept, size) : null;
   // The canonical party is the lowest stable hit; battle copies come and go. Gen 4/5: the one in the save data of a
   // trainer who owns a Pokémon of it – the lowest hit may be an opponent's party left in the heap after a battle (#89:
   // a German HeartGold took the beaten trainer's team for the player's and the run ended). Gen 5: the party block of the
   // save data in RAM, with the trainer data block behind it (ownedCopy5) – a battle's copy has none.
-  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : gen === 5 ? hits.find((a) => ownedCopy5(read, T, a)) : null;
-  if (gen === 5) state.ownedTeam = !!owned;
-  state.partyAddr = owned || (gen === 5 && state.partyAddr && hits.includes(state.partyAddr) ? state.partyAddr : hits[0]);
+  const owned = gen === 4 ? hits.find((a) => ownedCopy(entry, read, T, a, size)) : gen === 5 ? hits.find((a) => ownedCopy5(read, T, a, state)) : null;
+  if (gen === 5) {
+    state.ownedTeam = !!owned;
+    // Not the trainer's own copy this time (being rewritten, not filled in yet): a party of the player's only – one with a
+    // Pokémon of the trainer met in this session, or of the team read last; never a catching demo's (Boundless Black 2
+    // showed Bianca's Lillipup from her demo on Route 19 as the player's whole team, #18) – else none this poll.
+    const mine = (a) => {
+      const p = readPartyCore(read, a, size, gen, T);
+      return !!p && playerParty5(entry, p, state);
+    };
+    state.partyAddr = owned || (state.partyAddr && hits.includes(state.partyAddr) && mine(state.partyAddr) ? state.partyAddr : hits.find(mine)) || null;
+    if (!state.partyAddr) return null;
+  } else state.partyAddr = owned || hits[0];
   const party = readPartyCore(read, state.partyAddr, size, gen, T);
   if (!party) return null;
   return scannedResult(entry, read, T, state, party, size);
+}
+
+/**
+ * Gen 5, a scanned party: could it be the player's? Never a catching demo's (catchingDemo: an NPC's one-Pokémon party, or
+ * the demo's wild Pokémon – which carries the player's trainer ID), unless a Pokémon of it was in the team read last;
+ * once the trainer is known (state.g5trainer, from their own save data – ownedCopy5), only a party with one of the
+ * trainer's Pokémon or one of the team read last (a team of traded Pokémon). Before that, any other party (a new game,
+ * a layout not known yet – as before).
+ */
+function playerParty5(entry, party, state) {
+  const last = state.g5keys;
+  if (last && party.some((m) => last.has(m.key))) return true;
+  if (party.length === 1 && demoMon(entry, party[0], state.g5trainer)) return false;
+  const tr = state.g5trainer;
+  return !tr || party.some((m) => m.key?.endsWith(`-${tr}`));
 }
 
 /**
@@ -1111,10 +1145,18 @@ function readDS(entry, read, T, state) {
  * at +0x14, as readBadgesGen5 reads it) is the trainer of one of its Pokémon. A battle's copy of the party has nothing
  * there, nor has an opponent's party.
  */
-function ownedCopy5(read, T, addr) {
+function ownedCopy5(read, T, addr, state = null) {
   const party = readPartyCore(read, addr, G5_PK, 5, T);
   const tr = party && read(addr + GEN5_TRAINER + 0x14, 4);
-  return !!tr && party.some((m) => m.key?.endsWith(`-${u16le(tr, 0)}-${u16le(tr, 2)}`));
+  // (no trainer at all – zeros: no save data there. The NPC's Pokémon of a catching demo has trainer ID 0 / 0 too, and
+  // its copy in the heap, with zeros 0x600 after it, passed for the trainer's own party – Boundless Black 2 showed
+  // Bianca's Lillipup as the team for good, measured live after her demo on Route 19, #18)
+  if (!tr || (!u16le(tr, 0) && !u16le(tr, 2))) return false;
+  const ot = `${u16le(tr, 0)}-${u16le(tr, 2)}`;
+  if (!party.some((m) => m.key?.endsWith(`-${ot}`))) return false;
+  // (the trainer of this game, for the parties found while their own copy can't be read – playerParty5)
+  if (state) state.g5trainer = ot;
+  return true;
 }
 
 /** Gen 4: the party core at `addr` lies in a save image whose trainer owns a Pokémon of it. */
@@ -1143,6 +1185,7 @@ function savedParty4(entry, read, T) {
 /** Party, PC boxes and badges of a DS game whose party was found at state.partyAddr. */
 function dsResult(entry, read, T, state, party) {
   if (entry.gen === 5) {
+    state.g5keys = new Set(party.map((m) => m.key)); // (the team read last – playerParty5)
     const boxes = readBoxesGen5(entry, read, T, state, party);
     // a hack with more boxes than these 24 (shared/hackprofiles.mjs – Boundless Black 2's 40): only part of the PC, so
     // handed on as catches (`box`), never as the whole PC – a Pokémon moved to box 25 isn't gone
@@ -1959,30 +2002,33 @@ function scanStep(read, size, gen, T, state, code = null) {
 
 /** Odd battle-flag reads in a row (Gen 5) after a battle value before the battle counts as over. */
 const OTHER_STREAK = 3;
+/** DS without a battle flag: a battle whose heap copies and battle structs haven't changed this long leaves the panel. */
+const BATTLE_QUIET_MS = 90000;
+
+/**
+ * Did the last DS battle leave the panel only because nothing changed in it for a while (no battle flag for this game
+ * yet – battleDS)? Then nobody knows whether it is over: the play view asks no "not caught" question for it
+ * (web/lib/missed.mjs MissedTracker.see `unsure`, #21).
+ */
+export const battleEndUnsure = (state) => !!state?.endUnsure;
 
 /**
  * Black/White and Black 2/White 2: the "battle flag" of the English games (addresses.json inBattle, 0x2100 in battle)
  * is a word of the battle's own code – the game loads its battle overlay (Black/White overlay 93, Black 2/White 2
  * overlay 167) over the field's overlay for each battle, and the field's code comes back when it ends. The other
- * languages (scanOnly) load it elsewhere, so the English address says nothing there, and the heap copies alone ended
- * every battle after 90 s (their HP never changes in Gen 5) – the "not caught" question came in the middle of the fight
- * (#87, forum). So the reader looks for these bytes of that code (Thumb, without any address in them; the English flag
- * word is the one at `flag`) on the reads of the heap search, and once they stand at exactly one place in RAM, that
- * place is the flag: those bytes there – battle; anything else – none (with the English flag's few odd reads in a row).
- * Checked against the overlays and ARM9 code of the four US/EU ROMs: in each, the bytes occur once – in that overlay,
- * at the English flag (Black 0x021D0798, White 0x021D07B8, Black 2 0x021B5138, White 2 0x021B5178) – and in the RAM
- * of White only during its battles (both rival battles, a wild battle), never in the house, town, lab or on Route 1.
- * The other languages' overlays haven't been checked (no such ROMs here): where these bytes aren't found, the reader
- * stays with the heap copies as before.
+ * languages and a hack with a game code of its own (scanOnly) load it elsewhere, so the English address says nothing
+ * there, and the heap copies alone ended every battle after 90 s (their HP never changes in Gen 5) – the "not caught"
+ * question came in the middle of the fight (#87, forum, #21).
+ * Where the code stands in this game comes from its own ROM (shared/live/battle5.mjs gen5BattleCode: its overlay table –
+ * LiveTables.withRom `battle5`); before the ROM's data is there, or where it has no answer, the reader looks for these
+ * bytes (shared/live/battle5.mjs BATTLE_CODE5, the English flag word at `flag`) on the reads of the heap search, and once
+ * they stand at exactly one place in RAM, that place is the flag: those bytes there – battle; anything else – none (with
+ * the English flag's few odd reads in a row). Where neither finds them the reader stays with the heap copies, which never
+ * end a battle by time alone (battleDS).
  */
-const BATTLE_CODE5 = {
-  bw: { bytes: Uint8Array.from([0x00, 0x21, 0x21, 0x54, 0x92, 0x30, 0x21, 0x54, 0x01, 0x20, 0x28, 0x60, 0x75, 0x4e, 0x70, 0x1e]), flag: 0 },
-  b2w2: { bytes: Uint8Array.from([0x30, 0x1c, 0xfc, 0x30, 0x03, 0x60, 0x20, 0x1f, 0x32, 0x50, 0x10, 0x1c, 0x00, 0x21, 0x03, 0x22, 0x00, 0x23, 0x00, 0x24]), flag: 12 },
-};
 export function battleCode5(entry) {
   if (entry?.gen !== 5 || !entry.scanOnly) return null;
-  const c = String(entry.match?.gameCode || '').slice(0, 3).toUpperCase();
-  return BATTLE_CODE5[c === 'IRB' || c === 'IRA' ? 'bw' : c === 'IRE' || c === 'IRD' ? 'b2w2' : ''] || null;
+  return BATTLE_CODE5[gen5CodeFamily(entry.match?.gameCode)] || null;
 }
 function findBytes(hay, needle) {
   const out = [];
@@ -2002,26 +2048,46 @@ function findBytes(hay, needle) {
   }
   return out;
 }
-function codeFlag(read, state, code) {
-  const b = read(state.g5codeAt, code.bytes.length);
+function codeFlag(read, state, at, bytes) {
+  const b = read(at, bytes.length);
   if (!b) return null;
   let on = true;
-  for (let k = 0; k < code.bytes.length && on; k++) on = b[k] === code.bytes[k];
+  for (let k = 0; k < bytes.length && on; k++) on = b[k] === bytes[k];
   if (on) {
     state.flagOn = true;
     state.otherStreak = 0;
     return true;
   }
+  // the field's code, as read there on the overworld this session (the same bytes a few reads in a row with no battle):
+  // the battle is over at once, like the English flag's overworld value. Anything else – a screen of the battle that
+  // loads over it, a read in the middle of the swap – only after a few reads in a row.
+  const sig = Array.prototype.join.call(b, ',');
+  if (state.flagOn && sig === state.g5off) {
+    state.flagOn = false;
+    state.otherStreak = OTHER_STREAK;
+    return false;
+  }
   state.otherStreak = (state.otherStreak || 0) + 1;
   if (state.flagOn && state.otherStreak < OTHER_STREAK) return true;
   state.flagOn = false;
+  state.g5offStreak = sig === state.g5offLast ? (state.g5offStreak || 0) + 1 : 0;
+  state.g5offLast = sig;
+  if (state.g5offStreak >= 3) state.g5off = sig;
   return false;
 }
 
-function battleFlag(entry, read, state = {}) {
-  // Black/White, Black 2/White 2 in another language: the battle code, once found (battleCode5)
-  const code = state.g5codeAt ? battleCode5(entry) : null;
-  if (code) return codeFlag(read, state, code);
+function battleFlag(entry, read, state = {}, T = null) {
+  // Black/White, Black 2/White 2 in another language, a hack built on one (scanOnly): the battle code where this ROM puts
+  // it (gen5BattleCode), else where the heap search found it (battleCode5) – never the English address: in another build
+  // it holds whatever code or data lands there, and two words as common as 0x2100 and 0x2800 (`movs r1, #0`,
+  // `cmp r0, #0`) can pass by at any address. Trusted once both had shown up there (up to 3.0.3), a word that changed
+  // in the middle of a battle ended it, and "not caught – mark the area?" came while the player was still throwing balls
+  // (#21). Nothing found yet: no flag – the heap copies decide (battleDS), and they never end a battle by time alone.
+  if (entry.gen === 5 && entry.scanOnly) {
+    if (T?.battle5) return codeFlag(read, state, T.battle5.at, T.battle5.bytes);
+    const code = state.g5codeAt ? battleCode5(entry) : null;
+    return code ? codeFlag(read, state, state.g5codeAt, code.bytes) : null;
+  }
   // only flags checked in a running game (addresses.json `verified`: HeartGold, Platinum, Pearl) – the community
   // addresses of the others haven't been, and a wrong flag would hide every battle
   if (!entry.inBattle?.addr || !entry.inBattle.verified) return null;
@@ -2035,19 +2101,17 @@ function battleFlag(entry, read, state = {}) {
     seen.add(on);
     state.flagOn = on;
     state.otherStreak = 0;
-    // The game's other languages (scanOnly) keep their static data elsewhere: the English address counts once this
-    // session has seen both its battle and its overworld value there. Before, whatever sat at it decided – a word that
-    // happened to read 0x2800 hid every battle, a random one ended battles at random (Gen 4: no question after a wild
-    // Pokémon got away). Until then the copies decide, as for a game without a flag.
+    // The game's other languages (scanOnly – Gen 4 here) keep their static data elsewhere: the English address counts
+    // once this session has seen both its battle and its overworld value there. Before, whatever sat at it decided – a
+    // word that happened to read 0x2800 hid every battle, a random one ended battles at random (Gen 4: no question after
+    // a wild Pokémon got away). Until then the copies decide, as for a game without a flag.
     if (entry.scanOnly && seen.size < 2) return null;
     return on;
   }
   // Black/White, Black 2/White 2: the flag has its battle values in every battle and any other value means none
   // (NDS-Ironmon-Tracker reads it the same way). The summary screen of Black 2, for one, sets 0x88C2 – left to the
   // copies, a freed copy of the catching demo's party read as a battle against its Patrat / Lillipup there (#9).
-  // The game's other languages (scanOnly) may keep the flag elsewhere: there only once this session has seen both its
-  // battle and its overworld value at that address.
-  if (entry.inBattle.othersNotInBattle && (!entry.scanOnly || state.flagSeen?.size === 2)) {
+  if (entry.inBattle.othersNotInBattle && !entry.scanOnly) {
     // straight out of a battle value, one odd read isn't the end of the battle yet (that would retire the battle's
     // copies for good): only a few in a row are – from the overworld, an odd value means "no battle" at once
     state.otherStreak = (state.otherStreak || 0) + 1;
@@ -2135,7 +2199,7 @@ function battleStructs(entry, read, state, party) {
 function battleDS(entry, read, T, state, party) {
   if (!party?.length) return null;
   const now = Date.now();
-  const flag = battleFlag(entry, read, state);
+  const flag = battleFlag(entry, read, state, T);
   const size = entry.gen === 5 ? 220 : 236;
   if (flag === false) {
     // overworld: nothing to scan. The battle structs keep this battle's opponent until the next one is sent out.
@@ -2145,15 +2209,25 @@ function battleDS(entry, read, T, state, party) {
       if (foe && saneBattleMon(foe)) state.bmonStale = foe.pid;
     }
     state.bmonHeld = null;
+    state.endUnsure = false;
     note(state, 'overworld', flag);
     if (state.candidates?.length) retireCopies(read, size, entry.gen, T, state);
     state.battle = null;
-    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = null;
+    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = state.g5hpSig = null;
     state.scan = null;
     state.candidates = null;
     return null;
   }
-  const code = battleCode5(entry);
+  // The flag reads odd but still counts as the battle (a few odd reads in a row end it – OTHER_STREAK): nothing new is
+  // taken from the copies meanwhile. The battle may be over already – a caught Pokémon's copy is one of the player's
+  // now, and the "opponent" would be whatever party is left in the heap: White 2 showed Bianca's Lillipup from the
+  // catching demo for a moment after a Patrat was caught (measured), and the question asked about it as "not caught".
+  if (flag === true && state.otherStreak > 0 && state.battle?.enemy) {
+    note(state, 'held (odd flag)', flag);
+    return { ...state.battle, held: true };
+  }
+  // (the battle code looked for in RAM only where the ROM didn't say where it is)
+  const code = T?.battle5 ? null : battleCode5(entry);
   scanStep(read, size, entry.gen, T, state, code);
   if (flag && !state.candidates?.length) scanStep(read, size, entry.gen, T, state, code); // battle just began: hurry
   // one of the player's Pokémon: its PID *and* its species (a copy is never mid-evolution). Wild Pokémon carry the player's
@@ -2201,7 +2275,13 @@ function battleDS(entry, read, T, state, party) {
       // wild mons carry the player's ID too. The opponent also has a frozen copy (the battle setup) next to
       // the live one – the live one is the one that has taken damage.
       const hp = mons.reduce((n, m) => n + m.hp, 0);
-      if (!enemy || (enemy.sig === mons.map((m) => m.pid).join() && hp < enemy.hp)) enemy = { addr, mons, hp, sig: mons.map((m) => m.pid).join() };
+      // (a lone Pokémon without any trainer – ID 0 / 0 – is a catching demo's, left in the heap: Bianca's Lillipup and
+      // Purrloin in Boundless Black 2, measured. Never the opponent while there is another party: a session that began
+      // after the demo never saw it end, so its copies weren't put aside – the panel showed the demo's Purrloin while the
+      // player fought a Skwovet, and "Purrloin not caught?" would have followed)
+      const lone = mons.length === 1 && /-0-0$/.test(mons[0].key || '');
+      const sig = mons.map((m) => m.pid).join();
+      if (!enemy || (enemy.lone && !lone) || (enemy.lone === lone && enemy.sig === sig && hp < enemy.hp)) enemy = { addr, mons, hp, sig, lone };
     }
   }
   state.heldCopies = nextHeld;
@@ -2251,7 +2331,11 @@ function battleDS(entry, read, T, state, party) {
   const saveSig = party.map((m) => `${m.pid}:${m.level}:${m.hp}:${m.maxHp}`).join();
   if (enemy && state.battleStartSig === undefined) state.battleStartSig = saveSig;
   const over = flag === null && state.battleStartSig !== undefined && saveSig !== state.battleStartSig;
-  const on = flag ?? (!over && ((!!enemy && now - (state.enemySince || 0) < 90000) || anyDiff));
+  // (no flag, nothing changed for 90 s: off the panel – but that alone doesn't say the battle is over. The player may be
+  // thinking, in the bag, throwing balls that miss – none of that touches the heap copies in Gen 5. `endUnsure` says so,
+  // and a battle that ended that way is never asked about as "not caught" – web/lib/missed.mjs, #21)
+  const quiet = flag === null && !over && !!enemy && !anyDiff && now - (state.enemySince || 0) >= BATTLE_QUIET_MS;
+  const on = flag ?? (!over && ((!!enemy && !quiet) || anyDiff));
   if (!on || !enemy) {
     // the battle flag says the battle goes on, but no opponent copy could be read this poll (being rewritten, the
     // heap search between two passes): keep showing the last one instead of blanking the panel until the next read
@@ -2259,10 +2343,13 @@ function battleDS(entry, read, T, state, party) {
       note(state, 'held (no copy)', flag);
       return { ...state.battle, held: true };
     }
-    if (flag === null && state.battle) retireCopies(read, size, entry.gen, T, state); // battle ended (no flag)
+    if (flag === null && state.battle) {
+      retireCopies(read, size, entry.gen, T, state); // battle ended (no flag)
+      state.endUnsure = quiet;
+    }
     state.battleStartSig = undefined;
     state.battle = null;
-    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = null;
+    state.battleHp = state.activePid = state.g5order = state.g5foeOrder = state.g5ill = state.g5hpSig = null;
     return null;
   }
   // The active opponent: first one still standing (trainers send them in order). Gen 5: the copies keep the HP the
@@ -2270,6 +2357,12 @@ function battleDS(entry, read, T, state, party) {
   // the panel at 0 HP while the next one fought).
   const structs = entry.gen === 5 ? gen5Structs(read, state, [...enemy.mons, ...party], copies) : null;
   const hps = structs && new Map([...structs].map(([pid, x]) => [pid, x.hp]));
+  // (no flag: HP changing in the battle's own structs is the battle going on – the heap copies keep the HP it began with)
+  if (hps && flag === null) {
+    const hs = [...hps].join();
+    if (state.g5hpSig != null && hs !== state.g5hpSig) state.enemySince = now;
+    state.g5hpSig = hs;
+  }
   const hpOf = (m) => hps?.get(m.pid) ?? m.hp;
   // (Gen 5: the battle order says who is out – gen5Foe; Diamond/Pearl/Platinum: the battle's own BattleMon of the
   // opponent – foeOutDS)
@@ -2295,6 +2388,7 @@ function battleDS(entry, read, T, state, party) {
   const index = live || real ? (hit >= 0 ? hit : Math.max(0, party.findIndex(standing))) : null;
   const cur = index !== null ? byPid.get(party[index].pid) || party[index] : null;
   note(state, `heap ${foe.species}/${foe.level}`, flag);
+  state.endUnsure = false;
   // Gen 5: the HP the battle shows (the copies keep the starting HP) – the opponent's, and the player's Pokémon that is
   // out (the one of the team that has a battle struct)
   let active = cur ? { index, hp: cur.hp, maxHp: cur.maxHp, status: cur.status } : null;
@@ -2369,7 +2463,22 @@ function catchingDemo(entry, foreign) {
   if (!d || ones.length < 2) return null;
   const wild = ones.find((m) => m.level === 2 && d.wild.includes(m.species));
   const tutor = ones.find((m) => m !== wild && m.level >= 5 && d.tutor.includes(m.species));
-  return wild && tutor ? wild : null;
+  if (!wild || !tutor) return null;
+  // (Gen 5: only the demo's two parties – their copies – and nothing else: a battle with an opponent of its own next to
+  // the demo's leftovers is the player's. Boundless Black 2, a session that began after the demo: a wild Skwovet's
+  // battle read as the demo again, measured)
+  if (entry.gen === 5 && !foreign.every((mons) => mons.length === 1 && (mons[0].pid === wild.pid || mons[0].pid === tutor.pid))) return null;
+  return wild;
+}
+/**
+ * One Pokémon of a catching demo's (DS_DEMOS): the NPC's (its species, Lv. 5 or more, not the player's – `trainer`
+ * "TID-SID" where known) or the wild one it catches (Lv. 2). The parties of the demo stay in the heap after it.
+ */
+function demoMon(entry, m, trainer = null) {
+  const d = DS_DEMOS.find((x) => x.games.test(String(entry.id || '')));
+  if (!d || !m) return false;
+  if (m.level === 2 && d.wild.includes(m.species)) return true;
+  return m.level >= 5 && d.tutor.includes(m.species) && !(trainer && m.key?.endsWith(`-${trainer}`));
 }
 
 /** Gen 5: the opponent's status condition from its battle struct (gen5Sick) – none when the struct isn't found. */
