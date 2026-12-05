@@ -66,6 +66,8 @@ const ALOLA = {
 export const hasMega = (species) => species in MEGA || species in MEGA_XY || species in PRIMAL;
 /** Mega X and Mega Y: the two species with two Megas. */
 export const megaXY = (species) => species in MEGA_XY;
+/** Does `species` have an Alolan form (form 1 from Sun/Moon on; an expanded GBA engine's – gen3Forms – too). */
+export const hasAlola = (species) => species in ALOLA;
 
 /**
  * What the form is called, as a key for the UI ('mega', 'megaX', 'megaY', 'primal', 'alola') – or null for the species'
