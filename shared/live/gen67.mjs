@@ -130,6 +130,23 @@ export function pk6Mon(raw, gen) {
   };
 }
 
+/**
+ * Why pk6Mon turns a slot down – for the diagnostics only (Save diagnostics): which check failed and the numbers it
+ * looked at (species, status, level, HP and stat words – nothing else of the player's). From community PR #78
+ * (QuantumBoy-729): a slot turned down hides every Pokémon behind it, so this names catches the tracker never saw.
+ */
+export function pk6Why(raw, gen) {
+  const { data: d, checksumOk } = decryptPK6(raw);
+  const species = u16(d, 0x08);
+  const info = { species, status: u32(d, 0xe8), level: d[0xec], hp: u16(d, 0xf0), maxHp: u16(d, 0xf2), stats: [0xf4, 0xf6, 0xf8, 0xfa, 0xfc].map((o) => u16(d, o)), egg: !!(u32(d, 0x74) & 0x40000000) };
+  if (!checksumOk) return { why: 'checksum', ...info };
+  if (!species || species > (gen >= 7 ? 807 : 721)) return { why: 'species', ...info };
+  if (!statusOk(info.status)) return { why: 'status', ...info };
+  if (info.egg ? info.level > 100 || info.hp > info.maxHp : info.level < 1 || info.level > 100 || !info.maxHp || info.hp > info.maxHp) return { why: 'level/hp', ...info };
+  if ([info.maxHp, ...info.stats].some((v) => v > 999)) return { why: 'stat', ...info };
+  return { why: 'other', ...info };
+}
+
 /** The 260-byte PK6/PK7 of RAM slot `i` in a 6-slot party region. */
 export function slotBytes(region, i) {
   const at = i * SLOT_STRIDE;
@@ -149,7 +166,7 @@ const BAD_EGG_READS = 3;
  * is a Bad Egg, not a write in progress – it is skipped (no party member) instead of ending the party there (it hid
  * every Pokémon behind it – in slot 0 the whole team, for good).
  */
-export function partyFromRegion(region, gen, bad = null) {
+export function partyFromRegion(region, gen, bad = null, rejected = null) {
   if (!region || region.length < PARTY_BYTES) return null;
   const party = [];
   for (let i = 0; i < 6; i++) {
@@ -157,6 +174,8 @@ export function partyFromRegion(region, gen, bad = null) {
     if (raw.every((b) => b === 0)) break;
     const m = pk6Mon(raw, gen);
     if (!m) {
+      // (diagnostics: a slot that holds data but isn't taken – #78)
+      if (rejected && i > 0 && u32(raw, 0)) rejected.push({ slot: i, ...pk6Why(raw, gen) });
       if (bad && !decryptPK6(raw).checksumOk) {
         const sig = Array.prototype.join.call(raw.subarray(0, 64), ',');
         bad[i] = bad[i]?.sig === sig ? { sig, n: bad[i].n + 1 } : { sig, n: 1 };
@@ -375,7 +394,8 @@ export function readGen67(entry, read, state = {}) {
   if (!addrs.length) return null;
   const seen = (state.g67Seen ||= {});
   const cands = addrs.map((a, i) => {
-    const { region, ordered } = slotsAt(read, hex(a.addr ?? a));
+    const at = hex(a.addr ?? a);
+    const { region, ordered } = slotsAt(read, at);
     // (diagnostics: the party rearranged in the game – read in the game's order, not memory order; once per order)
     if (ordered && ordered.order.some((j, k) => j !== k) && state.g67Order !== ordered.order.join('')) {
       state.g67Order = ordered.order.join('');
@@ -383,16 +403,34 @@ export function readGen67(entry, read, state = {}) {
     }
     // (Bad Egg counters per address: the update's addresses are tried in turn)
     const bad = ((state.g67Bad ||= {})[i] ||= {});
-    const party = partyFromRegion(region, entry.gen, bad);
+    const rejected = state.onDiag ? [] : null;
+    const party = partyFromRegion(region, entry.gen, bad, rejected);
+    // (diagnostics, only when it changes – #78: how many Pokémon were read at which place, and the slots that held data
+    // but were turned down)
+    if (state.onDiag && (party || rejected.length) && (i === state.g67 || rejected.length)) {
+      const note = JSON.stringify([i, party?.map((m) => m.species) || [], rejected.map((x) => [x.slot, x.why, x.status, x.level])]);
+      if (note !== (state.g67Notes ||= {})[i]) {
+        state.g67Notes[i] = note;
+        state.onDiag({ type: 'party3ds', version: a.version || (a.found ? 'found' : null), count: party?.length || 0, species: party?.map((m) => m.species) || [], rejected });
+      }
+    }
     const sig = party ? regionSig(region.subarray(0, PARTY_BYTES)) : null;
-    const changed = !!party && seen[i]?.sig != null && seen[i].sig !== sig;
-    seen[i] = { sig };
-    return { i, a, party, changed };
+    // (`fresh`: the first read at this place – a party object the heap search just found; the place a search found
+    // before it had other bytes, and that is no change)
+    const fresh = seen[i]?.at !== at;
+    const changed = !!party && !fresh && seen[i]?.sig != null && seen[i].sig !== sig;
+    seen[i] = { sig, at };
+    return { i, a, party, changed, fresh };
   });
+  const lock0 = state.g67 != null ? cands[state.g67] : null;
+  // (a party object the search found counts only while it is the player's – one of the locked team's trainer: a heap
+  // block reused for another party later, an opponent's, is never read as the team)
+  const owner = new Set((lock0?.party || []).map(tidSid));
+  for (const c of cands) if (c.party && c.a.found && c !== lock0 && owner.size && !c.party.some((m) => owner.has(tidSid(m)))) c.party = null;
   const valid = cands.filter((c) => c.party);
   if (!valid.length) return null;
   const pref = state.ctrVersion ? cands.find((c) => c.a.version === state.ctrVersion && c.party) : null;
-  const lock = state.g67 != null ? cands[state.g67] : null;
+  const lock = lock0;
   let pick;
   let why = null;
   if (lock?.party) {
@@ -402,9 +440,16 @@ export function readGen67(entry, read, state = {}) {
     else if (moving) state.g67Stale = (state.g67Stale || 0) + 1;
     // another place holds the locked team and more (a catch the locked place doesn't show): that one is the game's
     const keys = new Set(lock.party.map((m) => m.key));
+    // (every Pokémon the locked place has shown this session: a Pokémon new to it is a catch, one it showed before –
+    // deposited in the PC since – is no reason to move to a place that still has it)
+    const shown = state.g67Keys || {};
     const grew = valid.find((c) => c !== lock && c.party.length > lock.party.length && lock.party.every((m) => c.party.some((x) => x.key === m.key)) && !c.party.every((m) => keys.has(m.key)));
+    // A party object the heap search just found that already holds the catch wins on its first read (3.2.2, ticket #98:
+    // the search runs when a wild battle ends and before "not caught?" is asked – by then the catch is usually in the
+    // game's party, and waiting for that place to change again kept the catch hidden until the next battle)
+    const caught = !!grew && grew.fresh && !!grew.a.found && grew.party.every((m) => keys.has(m.key) || !shown[m.key]);
     if (moving && state.g67Stale >= STALE_CHANGES) [pick, why] = [moving, 'stale'];
-    else if (grew && grew.changed) [pick, why] = [grew, 'grew'];
+    else if (grew && (grew.changed || caught)) [pick, why] = [grew, 'grew'];
     // (locked before the update was known – never back once a stale copy was left)
     else if (pref && pref !== lock && !state.g67Moved) [pick, why] = [pref, 'update'];
     else pick = lock;
@@ -423,6 +468,7 @@ export function readGen67(entry, read, state = {}) {
   }
   state.g67 = pick.i;
   const { party, a } = pick;
+  for (const m of party) (state.g67Keys ||= {})[m.key] = 1;
   // fewer Pokémon than last time: only once a second read agrees (a slot the game is rewriting ends the party early)
   const sig = party.map((m) => m.key).join();
   if (state.g67Len && party.length < state.g67Len && state.g67Shrink !== sig) {
