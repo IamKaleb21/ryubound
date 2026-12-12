@@ -25,6 +25,12 @@ pub struct Config {
     pub sav: Option<PathBuf>,
     /// Hold this joypad button for a few frames every `every` frames (the bench's way past the title).
     pub tap: Option<(u32, u64)>,
+    /// Where timestamped backups of `sav` go before the session (None: no backup).
+    pub backup_dir: Option<PathBuf>,
+    /// This player's name on the relay and in the page's panel.
+    pub player: String,
+    /// Relay to send this player's state to and receive the room's from (None: play alone).
+    pub relay: Option<ryu_frontend::net::RelayConfig>,
 }
 
 /// Frames a tapped button stays held, as `ryu-frontend --tap` does.

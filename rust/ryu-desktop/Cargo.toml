@@ -9,10 +9,15 @@ description = "Tauri 2 spike: Boundless Black 2 on a WebGL2 canvas fed by the Ru
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+gilrs = "0.11.2"
 retro-rs = { version = "0.7.1", default-features = false }
+ryu-core = { version = "0.1.0", path = "../ryu-core" }
 ryu-frontend = { version = "0.1.0", path = "../ryu-frontend" }
+ryu-relay = { version = "0.1.0", path = "../ryu-relay" }
 sdl3 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1.54.2", features = ["rt", "net"] }
 tungstenite = "0.30.0"
