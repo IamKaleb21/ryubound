@@ -233,7 +233,7 @@ mod tests {
 
     /// Build a synthetic main-RAM view: pointer at 0x24, count and slots filled.
     fn fake_ram(ptr: u32, count: u32) -> Vec<u8> {
-        let base = ptr.checked_sub(DS_RAM_START).unwrap_or(0) as usize;
+        let base = ptr.saturating_sub(DS_RAM_START) as usize;
         let mut ram = vec![0u8; base + ram_len()];
         let ptr_off = (PARTY_PTR_ADDR - DS_RAM_START) as usize;
         ram[ptr_off..ptr_off + 4].copy_from_slice(&ptr.to_le_bytes());

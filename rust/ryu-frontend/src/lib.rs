@@ -1,0 +1,1009 @@
+//! Minimal libretro frontend for Boundless Black 2.
+//!
+//! `ryu-frontend <core.so> <rom.nds>` opens a window running the ROM with sound,
+//! maps the keyboard to the DS buttons and the mouse (on the bottom screen) to
+//! the touch screen, and every ~2 seconds dumps the B2W2 party block read out of
+//! the core's memory map.
+//!
+//! `ryu-frontend <core.so> <rom.nds> --headless <frames>` skips SDL entirely and
+//! only proves the core loads and the RAM dump works.
+
+mod input;
+pub mod net;
+mod ram;
+mod script;
+mod species;
+mod sram;
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use retro_rs::Emulator;
+use retro_rs::input::{Input, Pointer};
+use retro_rs::libretro::retro_pixel_format::{
+    self, RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565, RETRO_PIXEL_FORMAT_XRGB8888,
+};
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::Keycode;
+use sdl3::mouse::MouseButton;
+use sdl3::pixels::PixelFormat;
+
+/// Fallback frame count when the window cannot be created (CI, no display).
+const FALLBACK_HEADLESS_FRAMES: u64 = 300;
+
+/// Window scaling applied to the core's framebuffer.
+const WINDOW_SCALE: u32 = 2;
+
+/// Run the emulator with these options until the window closes (or the headless frames run out).
+pub fn run(args: Args) -> Result<(), String> {
+    let mut emu = Emulator::create(&args.core, &args.rom);
+    // The save goes in before the first frame, as RetroArch loads `.srm` files.
+    if let Some(sav) = &args.sav {
+        let n = sram::load(&mut emu, sav)?;
+        eprintln!("battery save: loaded {n} bytes from {}", sav.display());
+    }
+    // One frame so the core publishes its framebuffer size, pixel format and fps.
+    emu.run(&[]);
+
+    let fps = sane_fps(emu.get_video_fps());
+    let sample_rate = emu.get_audio_sample_rate();
+    let (fb_w, fb_h) = emu.framebuffer_size();
+    let format = emu.pixel_format();
+    eprintln!(
+        "core loaded: {fb_w}x{fb_h} px, {fps:.3} fps, {sample_rate:.0} Hz, format {format:?}, {} memory regions",
+        emu.memory_regions().len()
+    );
+    for (i, region) in emu.memory_regions().iter().enumerate() {
+        eprintln!(
+            "  region {i}: name={:?} start=0x{:08X} len=0x{:X} select=0x{:X}",
+            region.name, region.start, region.len, region.select
+        );
+    }
+
+    let steps = match &args.script {
+        Some(path) => script::parse(
+            &std::fs::read_to_string(path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?,
+        )?,
+        None => Vec::new(),
+    };
+    let code = game_code(&args.rom)?;
+    // The hack's species table and names, read from the ROM; without them only retail numbers
+    // (1..=649) read as a team.
+    let (table, names) = match (
+        ryu_core::names::species_table(&args.rom),
+        ryu_core::names::species_names_from_file(&args.rom),
+    ) {
+        (Ok(table), Ok(names)) => {
+            eprintln!("species: {} names from the ROM", names.len());
+            (Some(table), names)
+        }
+        (Err(err), _) | (_, Err(err)) => {
+            eprintln!("species: cannot read the ROM's species ({err}); retail numbers only");
+            (None, Vec::new())
+        }
+    };
+    let names = species::by_species(table.as_ref().unwrap_or(&serde_json::Value::Null), &names);
+    // Zone ids → the names the town signs show; also what tells a real zone from boot-time noise.
+    let places = match ryu_core::places::Places::from_file(&args.rom) {
+        Ok(places) => {
+            eprintln!("places: {} zones from the ROM", places.zones());
+            Some(places)
+        }
+        Err(err) => {
+            eprintln!("places: cannot read the ROM's zones ({err}); zone ids only");
+            None
+        }
+    };
+    let mut dump = Reporter {
+        every: ((fps * 2.0).round() as u64).max(1),
+        layout: ram::layout_for_game_code(&code),
+        tracker: ryu_core::party::PartyTracker::new(table),
+        names,
+        places,
+        battle: battle_flag(&args.rom),
+        game_code: code.clone(),
+        relay: args.relay.clone().map(net::Relay::spawn),
+        hex: args.hex,
+    };
+    eprintln!(
+        "game code {:?}: party at ptr + 0x{:X}",
+        String::from_utf8_lossy(&code),
+        dump.layout.slots_offset
+    );
+
+    if let Some(frames) = args.headless {
+        run_headless(&mut emu, frames, &mut dump, args.tap, &steps);
+    } else if let Err(err) = run_windowed(&mut emu, fps, sample_rate, fb_w, fb_h, format, &mut dump)
+    {
+        eprintln!(
+            "window unavailable ({err}); falling back to {FALLBACK_HEADLESS_FRAMES} headless frames"
+        );
+        run_headless(
+            &mut emu,
+            FALLBACK_HEADLESS_FRAMES,
+            &mut dump,
+            args.tap,
+            &steps,
+        );
+    }
+
+    if let Some(shot) = &args.shot {
+        let pitch = emu.framebuffer_pitch();
+        let (w, h) = emu.framebuffer_size();
+        let mut pixels = Vec::new();
+        emu.peek_framebuffer(|fb| convert(fb, pitch, w, h, format, &mut pixels))
+            .map_err(|err| format!("no frame to save: {err:?}"))?;
+        std::fs::write(shot, ppm(&pixels, w, h))
+            .map_err(|err| format!("cannot write {}: {err}", shot.display()))?;
+        eprintln!("screenshot: {}", shot.display());
+    }
+
+    if let Some(path) = &args.dump_ram {
+        let view = ram_view(&emu);
+        let bytes = view
+            .bytes_at(
+                ram::DS_RAM_START,
+                (ram::DS_RAM_END - ram::DS_RAM_START) as usize,
+            )
+            .unwrap_or_default();
+        std::fs::write(path, bytes)
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        eprintln!("ram dump: {} bytes to {}", bytes.len(), path.display());
+    }
+
+    if let Some(sav) = &args.sav {
+        let n = sram::store(&emu, sav)?;
+        eprintln!("battery save: wrote {n} bytes to {}", sav.display());
+    }
+    Ok(())
+}
+
+/// Arguments of the binary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Args {
+    pub core: PathBuf,
+    pub rom: PathBuf,
+    pub headless: Option<u64>,
+    /// Battery save loaded at start and written back on exit.
+    pub sav: Option<PathBuf>,
+    /// Headless only: tap this joypad button every N frames (to get past menus).
+    pub tap: Option<Tap>,
+    /// Write the last frame to this file as a binary PPM.
+    pub shot: Option<PathBuf>,
+    /// Write the DS main RAM (from 0x02000000) to this file at the end.
+    pub dump_ram: Option<PathBuf>,
+    /// Send the team to this relay (`--relay`, `--room`, `--player`).
+    pub relay: Option<net::RelayConfig>,
+    /// Also print the raw party slots in hex.
+    pub hex: bool,
+    /// Headless only: input script (see `script.rs`).
+    pub script: Option<PathBuf>,
+}
+
+/// Reads the team every `every` frames, prints it and sends it to the relay.
+struct Reporter {
+    every: u64,
+    layout: ram::PartyLayout,
+    tracker: ryu_core::party::PartyTracker,
+    /// Reported species number → name.
+    names: std::collections::HashMap<u32, String>,
+    places: Option<ryu_core::places::Places>,
+    /// Where the game keeps its in-battle flag, found in the ROM's overlays.
+    battle: Option<ryu_core::battle::BattleFlag>,
+    game_code: Vec<u8>,
+    relay: Option<net::Relay>,
+    hex: bool,
+}
+
+impl Reporter {
+    fn tick(&mut self, emu: &Emulator, frame: u64) {
+        if !frame.is_multiple_of(self.every) {
+            return;
+        }
+        let view = ram_view(emu);
+        if self.hex {
+            for line in ram::render_dump(&view, self.layout, &format!("[ram f{frame}]")) {
+                println!("{line}");
+            }
+        }
+        let core = view
+            .party_ptr()
+            .and_then(|ptr| ryu_core::party::core_window(view.data, ptr, self.layout.slots_offset));
+        let Some(core) = core else {
+            println!("[team f{frame}] party pointer not readable");
+            return;
+        };
+        match self.tracker.update(core) {
+            Ok(Some(team)) => {
+                let badges = ryu_core::progress::badges(view.data, &self.game_code);
+                let battle = self
+                    .battle
+                    .as_ref()
+                    .and_then(|flag| ryu_core::battle::in_battle(view.data, flag));
+                let (zone, place) = checked_zone(
+                    ryu_core::progress::zone(view.data, &self.game_code),
+                    self.places.as_ref(),
+                );
+                println!(
+                    "[team f{frame}] zone {} badges {}{} | {}",
+                    zone.map_or("?".into(), |z| match place {
+                        Some(p) => format!("{z} ({p})"),
+                        None => z.to_string(),
+                    }),
+                    badges.map_or("?".into(), |b| b.to_string()),
+                    if battle == Some(true) {
+                        " [battle]"
+                    } else {
+                        ""
+                    },
+                    team_summary(&team)
+                );
+                if let Some(relay) = &mut self.relay {
+                    let mut party = ryu_core::party::party_json(&team);
+                    for (member, mon) in party.as_array_mut().into_iter().flatten().zip(&team) {
+                        if let Some(name) = self.names.get(&u32::from(mon.species)) {
+                            member["name"] = serde_json::Value::from(name.as_str());
+                        }
+                    }
+                    relay.send(net::state_message(&net::State {
+                        party,
+                        zone,
+                        place,
+                        badges,
+                        battle,
+                    }));
+                }
+            }
+            Ok(None) => println!("[team f{frame}] no team"),
+            Err(err) => eprintln!("[team f{frame}] cannot read the team: {err}"),
+        }
+    }
+}
+
+/// The in-battle flag of this ROM. The ROM is memory-mapped, so only the header, the overlay
+/// table and the overlays are read from disk, not the whole cartridge.
+fn battle_flag(rom: &std::path::Path) -> Option<ryu_core::battle::BattleFlag> {
+    let file = std::fs::File::open(rom).ok()?;
+    // SAFETY: the mapping is read-only and dropped before this function returns; ryu never writes
+    // the ROM, and a file changed by another program meanwhile can only make the search fail,
+    // which `from_rom` reports as `None`.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let flag = ryu_core::battle::BattleFlag::from_rom(&map);
+    match &flag {
+        Some(_) => eprintln!("battle: in-battle flag found in the ROM's overlays"),
+        None => eprintln!("battle: no in-battle flag in this ROM; battle state unknown"),
+    }
+    flag
+}
+
+/// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
+/// it, ids the table does not name (boot-time noise, zones with no sign) are dropped.
+fn checked_zone(
+    zone: Option<u16>,
+    places: Option<&ryu_core::places::Places>,
+) -> (Option<u16>, Option<&str>) {
+    match (zone, places) {
+        (Some(z), Some(places)) => match places.name(z) {
+            Some(name) => (Some(z), Some(name)),
+            None => (None, None),
+        },
+        (zone, _) => (zone, None),
+    }
+}
+
+/// One line per read: `#1 BULBA Lv11 33/33, ...`, with `(dead)` on the fallen.
+fn team_summary(team: &[ryu_core::party::Mon]) -> String {
+    team.iter()
+        .map(|m| {
+            let name = if m.nickname.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", m.nickname)
+            };
+            let dead = if m.dead { " (dead)" } else { "" };
+            format!(
+                "#{}{name} Lv{} {}/{}{dead}",
+                m.species, m.level, m.hp, m.max_hp
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The 4-byte game code from the `.nds` header (offset 0x0C).
+fn game_code(rom: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut header = [0u8; 0x10];
+    std::fs::File::open(rom)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|err| format!("cannot read the header of {}: {err}", rom.display()))?;
+    Ok(header[0x0C..0x10].to_vec())
+}
+
+/// A button tapped periodically in headless runs.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Tap {
+    pub button: u32,
+    pub every: u64,
+}
+
+/// Frames a tapped button stays held.
+const TAP_HOLD: u64 = 6;
+
+impl Args {
+    /// Play `rom` on the `core` in a window, with everything else off.
+    pub fn new(core: impl Into<PathBuf>, rom: impl Into<PathBuf>) -> Args {
+        Args {
+            core: core.into(),
+            rom: rom.into(),
+            headless: None,
+            sav: None,
+            tap: None,
+            shot: None,
+            dump_ram: None,
+            relay: None,
+            hex: false,
+            script: None,
+        }
+    }
+}
+
+impl Tap {
+    /// `"a:60"` → tap A every 60 frames.
+    fn parse(spec: &str) -> Result<Tap, String> {
+        let (name, every) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("--tap {spec:?}: expected <button>:<frames>"))?;
+        let button = script::button_id(name)
+            .ok_or_else(|| format!("--tap: unknown button {:?}", name.to_ascii_lowercase()))?;
+        let every = every
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("--tap {spec:?}: frames must be a positive number"))?;
+        Ok(Tap { button, every })
+    }
+
+    fn pressed(self, frame: u64) -> bool {
+        frame >= self.every && frame % self.every < TAP_HOLD
+    }
+}
+
+pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut headless = None;
+    let mut sav = None;
+    let mut tap = None;
+    let mut shot = None;
+    let mut dump_ram = None;
+    let mut relay_url = None;
+    let mut room = None;
+    let mut player = None;
+    let mut hex = false;
+    let mut script = None;
+    while let Some(arg) = argv.next() {
+        match arg.as_str() {
+            "--sav" => {
+                sav = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--sav needs a path".to_string())?,
+                ));
+            }
+            "--hex" => hex = true,
+            "--script" => {
+                script = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--script needs a path".to_string())?,
+                ));
+            }
+            "--relay" | "--room" | "--player" => {
+                let value = argv.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                match arg.as_str() {
+                    "--relay" => relay_url = Some(value),
+                    "--room" => room = Some(value),
+                    _ => player = Some(value),
+                }
+            }
+            "--dump-ram" => {
+                dump_ram = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--dump-ram needs a path".to_string())?,
+                ));
+            }
+            "--shot" => {
+                shot = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--shot needs a path".to_string())?,
+                ));
+            }
+            "--tap" => {
+                let spec = argv
+                    .next()
+                    .ok_or_else(|| "--tap needs <button>:<frames>".to_string())?;
+                tap = Some(Tap::parse(&spec)?);
+            }
+            "--headless" => {
+                let count = argv
+                    .next()
+                    .ok_or_else(|| "--headless needs a frame count".to_string())?;
+                let frames = count
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid frame count {count:?}"))?;
+                headless = Some(frames);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other:?}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(format!(
+            "usage: ryu-frontend <core.so> <rom.nds> [--sav <file>] [--headless <frames>] [--tap <button>:<frames>] (got {} paths)",
+            positional.len()
+        ));
+    }
+    Ok(Args {
+        core: PathBuf::from(&positional[0]),
+        rom: PathBuf::from(&positional[1]),
+        headless,
+        sav,
+        tap,
+        shot,
+        dump_ram,
+        relay: relay_url.map(|url| net::RelayConfig {
+            url,
+            room: room.unwrap_or_else(|| "boundless".into()),
+            player: player
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_else(|| "player".into()),
+        }),
+        hex,
+        script,
+    })
+}
+
+fn sane_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 1.0 {
+        fps
+    } else {
+        60.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_windowed(
+    emu: &mut Emulator,
+    fps: f64,
+    sample_rate: f64,
+    fb_w: usize,
+    fb_h: usize,
+    format: retro_pixel_format,
+    dump: &mut Reporter,
+) -> Result<(), String> {
+    let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
+    let video = sdl.video().map_err(|e| format!("SDL video: {e}"))?;
+    let window = video
+        .window(
+            "ryu-frontend",
+            fb_w as u32 * WINDOW_SCALE,
+            fb_h as u32 * WINDOW_SCALE,
+        )
+        .position_centered()
+        .build()
+        .map_err(|e| format!("SDL window: {e}"))?;
+    let mut canvas =
+        sdl3::render::create_renderer(window, None).map_err(|e| format!("SDL renderer: {e:?}"))?;
+    let texture_creator = canvas.texture_creator();
+    let mut texture = texture_creator
+        .create_texture_streaming(Some(PixelFormat::ARGB8888), fb_w as u32, fb_h as u32)
+        .map_err(|e| format!("SDL texture: {e}"))?;
+
+    let audio = sdl.audio().ok();
+    let audio_output = audio
+        .as_ref()
+        .and_then(|audio| match open_audio(audio, sample_rate) {
+            Ok(output) => Some(output),
+            Err(err) => {
+                eprintln!("audio disabled: {err}");
+                None
+            }
+        });
+    // Half a second of stereo samples; enough to absorb jitter, small enough to stay in sync.
+    let max_queued = (sample_rate * 2.0 * 0.5) as usize;
+
+    let mut event_pump = sdl.event_pump().map_err(|e| format!("SDL events: {e}"))?;
+    let mut held: HashSet<Keycode> = HashSet::new();
+    let mut mouse = (0.0f32, 0.0f32);
+    let mut mouse_down = false;
+    let mut pixels: Vec<u32> = Vec::with_capacity(fb_w * fb_h);
+    let frame_time = Duration::from_secs_f64(1.0 / fps);
+    let mut next_frame = Instant::now();
+    let mut frame: u64 = 0;
+
+    loop {
+        for event in event_pump.poll_iter() {
+            match event {
+                Event::Quit { .. } => return Ok(()),
+                Event::KeyDown {
+                    keycode: Some(Keycode::Escape),
+                    repeat: false,
+                    ..
+                } => return Ok(()),
+                Event::KeyDown {
+                    keycode: Some(code),
+                    repeat: false,
+                    ..
+                } => {
+                    held.insert(code);
+                }
+                Event::KeyUp {
+                    keycode: Some(code),
+                    ..
+                } => {
+                    held.remove(&code);
+                }
+                Event::MouseMotion { x, y, .. } => mouse = (x, y),
+                Event::MouseButtonDown {
+                    mouse_btn: MouseButton::Left,
+                    ..
+                } => mouse_down = true,
+                Event::MouseButtonUp {
+                    mouse_btn: MouseButton::Left,
+                    ..
+                } => mouse_down = false,
+                Event::Window {
+                    win_event: WindowEvent::FocusLost,
+                    ..
+                } => {
+                    held.clear();
+                    mouse_down = false;
+                }
+                _ => {}
+            }
+        }
+
+        let buttons = input::buttons_from_mask(input::button_mask(held.iter().copied()));
+        let pointer = if mouse_down {
+            let (win_w, win_h) = canvas.window().size();
+            let scale_x = fb_w as f32 / win_w as f32;
+            let scale_y = fb_h as f32 / win_h as f32;
+            let (_, bottom) = input::Rect::new(0, 0, fb_w as i32, fb_h as i32).split_vertical();
+            input::touch_point(mouse.0 * scale_x, mouse.1 * scale_y, bottom)
+                .map(|(x, y)| Pointer(vec![(x, y)]))
+        } else {
+            None
+        };
+        let inputs = [Input {
+            joypad: Some(buttons),
+            pointer,
+            ..Input::default()
+        }];
+        emu.run(&inputs);
+
+        let converted = emu.peek_framebuffer(|src| {
+            convert(
+                src,
+                emu.framebuffer_pitch(),
+                fb_w,
+                fb_h,
+                format,
+                &mut pixels,
+            );
+        });
+        if converted.is_ok() {
+            let _ = texture.update(None::<sdl3::rect::Rect>, as_bytes(&pixels), fb_w * 4);
+            let _ = canvas.copy(&texture, None::<sdl3::render::FRect>, None);
+            canvas.present();
+        }
+
+        let samples = emu.peek_audio_sample(<[i16]>::to_vec);
+        if let Some(audio) = audio_output.as_ref() {
+            audio.push(&samples, max_queued);
+        }
+
+        frame += 1;
+        dump.tick(emu, frame);
+
+        next_frame += frame_time;
+        let now = Instant::now();
+        if next_frame > now {
+            std::thread::sleep(next_frame - now);
+        } else {
+            next_frame = now;
+        }
+    }
+}
+
+fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOutput, String> {
+    let spec = sdl3::audio::AudioSpec {
+        freq: Some(sample_rate.round() as i32),
+        channels: Some(2),
+        format: Some(sdl3::audio::AudioFormat::s16_sys()),
+    };
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let stream = audio
+        .open_playback_stream(
+            &spec,
+            RingAudio {
+                queue: Arc::clone(&queue),
+            },
+        )
+        .map_err(|e| format!("audio stream: {e}"))?;
+    stream.resume().map_err(|e| format!("audio resume: {e}"))?;
+    Ok(AudioOutput {
+        _stream: stream,
+        queue,
+    })
+}
+
+/// Samples produced by the emulator, drained by SDL on its own thread.
+type SampleQueue = Arc<Mutex<VecDeque<i16>>>;
+
+/// Audio playback pushed into a bounded queue, so the frame loop never blocks.
+struct AudioOutput {
+    _stream: sdl3::audio::AudioStreamWithCallback<RingAudio>,
+    queue: SampleQueue,
+}
+
+impl AudioOutput {
+    /// Queue one frame of samples, dropping the oldest when the queue backs up.
+    fn push(&self, samples: &[i16], max_queued: usize) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.extend(samples.iter().copied());
+            while queue.len() > max_queued {
+                queue.pop_front();
+            }
+        }
+    }
+}
+
+struct RingAudio {
+    queue: SampleQueue,
+}
+
+impl sdl3::audio::AudioCallback<i16> for RingAudio {
+    fn callback(&mut self, stream: &mut sdl3::audio::AudioStream, requested: i32) {
+        let wanted = usize::try_from(requested).unwrap_or(0);
+        let mut out = Vec::with_capacity(wanted);
+        match self.queue.lock() {
+            Ok(mut queue) => {
+                for _ in 0..wanted {
+                    out.push(queue.pop_front().unwrap_or(0));
+                }
+            }
+            Err(_) => out.resize(wanted, 0),
+        }
+        let _ = stream.put_data_i16(&out);
+    }
+}
+
+fn run_headless(
+    emu: &mut Emulator,
+    frames: u64,
+    dump: &mut Reporter,
+    tap: Option<Tap>,
+    steps: &[script::Step],
+) {
+    eprintln!("headless: running {frames} frames");
+    for frame in 1..=frames {
+        let tapped = tap
+            .filter(|t| t.pressed(frame))
+            .map_or(0, |t| 1 << t.button);
+        let mask = tapped | script::mask_at(steps, frame);
+        if mask == 0 {
+            emu.run(&[]);
+        } else {
+            emu.run(&[Input {
+                joypad: Some(input::buttons_from_mask(mask)),
+                ..Input::default()
+            }]);
+        }
+        dump.tick(emu, frame);
+    }
+}
+
+/// DS main RAM seen through the core's memory map, or its system RAM as fallback.
+fn ram_view(emu: &Emulator) -> ram::RamView<'_> {
+    match emu.memory_ref(ram::DS_RAM_START as usize) {
+        Ok(data) if !data.is_empty() => ram::RamView::new(data, ram::RamSource::MemoryMap),
+        _ => ram::RamView::new(emu.system_ram_ref(), ram::RamSource::SystemRam),
+    }
+}
+
+/// Convert the core framebuffer into ARGB8888 pixels.
+fn convert(
+    src: &[u8],
+    pitch: usize,
+    width: usize,
+    height: usize,
+    format: retro_pixel_format,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let bytes_per_pixel = if format == RETRO_PIXEL_FORMAT_XRGB8888 {
+        4
+    } else {
+        2
+    };
+    for y in 0..height {
+        let start = y * pitch;
+        let Some(row) = src.get(start..start + width * bytes_per_pixel) else {
+            break;
+        };
+        if bytes_per_pixel == 4 {
+            let (pixels4, _) = row.as_chunks::<4>();
+            for px in pixels4 {
+                let value = u32::from_le_bytes(*px);
+                out.push(0xFF00_0000 | (value & 0x00FF_FFFF));
+            }
+        } else {
+            let (pixels2, _) = row.as_chunks::<2>();
+            for px in pixels2 {
+                let value = u16::from_le_bytes(*px);
+                out.push(match format {
+                    RETRO_PIXEL_FORMAT_RGB565 => argb8888(
+                        u32::from((value >> 11) & 0x1F),
+                        u32::from((value >> 5) & 0x3F),
+                        u32::from(value & 0x1F),
+                    ),
+                    RETRO_PIXEL_FORMAT_0RGB1555 => argb8888(
+                        u32::from((value >> 10) & 0x1F),
+                        u32::from((value >> 5) & 0x1F),
+                        u32::from(value & 0x1F),
+                    ),
+                    _ => 0xFF00_0000,
+                });
+            }
+        }
+    }
+}
+
+/// Binary PPM (P6) of ARGB8888 pixels.
+fn ppm(pixels: &[u32], width: usize, height: usize) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for px in pixels {
+        out.extend_from_slice(&px.to_be_bytes()[1..]);
+    }
+    out
+}
+
+/// Expand 5- and 6-bit channels to 8 bits and pack an opaque ARGB8888 pixel.
+fn argb8888(r: u32, g: u32, b: u32) -> u32 {
+    fn expand5(value: u32) -> u32 {
+        (value << 3) | (value >> 2)
+    }
+    fn expand6(value: u32) -> u32 {
+        (value << 2) | (value >> 4)
+    }
+    0xFF00_0000 | (expand5(r) << 16) | (expand6(g) << 8) | expand5(b)
+}
+
+/// Reinterpret pixels as a byte slice for `Texture::update`.
+fn as_bytes(pixels: &[u32]) -> &[u8] {
+    // SAFETY: `u32` is four aligned bytes and the slice length is multiplied by
+    // `size_of::<u32>()`, so the result covers exactly the same memory.
+    unsafe {
+        std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn ppm_header_and_rgb_bytes() {
+        let out = ppm(&[0xFF11_2233, 0xFF44_5566], 2, 1);
+        assert_eq!(out, b"P6\n2 1\n255\n\x11\x22\x33\x44\x55\x66".to_vec());
+        assert!(args(&["c.so", "r.nds", "--shot"]).is_err(), "missing path");
+        assert!(
+            args(&["c.so", "r.nds", "--dump-ram"]).is_err(),
+            "missing dump path"
+        );
+        let parsed = args(&["c.so", "r.nds", "--dump-ram", "ram.bin"]).expect("args");
+        assert_eq!(parsed.dump_ram, Some(PathBuf::from("ram.bin")));
+    }
+
+    #[test]
+    fn new_args_equal_the_parsed_defaults() {
+        assert_eq!(
+            Args::new("c.so", "r.nds"),
+            args(&["c.so", "r.nds"]).expect("args")
+        );
+    }
+
+    #[test]
+    fn parses_the_relay_options() {
+        let parsed = args(&[
+            "c.so",
+            "r.nds",
+            "--relay",
+            "ws://h:7878/ws",
+            "--room",
+            "r1",
+            "--player",
+            "ana",
+        ])
+        .expect("args");
+        assert_eq!(
+            parsed.relay,
+            Some(net::RelayConfig {
+                url: "ws://h:7878/ws".into(),
+                room: "r1".into(),
+                player: "ana".into()
+            })
+        );
+        let default_room = args(&["c.so", "r.nds", "--relay", "ws://h/ws"]).expect("args");
+        assert_eq!(default_room.relay.expect("relay").room, "boundless");
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").relay, None);
+        assert!(args(&["c.so", "r.nds", "--room"]).is_err(), "missing value");
+        assert!(args(&["c.so", "r.nds", "--hex"]).expect("args").hex);
+        assert_eq!(
+            args(&["c.so", "r.nds", "--script", "s.txt"])
+                .expect("args")
+                .script,
+            Some(PathBuf::from("s.txt"))
+        );
+        assert!(
+            args(&["c.so", "r.nds", "--script"]).is_err(),
+            "missing script path"
+        );
+    }
+
+    #[test]
+    fn checked_zone_passes_ids_without_a_table() {
+        assert_eq!(checked_zone(Some(443), None), (Some(443), None));
+        assert_eq!(checked_zone(None, None), (None, None));
+    }
+
+    #[test]
+    #[ignore = "needs the ROM: RYU_ROM=<Boundless Black 2.nds>"]
+    fn checked_zone_drops_ids_the_rom_does_not_name() {
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM");
+        let places =
+            ryu_core::places::Places::from_file(std::path::Path::new(&rom)).expect("places");
+        assert_eq!(
+            checked_zone(Some(443), Some(&places)),
+            (Some(443), Some("Pueblo Ocre"))
+        );
+        assert_eq!(
+            checked_zone(Some(37980), Some(&places)),
+            (None, None),
+            "boot-time noise"
+        );
+    }
+
+    #[test]
+    fn team_summary_marks_the_dead() {
+        let mon = |species, nickname: &str, hp, dead| ryu_core::party::Mon {
+            key: String::new(),
+            species,
+            nickname: nickname.into(),
+            level: 7,
+            hp,
+            max_hp: 22,
+            is_egg: false,
+            item: None,
+            dead,
+        };
+        assert_eq!(
+            team_summary(&[mon(1, "BULBA", 22, false), mon(887, "", 0, true)]),
+            "#1 BULBA Lv7 22/22, #887 Lv7 0/22 (dead)"
+        );
+    }
+
+    #[test]
+    fn parses_sav_and_tap() {
+        let parsed = args(&["c.so", "r.nds", "--sav", "r.sav", "--tap", "a:60"]).expect("args");
+        assert_eq!(parsed.sav, Some(PathBuf::from("r.sav")));
+        assert_eq!(
+            parsed.tap,
+            Some(Tap {
+                button: input::libretro_id::A,
+                every: 60
+            })
+        );
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").sav, None);
+    }
+
+    #[test]
+    fn rejects_bad_taps() {
+        assert!(args(&["c.so", "r.nds", "--tap", "a"]).is_err(), "no period");
+        assert!(
+            args(&["c.so", "r.nds", "--tap", "z:60"]).is_err(),
+            "unknown button"
+        );
+        assert!(
+            args(&["c.so", "r.nds", "--tap", "a:0"]).is_err(),
+            "zero period"
+        );
+        assert!(args(&["c.so", "r.nds", "--sav"]).is_err(), "missing path");
+    }
+
+    #[test]
+    fn tap_holds_a_few_frames_each_period() {
+        let tap = Tap {
+            button: input::libretro_id::START,
+            every: 60,
+        };
+        assert!(tap.pressed(60) && tap.pressed(65));
+        assert!(!tap.pressed(66) && !tap.pressed(59));
+        assert!(Tap::parse("start:30").is_ok_and(|t| t.button == input::libretro_id::START));
+    }
+
+    #[test]
+    fn parses_two_positional_paths() {
+        let parsed = args(&["core.so", "rom.nds"]).expect("args");
+        assert_eq!(parsed.core, PathBuf::from("core.so"));
+        assert_eq!(parsed.rom, PathBuf::from("rom.nds"));
+        assert_eq!(parsed.headless, None);
+    }
+
+    #[test]
+    fn parses_headless_frame_count() {
+        let parsed = args(&["core.so", "rom.nds", "--headless", "120"]).expect("args");
+        assert_eq!(parsed.headless, Some(120));
+    }
+
+    #[test]
+    fn rejects_bad_arguments() {
+        assert!(args(&["core.so"]).is_err(), "missing rom");
+        assert!(args(&["a", "b", "--headless"]).is_err(), "missing count");
+        assert!(args(&["a", "b", "--headless", "x"]).is_err(), "bad count");
+        assert!(args(&["a", "b", "--nope"]).is_err(), "unknown option");
+    }
+
+    #[test]
+    fn rgb565_converts_to_opaque_argb() {
+        // 0xF800 = pure red, 0x07E0 = pure green, 0x001F = pure blue.
+        let src: Vec<u8> = [0xF800u16, 0x07E0, 0x001F, 0xFFFF]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        convert(&src, 8, 4, 1, RETRO_PIXEL_FORMAT_RGB565, &mut out);
+        assert_eq!(
+            out,
+            vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF]
+        );
+    }
+
+    #[test]
+    fn rgb565_honours_row_pitch() {
+        // One row of two pixels padded to a 8-byte pitch.
+        let src = [0x00u8, 0xF8, 0xFF, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD];
+        let mut out = Vec::new();
+        convert(&src, 8, 2, 1, RETRO_PIXEL_FORMAT_RGB565, &mut out);
+        assert_eq!(out, vec![0xFFFF_0000, 0xFFFF_FFFF]);
+    }
+
+    #[test]
+    fn xrgb8888_converts_to_argb() {
+        // XRGB8888 little-endian bytes are B, G, R, X.
+        let src = [0x11u8, 0x22, 0x33, 0x00];
+        let mut out = Vec::new();
+        convert(&src, 4, 1, 1, RETRO_PIXEL_FORMAT_XRGB8888, &mut out);
+        assert_eq!(out, vec![0xFF33_2211]);
+    }
+
+    #[test]
+    fn sane_fps_falls_back_on_garbage() {
+        assert_eq!(sane_fps(59.826), 59.826);
+        assert_eq!(sane_fps(0.0), 60.0);
+        assert_eq!(sane_fps(f64::NAN), 60.0);
+    }
+
+    #[test]
+    fn as_bytes_matches_pixel_count() {
+        let pixels = [0x1122_3344u32; 3];
+        assert_eq!(as_bytes(&pixels).len(), 12);
+    }
+}
