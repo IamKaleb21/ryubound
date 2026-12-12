@@ -7,14 +7,14 @@
 
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, accept_hdr};
 
-use crate::hub::Hub;
+use crate::hub::{Event, Hub};
 
 /// How long the write loop waits for a frame before checking whether the run is over.
 const POLL: Duration = Duration::from_millis(250);
@@ -80,20 +80,25 @@ fn accept_loop(listener: &TcpListener, hub: &Arc<Hub>, running: &Arc<AtomicBool>
     }
 }
 
-/// Send every frame the hub publishes until the socket or the run ends.
+/// Send every frame the hub publishes until the socket or the run ends, with the page's text
+/// messages in between on the same socket (binary frames unchanged, text as JSON).
 fn write_frames<T: std::io::Read + std::io::Write>(
     mut socket: tungstenite::WebSocket<T>,
     hub: &Hub,
     running: &AtomicBool,
 ) {
     while running.load(Ordering::Relaxed) {
-        let Some(frame) = hub.next(POLL) else {
+        let Some(event) = hub.next_event(POLL) else {
             continue;
         };
-        if socket
-            .send(Message::Binary(frame.encode().into()))
-            .is_err()
-        {
+        let message = match event {
+            Event::Frame(frame) => Message::Binary(frame.encode().into()),
+            Event::Text(text) => {
+                eprintln!("ws: text {text}");
+                Message::Text(text.into())
+            }
+        };
+        if socket.send(message).is_err() {
             return;
         }
     }
@@ -150,7 +155,11 @@ mod tests {
     fn query_values_are_read_by_name() {
         assert_eq!(query_value("token=abc&x=1", "token"), Some("abc"));
         assert_eq!(query_value("x=1&token=abc", "token"), Some("abc"));
-        assert_eq!(query_value("token=", "token"), Some(""), "an empty token is still a value");
+        assert_eq!(
+            query_value("token=", "token"),
+            Some(""),
+            "an empty token is still a value"
+        );
         assert_eq!(query_value("other=1", "token"), None);
         assert_eq!(query_value("", "token"), None);
     }
@@ -162,5 +171,60 @@ mod tests {
             token: "deadbeef".into(),
         };
         assert_eq!(server.url(), "ws://127.0.0.1:41234/?token=deadbeef");
+    }
+
+    #[test]
+    fn a_page_gets_text_beside_the_frames_on_one_socket() {
+        use crate::frame::{FORMAT_XRGB8888, Frame, HEADER_LEN, Header};
+
+        let hub = Hub::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let server = start(Arc::clone(&hub), Arc::clone(&running)).expect("ws server");
+        let (mut socket, _) = tungstenite::connect(server.url()).expect("page connects");
+
+        hub.publish_text(r#"{"type":"status","paused":false,"speed":1,"pad":null}"#.into());
+        match socket.read().expect("a message") {
+            Message::Text(text) => assert_eq!(
+                text.as_str(),
+                r#"{"type":"status","paused":false,"speed":1,"pad":null}"#
+            ),
+            other => panic!("expected the text first, got {other:?}"),
+        }
+
+        hub.publish(Frame {
+            header: Header {
+                index: 7,
+                unix_ns: 0,
+                width: 1,
+                height: 1,
+                format: FORMAT_XRGB8888,
+            },
+            pixels: vec![1, 2, 3, 4],
+        });
+        match socket.read().expect("a frame") {
+            Message::Binary(bytes) => {
+                assert_eq!(
+                    bytes.len(),
+                    HEADER_LEN + 4,
+                    "the binary format is unchanged"
+                );
+                assert_eq!(&bytes[HEADER_LEN..], &[1, 2, 3, 4]);
+            }
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+
+        running.store(false, Ordering::Relaxed);
+        hub.stop();
+    }
+
+    #[test]
+    fn a_wrong_token_is_refused() {
+        let hub = Hub::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let server = start(Arc::clone(&hub), Arc::clone(&running)).expect("ws server");
+        let wrong = format!("ws://127.0.0.1:{}/?token=nope", server.port);
+        assert!(tungstenite::connect(wrong).is_err(), "403 for a bad token");
+        running.store(false, Ordering::Relaxed);
+        hub.stop();
     }
 }

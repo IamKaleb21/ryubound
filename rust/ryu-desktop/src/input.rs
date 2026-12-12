@@ -92,7 +92,11 @@ mod tests {
     #[test]
     fn several_keys_make_one_mask() {
         assert_eq!(mask_of(["KeyX", "ArrowLeft"]), (1 << 8) | (1 << 6));
-        assert_eq!(mask_of(["KeyZ", "KeyZ"]), 1 << 0, "a repeated key is one bit");
+        assert_eq!(
+            mask_of(["KeyZ", "KeyZ"]),
+            1 << 0,
+            "a repeated key is one bit"
+        );
     }
 
     #[test]

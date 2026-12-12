@@ -61,7 +61,11 @@ mod tests {
     #[test]
     fn rejects_a_character_outside_the_alphabet() {
         assert_eq!(decode_base64("AB$D"), None);
-        assert_eq!(decode_base64("AB\nCD"), Some(vec![0x00, 0x10, 0x83]), "line breaks are fine");
+        assert_eq!(
+            decode_base64("AB\nCD"),
+            Some(vec![0x00, 0x10, 0x83]),
+            "line breaks are fine"
+        );
     }
 
     #[test]

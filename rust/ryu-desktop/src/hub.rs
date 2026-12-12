@@ -26,10 +26,26 @@ pub struct Counters {
 #[derive(Default)]
 struct State {
     latest: Option<Arc<Frame>>,
+    /// JSON texts for the page, waiting to be taken in order (a few, so a burst is not lost).
+    texts: std::collections::VecDeque<String>,
     produced: u64,
     dropped: u64,
     taken: u64,
     stopped: bool,
+}
+
+/// How many page messages may wait for the socket before the oldest is dropped. A status change and
+/// a team change are seconds apart; a room's presence and snapshot arrive together and both matter.
+const TEXT_QUEUE: usize = 32;
+
+/// One thing a transport can take: a frame for the canvas, or a JSON text message for the page.
+///
+/// The frame path is what it always was (one frame deep, counted); text rides beside it so the page
+/// can be told about the team, the room and the playback switches on the same socket.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Frame(Arc<Frame>),
+    Text(String),
 }
 
 /// The latest frame, with a condition variable for whoever is waiting for the next one.
@@ -60,6 +76,18 @@ impl Hub {
         self.ready.notify_all();
     }
 
+    /// Hand the page one JSON text message; the socket takes them in order.
+    pub fn publish_text(&self, text: String) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.texts.push_back(text);
+        while state.texts.len() > TEXT_QUEUE {
+            state.texts.pop_front();
+        }
+        self.ready.notify_all();
+    }
+
     /// The newest frame, waiting up to `timeout` for one to arrive; `None` on timeout or shutdown.
     pub fn next(&self, timeout: Duration) -> Option<Arc<Frame>> {
         let Ok(state) = self.state.lock() else {
@@ -67,12 +95,36 @@ impl Hub {
         };
         let (state, _) = self
             .ready
-            .wait_timeout_while(state, timeout, |state| state.latest.is_none() && !state.stopped)
+            .wait_timeout_while(state, timeout, |state| {
+                state.latest.is_none() && !state.stopped
+            })
             .ok()?;
         let mut state = state;
         let frame = state.latest.take()?;
         state.taken += 1;
         Some(frame)
+    }
+
+    /// The newest text or frame, text first; `None` on timeout or shutdown.
+    ///
+    /// Text does not count against the frame mailbox: taking a message leaves `latest` alone (and
+    /// `taken`/`dropped` untouched), so the transports' frame numbers stay comparable.
+    pub fn next_event(&self, timeout: Duration) -> Option<Event> {
+        let Ok(state) = self.state.lock() else {
+            return None;
+        };
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| {
+                state.latest.is_none() && state.texts.is_empty() && !state.stopped
+            })
+            .ok()?;
+        if let Some(text) = state.texts.pop_front() {
+            return Some(Event::Text(text));
+        }
+        let frame = state.latest.take()?;
+        state.taken += 1;
+        Some(Event::Frame(frame))
     }
 
     /// No more frames are coming: every waiter returns `None`.
@@ -111,6 +163,18 @@ pub struct Controls {
     touch: Mutex<Option<(i16, i16)>>,
     /// The core's frame size as `width << 16 | height` (the page speaks in those pixels).
     frame: AtomicU32,
+    /// Hotkey presses to act on once (T and P are switches, not buttons).
+    switches: Mutex<Vec<ryu_frontend::pad::Hotkey>>,
+}
+
+/// The switch a page key carries, as ryu-frontend's keyboard does: `T` turbo, `P` pause.
+#[must_use]
+fn switch_of(code: &str) -> Option<ryu_frontend::pad::Hotkey> {
+    match code {
+        "KeyT" => Some(ryu_frontend::pad::Hotkey::Turbo),
+        "KeyP" => Some(ryu_frontend::pad::Hotkey::Pause),
+        _ => None,
+    }
 }
 
 impl Controls {
@@ -119,13 +183,30 @@ impl Controls {
         let Ok(mut keys) = self.keys.lock() else {
             return;
         };
-        if down {
-            keys.insert(code.to_string());
+        let pressed = if down {
+            keys.insert(code.to_string())
         } else {
             keys.remove(code);
-        }
+            false
+        };
         let mask = crate::input::mask_of(keys.iter().map(String::as_str));
         self.mask.store(mask, Ordering::Relaxed);
+        // A switch acts on the press (not the hold, and not the browser's key repeat).
+        if pressed
+            && let Some(hotkey) = switch_of(code)
+            && let Ok(mut switches) = self.switches.lock()
+        {
+            switches.push(hotkey);
+        }
+    }
+
+    /// The hotkeys pressed since the last call, in press order.
+    #[must_use]
+    pub fn take_switches(&self) -> Vec<ryu_frontend::pad::Hotkey> {
+        self.switches
+            .lock()
+            .map(|mut switches| std::mem::take(&mut *switches))
+            .unwrap_or_default()
     }
 
     /// The joypad mask of the keys held right now.
@@ -136,8 +217,10 @@ impl Controls {
 
     /// The core's frame size, published by the emulator thread once the core reports it.
     pub fn set_frame_size(&self, width: u16, height: u16) {
-        self.frame
-            .store(u32::from(width) << 16 | u32::from(height), Ordering::Relaxed);
+        self.frame.store(
+            u32::from(width) << 16 | u32::from(height),
+            Ordering::Relaxed,
+        );
     }
 
     /// The core's frame size, 256x384 (this DS core) until it says otherwise.
@@ -190,7 +273,10 @@ mod tests {
         let taken = hub.next(Duration::from_millis(10)).expect("a frame");
         assert_eq!(taken.header.index, 1);
         let counters = hub.counters();
-        assert_eq!((counters.produced, counters.taken, counters.dropped), (1, 1, 0));
+        assert_eq!(
+            (counters.produced, counters.taken, counters.dropped),
+            (1, 1, 0)
+        );
     }
 
     #[test]
@@ -200,7 +286,13 @@ mod tests {
         hub.publish(frame(2));
         let counters = hub.counters();
         assert_eq!(counters.dropped, 1, "frame 1 was replaced");
-        assert_eq!(hub.next(Duration::from_millis(10)).expect("frame").header.index, 2);
+        assert_eq!(
+            hub.next(Duration::from_millis(10))
+                .expect("frame")
+                .header
+                .index,
+            2
+        );
     }
 
     #[test]
@@ -214,7 +306,10 @@ mod tests {
         let started = Instant::now();
         hub.stop();
         assert!(waiter.join().expect("thread").is_none());
-        assert!(started.elapsed() < Duration::from_secs(1), "woken by the stop");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "woken by the stop"
+        );
     }
 
     #[test]
@@ -230,6 +325,94 @@ mod tests {
     }
 
     #[test]
+    fn t_and_p_are_the_pause_and_turbo_switches_once_per_press() {
+        let controls = Controls::default();
+        assert!(controls.take_switches().is_empty());
+        controls.set_key("KeyT", true);
+        assert_eq!(
+            controls.take_switches(),
+            vec![ryu_frontend::pad::Hotkey::Turbo]
+        );
+        assert!(
+            controls.take_switches().is_empty(),
+            "a held key is one press"
+        );
+        controls.set_key("KeyT", true);
+        assert!(
+            controls.take_switches().is_empty(),
+            "key repeat is not a press"
+        );
+        controls.set_key("KeyT", false);
+        controls.set_key("KeyP", true);
+        assert_eq!(
+            controls.take_switches(),
+            vec![ryu_frontend::pad::Hotkey::Pause]
+        );
+        assert_eq!(controls.mask(), 0, "the switches are not game buttons");
+    }
+
+    #[test]
+    fn a_text_message_does_not_disturb_the_frame_mailbox() {
+        let hub = Hub::new();
+        hub.publish_text("{\"type\":\"me\"}".into());
+        match hub.next_event(Duration::from_millis(10)) {
+            Some(Event::Text(text)) => assert_eq!(text, "{\"type\":\"me\"}"),
+            other => panic!("expected the text first, got {other:?}"),
+        }
+        hub.publish(frame(1));
+        match hub.next_event(Duration::from_millis(10)) {
+            Some(Event::Frame(taken)) => assert_eq!(taken.header.index, 1),
+            other => panic!("expected the frame, got {other:?}"),
+        }
+        let counters = hub.counters();
+        assert_eq!(
+            (counters.produced, counters.taken, counters.dropped),
+            (1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn texts_wait_in_order_and_the_oldest_go_is_dropped_past_the_bound() {
+        let hub = Hub::new();
+        hub.publish_text("first".into());
+        hub.publish_text("second".into());
+        for expected in ["first", "second"] {
+            match hub.next_event(Duration::from_millis(10)) {
+                Some(Event::Text(text)) => assert_eq!(text, expected),
+                other => panic!("expected {expected}, got {other:?}"),
+            }
+        }
+        assert!(
+            hub.next_event(Duration::from_millis(10)).is_none(),
+            "nothing left"
+        );
+        for index in 0..TEXT_QUEUE + 1 {
+            hub.publish_text(format!("text {index}"));
+        }
+        match hub.next_event(Duration::from_millis(10)) {
+            Some(Event::Text(text)) => {
+                assert_eq!(text, "text 1", "the oldest overflowed text is gone")
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_text_wakes_a_waiter() {
+        let hub = Hub::new();
+        let waiter = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || hub.next_event(Duration::from_secs(5)).is_some())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        hub.publish_text("hello".into());
+        assert!(
+            waiter.join().expect("thread"),
+            "the publish woke the waiter"
+        );
+    }
+
+    #[test]
     fn touch_is_only_kept_on_the_bottom_screen() {
         let controls = Controls::default();
         controls.set_touch(Some((127.5, 287.5)));
@@ -241,6 +424,10 @@ mod tests {
         assert_eq!(controls.touch(), None, "released");
         controls.set_frame_size(512, 768);
         controls.set_touch(Some((255.5, 575.5)));
-        assert_eq!(controls.touch(), Some((0, 0)), "the split follows the core's frame");
+        assert_eq!(
+            controls.touch(),
+            Some((0, 0)),
+            "the split follows the core's frame"
+        );
     }
 }

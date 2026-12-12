@@ -1,19 +1,20 @@
-//! ryu-desktop, the spike: Boundless Black 2 on a WebGL2 canvas inside a Tauri 2 window, fed by the
-//! Rust backend, with the game and the numbers in the same web page.
+//! ryu: Boundless Black 2 in one Tauri window — the launcher, the game on a WebGL2 canvas and the
+//! room's teams beside it, all of it one HTML page the user can restyle.
 //!
 //! ```text
-//! ryu-desktop <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
+//! ryu                         # the launcher: ROM, save, name, room, Play
+//! ryu <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
 //! ```
 //!
-//! The window opens at `--transport` (a query switch: `ipc` = a per-frame custom-protocol pull,
-//! `ws` = a binary WebSocket on loopback). `--bench` taps A every 90 frames, prints a line every
-//! second, and after `<secs>` prints one `BENCH` summary line and quits. `--png` lets the page save
-//! its own canvas to that file once, instead of any desktop screenshot.
+//! Two paths open the window straight on the game with that core and ROM: that is the spike's mode
+//! (and what `--bench` and `--png` use), and it skips the launcher entirely. With no paths the
+//! window opens on the launcher, which starts and stops sessions through the page's commands.
 
 mod emu;
 mod frame;
 mod hub;
 mod input;
+mod launcher;
 mod png;
 mod stats;
 mod ws;
@@ -27,10 +28,11 @@ use tauri::ipc::Response;
 use tauri::{Manager, State};
 
 use hub::{Controls, Hub};
+use launcher::config::Config;
 use stats::{BenchLine, Report};
 
 /// The DS core's sample rate. SDL wants its audio opened on the main thread, before the core has
-/// loaded and reported anything, so the spike opens it at the rate this core always reports.
+/// loaded and reported anything, so this opens it at the rate this core always reports.
 const SAMPLE_RATE: f64 = 32728.0;
 
 /// Seconds of stereo samples the audio thread may hold: slack for a busy webview before it plays
@@ -41,15 +43,21 @@ const AUDIO_QUEUE_SECS: f64 = 0.5;
 const AUDIO_QUEUE: f64 = SAMPLE_RATE * 2.0 * AUDIO_QUEUE_SECS;
 
 /// Window title.
-const TITLE: &str = "ryu — spike";
+const TITLE: &str = "ryu";
 
 /// The bench taps A every this many frames, as `ryu-frontend --tap a:90` does.
 const BENCH_TAP: (u32, u64) = (ryu_frontend::input::libretro_id::A, 90);
 
+/// The page when a game is already running (`--bench`, `--png`, or two paths on the command line).
+const GAME_SIZE: (f64, f64) = (780.0, 980.0);
+
+/// The launcher's window: the centred form, and the game screen it opens into.
+const APP_SIZE: (f64, f64) = (1180.0, 840.0);
+
 fn main() -> Result<(), String> {
     let args = parse_args(std::env::args().skip(1))?;
 
-    // SDL audio lives on the main thread; the emulator thread only holds the queue writer.
+    // SDL audio lives on the main thread; an emulator thread only ever holds a queue writer.
     let player = match ryu_frontend::AudioPlayer::open(SAMPLE_RATE) {
         Ok(player) => Some(player),
         Err(err) => {
@@ -57,104 +65,185 @@ fn main() -> Result<(), String> {
             None
         }
     };
-    let pusher = player
+    let audio = player
         .as_ref()
         .map(|player| player.pusher(AUDIO_QUEUE as usize));
 
-    let hub = Hub::new();
-    let controls = Arc::new(Controls::default());
-    let running = Arc::new(AtomicBool::new(true));
-
-    let server = if args.transport == Transport::Ws {
-        let server = ws::start(Arc::clone(&hub), Arc::clone(&running))
-            .map_err(|err| format!("ws: {err}"))?;
-        println!("ws: listening on {}", server.url());
-        Some(server)
-    } else {
-        None
-    };
-
-    let thread = emu::spawn(
-        emu::Config {
-            core: args.core.clone(),
-            rom: args.rom.clone(),
-            sav: args.sav.clone(),
-            tap: args.bench.map(|_| BENCH_TAP),
-            backup_dir: None,
-            player: std::env::var("USER").unwrap_or_else(|_| "player".into()),
-            relay: None,
-        },
-        Arc::clone(&hub),
-        Arc::clone(&controls),
-        pusher.clone(),
-        Arc::clone(&running),
-    );
-
-    let state = Arc::new(App {
-        hub: Arc::clone(&hub),
-        controls: Arc::clone(&controls),
-        transport: args.transport,
-        audio: pusher,
+    let app = Arc::new(App {
+        audio,
+        session: Mutex::new(None),
+        hosted: Mutex::new(None),
         report: Mutex::new(None),
         summary: Mutex::new(None),
         png: args.png.clone(),
-        thread: Mutex::new(Some(thread)),
+        transport: args.transport,
         started: Instant::now(),
         started_ticks: proc_ticks().unwrap_or(0),
-        running: Arc::clone(&running),
     });
-    let url = window_url(&args, server.as_ref());
+
+    // The spike's mode: two paths name a core and a ROM to run at once, so the page opens on the
+    // game and the launcher never appears.
+    let session = match &args.game {
+        Some(game) => Some(Session::start(
+            &app,
+            emu::Config {
+                core: game.core.clone(),
+                rom: game.rom.clone(),
+                sav: game.sav.clone(),
+                tap: args.bench.map(|_| BENCH_TAP),
+                backup_dir: None,
+                player: direct_player(),
+                relay: None,
+            },
+        )?),
+        None => None,
+    };
+    let player = args.game.is_some().then(direct_player);
+    let url = window_url(
+        &args,
+        session.as_ref().map(|session| &session.server),
+        player.as_deref(),
+    );
+    let straight_to_the_game = session.is_some();
+    if let Ok(mut current) = app.session.lock() {
+        *current = session;
+    }
 
     let bench = args.bench;
-    let setup_state = Arc::clone(&state);
+    let setup_state = Arc::clone(&app);
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             next_frame,
             report_stats,
             set_key,
             set_touch,
-            save_png
+            save_png,
+            launcher_info,
+            remember,
+            check_rom,
+            host_address,
+            start_game,
+            stop_game
         ])
-        .setup(move |app| {
-            app.manage(Arc::clone(&setup_state));
-            let handle = app.handle().clone();
-            let state = Arc::clone(&setup_state);
-            std::thread::Builder::new()
-                .name("ryu-report".into())
-                .spawn(move || report(state, handle, bench))?;
-            tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App(url.into()))
+        .setup(move |tauri_app| {
+            tauri_app.manage(Arc::clone(&setup_state));
+            if let Some(seconds) = bench {
+                let handle = tauri_app.handle().clone();
+                let state = Arc::clone(&setup_state);
+                std::thread::Builder::new()
+                    .name("ryu-report".into())
+                    .spawn(move || report(state, handle, seconds))?;
+            }
+            let (width, height) = if straight_to_the_game {
+                GAME_SIZE
+            } else {
+                APP_SIZE
+            };
+            tauri::WebviewWindowBuilder::new(tauri_app, "main", tauri::WebviewUrl::App(url.into()))
                 .title(TITLE)
-                .inner_size(760.0, 960.0)
+                .inner_size(width, height)
+                .min_inner_size(680.0, 560.0)
                 .build()?;
             Ok(())
         })
         .run(tauri::generate_context!())
         .map_err(|err| format!("tauri: {err}"))?;
 
-    running.store(false, Ordering::Relaxed);
-    hub.stop();
-    join_emulator(&state);
+    // Closing the window stops the game the same way "Launcher" does: the save is flushed first.
+    if let Some(session) = app
+        .session
+        .lock()
+        .ok()
+        .and_then(|mut current| current.take())
+    {
+        session.stop();
+    }
     Ok(())
 }
 
 /// Everything the commands and the reporter share.
 struct App {
-    hub: Arc<Hub>,
-    controls: Arc<Controls>,
-    transport: Transport,
+    /// The audio queue of this process: a clone goes to whichever emulator thread runs.
     audio: Option<ryu_frontend::Pusher>,
+    /// The game that is running, if any (the launcher starts and stops these).
+    session: Mutex<Option<Session>>,
+    /// The port of the relay this process hosts, once a room was created. The relay thread lives
+    /// as long as the process, so a second session joins the same room instead of rebinding.
+    hosted: Mutex<Option<u16>>,
     /// The page's last cumulative report.
     report: Mutex<Option<Report>>,
     /// The last summary line, for the bench's exit.
     summary: Mutex<Option<BenchLine>>,
     /// Where `save_png` writes; `None` when the run was not told to keep a picture.
     png: Option<PathBuf>,
-    /// The emulator thread, joined once so that the battery save is always written on the way out.
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The transport the page was opened with (`ipc` or `ws`).
+    transport: Transport,
     started: Instant,
     /// `/proc/self/stat` CPU ticks when the app started (the mean CPU% of the run).
     started_ticks: u64,
+}
+
+/// One running game: the mailbox, the page's controls, the socket the page reads and the thread.
+struct Session {
+    hub: Arc<Hub>,
+    controls: Arc<Controls>,
     running: Arc<AtomicBool>,
+    server: ws::Server,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Session {
+    /// Start the core on its own thread and the socket that carries its frames and messages.
+    fn start(app: &App, config: emu::Config) -> Result<Session, String> {
+        let hub = Hub::new();
+        let controls = Arc::new(Controls::default());
+        let running = Arc::new(AtomicBool::new(true));
+        let server = ws::start(Arc::clone(&hub), Arc::clone(&running))
+            .map_err(|err| format!("ws: {err}"))?;
+        eprintln!("ws: frames and messages on {}", server.url());
+        let thread = emu::spawn(
+            config,
+            Arc::clone(&hub),
+            Arc::clone(&controls),
+            app.audio.clone(),
+            Arc::clone(&running),
+        );
+        Ok(Session {
+            hub,
+            controls,
+            running,
+            server,
+            thread: Some(thread),
+        })
+    }
+
+    /// Stop the core and wait for it: the battery save is written on the way out.
+    fn stop(mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.hub.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl App {
+    /// The running session's mailbox, for the transport that reads it.
+    fn hub(&self) -> Option<Arc<Hub>> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|session| session.as_ref().map(|session| Arc::clone(&session.hub)))
+    }
+
+    fn controls(&self) -> Option<Arc<Controls>> {
+        self.session.lock().ok().and_then(|session| {
+            session
+                .as_ref()
+                .map(|session| Arc::clone(&session.controls))
+        })
+    }
 }
 
 /// The IPC transport the page uses (`?transport=`).
@@ -175,13 +264,20 @@ impl Transport {
     }
 }
 
-/// Arguments of the spike.
+/// The two paths of the spike's mode.
 #[derive(Debug, PartialEq, Eq)]
-struct Args {
+struct GameArgs {
     core: PathBuf,
     rom: PathBuf,
     /// Battery save read at start and written back as it changes (a scratch copy).
     sav: Option<PathBuf>,
+}
+
+/// Arguments of the app, which are also the arguments of the spike.
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    /// A core and a ROM to run at once (the spike's mode); `None` opens the launcher.
+    game: Option<GameArgs>,
     transport: Transport,
     /// Run this many seconds, print one summary line and quit.
     bench: Option<u64>,
@@ -234,42 +330,97 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             other => positional.push(other.to_string()),
         }
     }
-    if positional.len() != 2 {
-        return Err(format!(
-            "usage: ryu-desktop <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] \
-[--bench <seconds>] [--png <path>] (got {} paths)",
-            positional.len()
-        ));
+    let game = match positional.len() {
+        0 => None,
+        2 => Some(GameArgs {
+            core: PathBuf::from(&positional[0]),
+            rom: PathBuf::from(&positional[1]),
+            sav: sav.clone(),
+        }),
+        count => {
+            return Err(format!(
+                "usage: ryu [<core.so> <rom.nds> [--sav <file>]] [--transport ipc|ws] \
+[--bench <seconds>] [--png <path>] (got {count} paths)"
+            ));
+        }
+    };
+    if game.is_none() {
+        if bench.is_some() {
+            return Err(
+                "--bench needs the core and the ROM: ryu <core.so> <rom.nds> --bench 20".into(),
+            );
+        }
+        if sav.is_some() {
+            return Err(
+                "--sav needs the core and the ROM: ryu <core.so> <rom.nds> --sav <file>".into(),
+            );
+        }
     }
     Ok(Args {
-        core: PathBuf::from(&positional[0]),
-        rom: PathBuf::from(&positional[1]),
-        sav,
+        game,
         transport,
         bench,
         png,
     })
 }
 
-/// The page's URL: the transport switch, the socket to open, and what the run wants back.
-fn window_url(args: &Args, server: Option<&ws::Server>) -> String {
-    let mut url = format!("index.html?transport={}", args.transport.name());
+/// The page's URL: the screen to open on, the transport switch, the socket to open, and what the
+/// run wants back.
+fn window_url(args: &Args, server: Option<&ws::Server>, player: Option<&str>) -> String {
+    let mut url = String::from("index.html");
+    let mut query = String::new();
+    if args.game.is_some() {
+        query.push_str("mode=game&");
+    }
+    if args.game.is_some() || server.is_some() {
+        query.push_str(&format!("transport={}&", args.transport.name()));
+    }
+    if let Some(player) = player {
+        query.push_str(&format!("name={}&", percent_encode(player)));
+    }
     if let Some(server) = server {
-        url.push_str(&format!("&ws_port={}&ws_token={}", server.port, server.token));
+        query.push_str(&format!(
+            "ws_port={}&ws_token={}&",
+            server.port, server.token
+        ));
     }
     if args.png.is_some() {
-        url.push_str("&png=1");
+        query.push_str("png=1&");
     }
     if args.bench.is_some() {
-        url.push_str("&bench=1");
+        query.push_str("bench=1&");
+    }
+    query.pop();
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query);
     }
     url
+}
+
+/// The player's name when the CLI starts the game directly: `$RYU_PLAYER`, else `$USER`.
+fn direct_player() -> String {
+    std::env::var("RYU_PLAYER")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "player".into())
+}
+
+/// Percent-encode everything but unreserved URL characters (RFC 3986).
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// One frame for the IPC transport: the 24-byte header and the pixels, or nothing on a timeout.
 #[tauri::command]
 async fn next_frame(state: State<'_, Arc<App>>) -> Result<Response, String> {
-    let hub = Arc::clone(&state.hub);
+    let hub = state.hub().ok_or("no game is running")?;
     let frame = tauri::async_runtime::spawn_blocking(move || hub.next(Duration::from_secs(1)))
         .await
         .map_err(|err| format!("frame task: {err}"))?;
@@ -289,14 +440,18 @@ fn report_stats(state: State<'_, Arc<App>>, report: Report) {
 /// A key pressed or released on the page.
 #[tauri::command]
 fn set_key(state: State<'_, Arc<App>>, key: String, down: bool) {
-    state.controls.set_key(&key, down);
+    if let Some(controls) = state.controls() {
+        controls.set_key(&key, down);
+    }
 }
 
 /// The pointer pressed at a position in core-frame pixels, or released (`None`).
 #[tauri::command]
 fn set_touch(state: State<'_, Arc<App>>, x: Option<f32>, y: Option<f32>) {
     let point = x.zip(y);
-    state.controls.set_touch(point);
+    if let Some(controls) = state.controls() {
+        controls.set_touch(point);
+    }
 }
 
 /// Save the page's own canvas (a `data:image/png;base64,…` URL) to the run's PNG path.
@@ -307,14 +462,163 @@ fn save_png(state: State<'_, Arc<App>>, data: String) -> Result<String, String> 
         .as_ref()
         .ok_or("no --png path configured for this run")?;
     let bytes = png::png_bytes(&data).ok_or("not a base64 PNG data URL")?;
-    std::fs::write(path, &bytes).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+    std::fs::write(path, &bytes)
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     let shown = path.display().to_string();
     eprintln!("png: {} bytes to {shown}", bytes.len());
     Ok(shown)
 }
 
+/// What the launcher page fills itself in with: the remembered form, the paths it shows in the
+/// footer, whether the core was found, and the address friends type for a room on this machine.
+#[derive(Debug, Clone, serde::Serialize)]
+struct LauncherInfo {
+    config: Config,
+    config_path: String,
+    backup_dir: String,
+    /// The core, when one was found.
+    core: Option<String>,
+    /// Why no core was found, in the words the page shows.
+    core_error: Option<String>,
+    /// `ws://<lan address>:7878/ws` (or `localhost` when this machine has no route).
+    host_address: String,
+    /// The relay's own page for this room: what a friend can open in a browser.
+    room_page: String,
+    rom_name: String,
+    rom_code: String,
+}
+
+/// The launcher's own state.
+#[tauri::command]
+fn launcher_info() -> LauncherInfo {
+    let config = Config::load();
+    let (core, core_error) = match launcher::corepath::find() {
+        Ok(core) => (Some(core.display().to_string()), None),
+        Err(err) => (None, Some(err)),
+    };
+    let room_page = if config.host {
+        let host = launcher::netip::lan_ipv4()
+            .map_or_else(|| "localhost".to_string(), |ip| ip.to_string());
+        launcher::addr::page(&host, launcher::addr::DEFAULT_PORT)
+    } else {
+        // A joining player watches the friend's page; an unreadable address falls back to this one.
+        launcher::launch::teams_page(&config)
+    };
+    LauncherInfo {
+        config,
+        config_path: Config::path().display().to_string(),
+        backup_dir: launcher::config::backup_dir().display().to_string(),
+        core,
+        core_error,
+        host_address: launcher::netip::host_url(
+            launcher::netip::lan_ipv4(),
+            launcher::addr::DEFAULT_PORT,
+        ),
+        room_page,
+        rom_name: launcher::rom::NAME.to_string(),
+        rom_code: String::from_utf8_lossy(&launcher::rom::GAME_CODE).to_string(),
+    }
+}
+
+/// Remember the form without starting anything (the page saves as it goes).
+#[tauri::command]
+fn remember(form: Config) -> Result<(), String> {
+    form.save()
+}
+
+/// Check a ROM the moment it is chosen, so the message arrives before Play.
+#[tauri::command]
+fn check_rom(path: String) -> Result<(), String> {
+    launcher::rom::check(&PathBuf::from(path))
+}
+
+/// The address friends type for a room hosted here, read when the mode is switched.
+#[tauri::command]
+fn host_address() -> String {
+    launcher::netip::host_url(launcher::netip::lan_ipv4(), launcher::addr::DEFAULT_PORT)
+}
+
+/// What the page needs to open a game: the loopback socket its frames and messages arrive on.
+#[derive(Debug, Clone, serde::Serialize)]
+struct Started {
+    ws_port: u16,
+    ws_token: String,
+}
+
+/// Play: validate the form, host the relay when asked, then start the core.
+#[tauri::command]
+async fn start_game(state: State<'_, Arc<App>>, form: Config) -> Result<Started, String> {
+    let app = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || begin(&app, form))
+        .await
+        .map_err(|err| format!("start: {err}"))?
+}
+
+/// Play, on the calling thread: the relay first (a busy port is reported before anything runs),
+/// then the socket, then the core.
+fn begin(app: &Arc<App>, form: Config) -> Result<Started, String> {
+    if app
+        .session
+        .lock()
+        .map_err(|_| "the game is in an unknown state".to_string())?
+        .is_some()
+    {
+        return Err("A game is already running.".to_string());
+    }
+    if let Err(err) = form.save() {
+        // A form that cannot be written is not a reason to refuse to play.
+        eprintln!("config: {err}");
+    }
+    let core = launcher::corepath::find()?;
+    let mut play = launcher::launch::plan(&form, &core, &launcher::config::backup_dir())?;
+    if play.host {
+        let port = host_relay(app)?;
+        play.relay_url = launcher::launch::host_relay_url(port);
+    }
+    let session = Session::start(app, launcher::session::emu_config(&play))?;
+    let started = Started {
+        ws_port: session.server.port,
+        ws_token: session.server.token.clone(),
+    };
+    *app.session
+        .lock()
+        .map_err(|_| "the game is in an unknown state".to_string())? = Some(session);
+    Ok(started)
+}
+
+/// Host the relay on the default port once per process, and report the port it bound.
+fn host_relay(app: &App) -> Result<u16, String> {
+    if let Some(port) = app.hosted.lock().ok().and_then(|hosted| *hosted) {
+        return Ok(port);
+    }
+    let port = launcher::relay::start(launcher::addr::DEFAULT_PORT)?;
+    if let Ok(mut hosted) = app.hosted.lock() {
+        *hosted = Some(port);
+    }
+    Ok(port)
+}
+
+/// Back to the launcher: stop the core and wait for it, so the save is written.
+#[tauri::command]
+async fn stop_game(state: State<'_, Arc<App>>) -> Result<(), String> {
+    let app = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = app
+            .session
+            .lock()
+            .map_err(|_| "the game is in an unknown state".to_string())?
+            .take();
+        if let Some(session) = session {
+            session.stop();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("stop: {err}"))?
+}
+
 /// Print a line a second, keep the last summary line, and end the bench.
-fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
+fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
     let mut last_ticks = proc_ticks().unwrap_or(0);
     let mut last_sample = Instant::now();
     let mut last_produced = 0u64;
@@ -322,7 +626,10 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
     let mut tick: u64 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(1000));
-        if !state.running.load(Ordering::Relaxed) {
+        let Some((hub, running, controls)) = state.session_parts() else {
+            return;
+        };
+        if !running.load(Ordering::Relaxed) {
             return;
         }
         let now = Instant::now();
@@ -331,7 +638,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
         let ticks = proc_ticks().unwrap_or(last_ticks);
         let cpu = stats::cpu_percent(ticks.saturating_sub(last_ticks), spent);
         last_ticks = ticks;
-        let counters = state.hub.counters();
+        let counters = hub.counters();
         let report = state.report.lock().ok().and_then(|last| last.clone());
         tick += 1;
 
@@ -361,7 +668,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
         println!(
             "[{} {tick:>3}s] emu {emu_rate:.1} fps | {page} | keys 0x{:04x} | mailbox dropped {} | cpu {cpu:.0}% | audio underruns {} silent {:.1}ms dropped {}",
             state.transport.name(),
-            state.controls.mask(),
+            controls.mask(),
             counters.dropped,
             audio.map_or(0, |counters| counters.underruns),
             audio.map_or(0.0, |counters| {
@@ -371,14 +678,11 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
         );
         last_produced = counters.produced;
 
-        let ticks_now = ticks;
-        let summary = summarize(&state, &counters, audio, report.as_ref(), ticks_now, emu_rate);
+        let summary = summarize(&state, &counters, audio, report.as_ref(), ticks, emu_rate);
         if let Ok(mut last) = state.summary.lock() {
             *last = Some(summary);
         }
-        if let Some(seconds) = bench
-            && state.started.elapsed() >= Duration::from_secs(seconds) + Duration::from_millis(600)
-        {
+        if state.started.elapsed() >= Duration::from_secs(bench) + Duration::from_millis(600) {
             let line = state
                 .summary
                 .lock()
@@ -389,12 +693,32 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: Option<u64>) {
             println!("{line}");
             // Stop the core and let it write the save before the process goes: `exit` does not run
             // the cleanup after `run` returns.
-            state.running.store(false, Ordering::Relaxed);
-            state.hub.stop();
-            join_emulator(&state);
+            let session = state
+                .session
+                .lock()
+                .ok()
+                .and_then(|mut current| current.take());
+            if let Some(session) = session {
+                session.stop();
+            }
             handle.exit(0);
             return;
         }
+    }
+}
+
+impl App {
+    /// The running session's parts the reporter reads.
+    fn session_parts(&self) -> Option<(Arc<Hub>, Arc<AtomicBool>, Arc<Controls>)> {
+        self.session.lock().ok().and_then(|session| {
+            session.as_ref().map(|session| {
+                (
+                    Arc::clone(&session.hub),
+                    Arc::clone(&session.running),
+                    Arc::clone(&session.controls),
+                )
+            })
+        })
     }
 }
 
@@ -428,14 +752,7 @@ fn summarize(
         }),
         audio_dropped: audio.map_or(0, |counters| counters.dropped_samples),
         renderer: report.map_or_else(String::new, |r| r.renderer.clone()),
-    }
-}
-
-/// Wait for the emulator thread if it is still running (it writes the battery save on the way out).
-fn join_emulator(state: &App) {
-    let handle = state.thread.lock().ok().and_then(|mut thread| thread.take());
-    if let Some(handle) = handle {
-        let _ = handle.join();
+        panel: report.map_or_else(String::new, |r| r.panel.clone()),
     }
 }
 
@@ -459,47 +776,91 @@ mod tests {
         parse_args(list.iter().map(|s| (*s).to_string()))
     }
 
+    fn game() -> Args {
+        Args {
+            game: Some(GameArgs {
+                core: "c.so".into(),
+                rom: "r.nds".into(),
+                sav: None,
+            }),
+            transport: Transport::Ipc,
+            bench: None,
+            png: None,
+        }
+    }
+
     #[test]
-    fn two_paths_and_the_defaults() {
+    fn two_paths_name_a_game_and_the_defaults_follow() {
         let parsed = args(&["c.so", "r.nds"]).expect("args");
-        assert_eq!(parsed.core, PathBuf::from("c.so"));
-        assert_eq!(parsed.rom, PathBuf::from("r.nds"));
+        assert_eq!(parsed, game());
+    }
+
+    #[test]
+    fn no_paths_open_the_launcher() {
+        let parsed = args(&[]).expect("args");
+        assert_eq!(parsed.game, None);
         assert_eq!(parsed.transport, Transport::Ipc);
-        assert_eq!(parsed.sav, None);
-        assert_eq!(parsed.bench, None);
-        assert_eq!(parsed.png, None);
+        assert_eq!(parsed.png, None, "the launcher takes no picture of its own");
     }
 
     #[test]
     fn the_transport_switch_is_a_query_switch() {
         assert_eq!(
-            args(&["c.so", "r.nds", "--transport", "ws"]).expect("args").transport,
+            args(&["c.so", "r.nds", "--transport", "ws"])
+                .expect("args")
+                .transport,
             Transport::Ws
         );
         assert!(args(&["c.so", "r.nds", "--transport", "http"]).is_err());
-        assert!(args(&["c.so", "r.nds", "--transport"]).is_err(), "missing value");
+        assert!(
+            args(&["c.so", "r.nds", "--transport"]).is_err(),
+            "missing value"
+        );
     }
 
     #[test]
-    fn the_bench_takes_positive_seconds() {
-        assert_eq!(args(&["c.so", "r.nds", "--bench", "20"]).expect("args").bench, Some(20));
+    fn the_bench_takes_positive_seconds_and_needs_a_game() {
+        assert_eq!(
+            args(&["c.so", "r.nds", "--bench", "20"])
+                .expect("args")
+                .bench,
+            Some(20)
+        );
         assert!(args(&["c.so", "r.nds", "--bench", "0"]).is_err());
         assert!(args(&["c.so", "r.nds", "--bench", "x"]).is_err());
         assert!(args(&["c.so", "r.nds", "--bench"]).is_err());
+        assert!(
+            args(&["--bench", "20"]).is_err(),
+            "the launcher cannot be benchmarked"
+        );
     }
 
     #[test]
-    fn the_save_and_the_png_take_paths() {
-        let parsed = args(&["c.so", "r.nds", "--sav", "s.sav", "--png", "p.png"]).expect("args");
-        assert_eq!(parsed.sav, Some(PathBuf::from("s.sav")));
-        assert_eq!(parsed.png, Some(PathBuf::from("p.png")));
-        assert!(args(&["c.so", "r.nds", "--png"]).is_err());
+    fn the_save_takes_a_path_and_needs_a_game() {
+        let parsed = args(&["c.so", "r.nds", "--sav", "s.sav"]).expect("args");
+        assert_eq!(
+            parsed.game.expect("a game").sav,
+            Some(PathBuf::from("s.sav"))
+        );
         assert!(args(&["c.so", "r.nds", "--sav"]).is_err());
+        assert!(args(&["--sav", "s.sav"]).is_err(), "no game to save");
+    }
+
+    #[test]
+    fn the_png_target_is_kept_for_either_mode() {
+        let parsed = args(&["c.so", "r.nds", "--png", "p.png"]).expect("args");
+        assert_eq!(parsed.png, Some(PathBuf::from("p.png")));
+        assert_eq!(
+            args(&["--png", "p.png"]).expect("args").png,
+            Some(PathBuf::from("p.png")),
+            "the launcher keeps a picture of its own page"
+        );
+        assert!(args(&["c.so", "r.nds", "--png"]).is_err());
     }
 
     #[test]
     fn bad_paths_and_options_are_refused() {
-        assert!(args(&["c.so"]).is_err());
+        assert!(args(&["c.so"]).is_err(), "one path is neither mode");
         assert!(args(&["a", "b", "c"]).is_err());
         assert!(args(&["a", "b", "--nope"]).is_err());
     }
@@ -507,27 +868,43 @@ mod tests {
     #[test]
     fn the_window_url_carries_the_switch_and_the_socket() {
         let args = Args {
-            core: "c.so".into(),
-            rom: "r.nds".into(),
-            sav: None,
             transport: Transport::Ws,
             bench: Some(20),
             png: Some("p.png".into()),
+            ..game()
         };
         let server = ws::Server {
             port: 4242,
             token: "abc".into(),
         };
         assert_eq!(
-            window_url(&args, Some(&server)),
-            "index.html?transport=ws&ws_port=4242&ws_token=abc&png=1&bench=1"
+            window_url(&args, Some(&server), None),
+            "index.html?mode=game&transport=ws&ws_port=4242&ws_token=abc&png=1&bench=1"
         );
         let ipc = Args {
             transport: Transport::Ipc,
-            bench: None,
-            png: None,
-            ..args
+            ..game()
         };
-        assert_eq!(window_url(&ipc, None), "index.html?transport=ipc");
+        assert_eq!(
+            window_url(&ipc, None, None),
+            "index.html?mode=game&transport=ipc"
+        );
+        // The page needs the player's name to merge the relay's copy of them into their own card.
+        assert_eq!(
+            window_url(&ipc, None, Some("Ana Ñ")),
+            "index.html?mode=game&transport=ipc&name=Ana%20%C3%91"
+        );
+    }
+
+    #[test]
+    fn the_launcher_opens_on_its_own_screen() {
+        assert_eq!(
+            window_url(&args(&[]).expect("args"), None, None),
+            "index.html"
+        );
+        assert_eq!(
+            window_url(&args(&["--png", "p.png"]).expect("args"), None, None),
+            "index.html?png=1"
+        );
     }
 }

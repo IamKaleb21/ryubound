@@ -51,6 +51,10 @@ pub struct Report {
     pub renderer: String,
     pub vendor: String,
     pub gl_version: String,
+    /// What the room panel shows (`players=… online=… rows=… errors=…`), so a bench proves the
+    /// page renders the backend's messages without capturing the screen.
+    #[serde(default)]
+    pub panel: String,
 }
 
 impl Report {
@@ -93,6 +97,7 @@ pub struct BenchLine {
     pub audio_silent_ms: f64,
     pub audio_dropped: u64,
     pub renderer: String,
+    pub panel: String,
 }
 
 impl BenchLine {
@@ -102,7 +107,7 @@ impl BenchLine {
         format!(
             "BENCH transport={} seconds={:.1} emu_fps={:.1} received_fps={:.1} drawn_fps={:.1} \
 age_avg_ms={:.1} age_max_ms={:.1} dropped={} cpu_pct={:.1} audio_underruns={} audio_silent_ms={:.1} \
-audio_dropped={} gl_renderer=\"{}\"",
+audio_dropped={} gl_renderer=\"{}\" panel=\"{}\"",
             self.transport,
             self.seconds,
             self.emu_fps,
@@ -116,6 +121,7 @@ audio_dropped={} gl_renderer=\"{}\"",
             self.audio_silent_ms,
             self.audio_dropped,
             self.renderer,
+            self.panel,
         )
     }
 }
@@ -183,12 +189,13 @@ mod tests {
             audio_silent_ms: 0.0,
             audio_dropped: 0,
             renderer: "WebKit WebGL".into(),
+            panel: "players=2 online=1 rows=3 errors=0".into(),
         };
         assert_eq!(
             line.format(),
             "BENCH transport=ipc seconds=20.0 emu_fps=59.8 received_fps=59.7 drawn_fps=59.6 \
 age_avg_ms=8.2 age_max_ms=24.9 dropped=0 cpu_pct=35.2 audio_underruns=0 audio_silent_ms=0.0 \
-audio_dropped=0 gl_renderer=\"WebKit WebGL\""
+audio_dropped=0 gl_renderer=\"WebKit WebGL\" panel=\"players=2 online=1 rows=3 errors=0\""
         );
     }
 }

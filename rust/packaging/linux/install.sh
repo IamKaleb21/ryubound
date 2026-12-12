@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install ryu for the current user on Linux: binary + bundled melonDS DS core in ~/.local/share/ryu,
-# a `ryu` launcher in ~/.local/bin, the app-menu entry and its icon. Re-run to update.
+# Install ryu for the current user on Linux: the app binary + the bundled melonDS DS core in
+# ~/.local/share/ryu, a `ryu` launcher in ~/.local/bin, the app-menu entry and its icon.
+# Re-run to update.
 # Usage (from the repository root): rust/packaging/linux/install.sh [path/to/melondsds_libretro.so]
 set -euo pipefail
 
@@ -15,10 +16,11 @@ if [[ ! -f "$core" ]]; then
   exit 1
 fi
 
-(cd "$repo/rust/ryu-app" && cargo build --release)
+# The Tauri app (`rust/ryu-desktop`) is ryu now: one window with the launcher, the game and the room.
+(cd "$repo/rust/ryu-desktop" && cargo build --release)
 
 mkdir -p "$app_dir" "$bin_dir" "$data/applications" "$data/icons/hicolor/scalable/apps"
-install -m 755 "$repo/rust/ryu-app/target/release/ryu" "$app_dir/ryu"
+install -m 755 "$repo/rust/ryu-desktop/target/release/ryu-desktop" "$app_dir/ryu"
 install -m 644 "$core" "$app_dir/melondsds_libretro.so"
 ln -sf "$app_dir/ryu" "$bin_dir/ryu"
 # The menu entry runs the installed binary by its full path, so it works even when ~/.local/bin is not on PATH.

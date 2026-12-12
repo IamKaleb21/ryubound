@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "ryu's page: plain HTML, CSS and ES modules. No bundler, no dependencies, no build step — `type: module` only lets `node --test` read the same modules the browser does.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

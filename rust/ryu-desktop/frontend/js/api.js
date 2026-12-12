@@ -1,0 +1,32 @@
+// The only place the page talks to the Rust side. In the app every call is a Tauri command; opened
+// as a plain file in a browser there is no backend, so each call answers with a fixture instead and
+// the page stays editable without building anything.
+
+import { fixture } from './fixture.js';
+
+const tauri = globalThis.window ? window.__TAURI__ : undefined;
+
+/** `true` when the page runs inside the app (commands are real). */
+export const inTauri = Boolean(tauri && tauri.core && tauri.core.invoke);
+
+async function call(command, args, fallback) {
+  if (!inTauri) return typeof fallback === 'function' ? fallback() : fallback;
+  return tauri.core.invoke(command, args);
+}
+
+export const api = {
+  info: () => call('launcher_info', undefined, fixture.info),
+  remember: (form) => call('remember', { form }, undefined),
+  checkRom: (path) => call('check_rom', { path }, undefined),
+  hostAddress: () => call('host_address', undefined, fixture.info.host_address),
+  startGame: (form) => call('start_game', { form }, fixture.started),
+  stopGame: () => call('stop_game', undefined, undefined),
+  setKey: (key, down) => call('set_key', { key, down }, undefined),
+  setTouch: (x, y) => call('set_touch', { x, y }, undefined),
+  reportStats: (report) => call('report_stats', { report }, undefined),
+  savePng: (data) => call('save_png', { data }, 'fixture.png'),
+  nextFrame: () => call('next_frame', undefined, null),
+
+  /** The native file dialog (tauri-plugin-dialog), with a filter and a title. */
+  openFile: (options) => call('plugin:dialog|open', { options }, null),
+};

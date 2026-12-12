@@ -4,15 +4,28 @@
 //! this one thread for its whole life. It paces itself to the core's own fps (`59.826` for this DS
 //! core) and never looks at the webview: the page's refresh only decides how often it reads the
 //! mailbox.
+//!
+//! Three pieces of the loop live beside this file and hang off this module (the binary's `main` is
+//! the shell's file, and these are the emulator's own): [`audio`] wraps the core's sound in the
+//! queue-fill clock, [`pad`] polls gilrs with souldew's mapping and [`feed`] reads this player's
+//! state for the page and the relay.
+
+#[path = "audio.rs"]
+pub mod audio;
+#[path = "feed.rs"]
+pub mod feed;
+#[path = "pad.rs"]
+pub mod pad;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use retro_rs::Emulator;
 use retro_rs::input::{Input, Pointer};
 use ryu_frontend::Pusher;
+use ryu_frontend::pad::Hotkey;
 
 use crate::frame::{self, FORMAT_XRGB8888, Frame, Header};
 use crate::hub::{Controls, Hub};
@@ -50,6 +63,72 @@ pub fn spawn(
         .expect("spawn the emulator thread")
 }
 
+/// How the session plays: paused, and how many emulator frames a displayed frame is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Playback {
+    paused: bool,
+    /// Emulator frames per displayed frame: 1×, 2×, 3× or 4× (souldew's turbo).
+    speed: u8,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Playback {
+            paused: false,
+            speed: 1,
+        }
+    }
+}
+
+impl Playback {
+    /// Pause toggles stepping, turbo steps the speed: souldew's two actions.
+    fn apply(&mut self, hotkey: Hotkey) {
+        match hotkey {
+            Hotkey::Pause => {
+                self.paused = !self.paused;
+                eprintln!("pause: {}", if self.paused { "paused" } else { "running" });
+            }
+            Hotkey::Turbo => {
+                self.speed = ryu_frontend::pad::turbo_after_step(self.speed);
+                eprintln!("turbo: {}x", self.speed);
+            }
+        }
+    }
+
+    /// Emulator frames to run per displayed frame: none while paused.
+    fn frames_per_tick(&self) -> u64 {
+        if self.paused {
+            0
+        } else {
+            u64::from(self.speed)
+        }
+    }
+
+    /// Sound stays off while paused and while fast-forwarding (the core's samples would play at the
+    /// turbo speed, as RetroArch's fast-forward is silent too).
+    fn silent(&self) -> bool {
+        self.paused || self.speed > 1
+    }
+}
+
+/// The spike has no command-line switch for where backups go or which relay to join — the app's
+/// launcher fills those in [`Config`] from the player's config file. A diagnostic run can name them
+/// in the environment instead, which is what lets `--bench` exercise the same paths.
+fn backup_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("RYU_BACKUP_DIR").map(PathBuf::from)
+}
+
+fn relay_from_env(player: &str) -> Option<ryu_frontend::net::RelayConfig> {
+    let url = std::env::var("RYU_RELAY")
+        .ok()
+        .filter(|url| !url.is_empty())?;
+    Some(ryu_frontend::net::RelayConfig {
+        url,
+        room: std::env::var("RYU_ROOM").unwrap_or_else(|_| "boundless".into()),
+        player: std::env::var("RYU_PLAYER").unwrap_or_else(|_| player.to_string()),
+    })
+}
+
 fn run(
     config: &Config,
     hub: &Hub,
@@ -58,9 +137,24 @@ fn run(
     running: &AtomicBool,
 ) {
     let mut emu = Emulator::create(&config.core, &config.rom);
+    // A timestamped copy of the save before the session touches it, as the window's frontend does.
+    let backup_dir = config.backup_dir.clone().or_else(backup_dir_from_env);
+    if let (Some(sav), Some(dir)) = (&config.sav, &backup_dir) {
+        match ryu_frontend::sram::backup(dir, sav) {
+            Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
+            Ok(None) => eprintln!(
+                "backup: {} does not exist yet; nothing to copy",
+                sav.display()
+            ),
+            Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
+        }
+    }
     if let Some(sav) = &config.sav {
         match ryu_frontend::sram::load(&mut emu, sav) {
-            Ok(0) => eprintln!("battery save: {} not found; starting without one", sav.display()),
+            Ok(0) => eprintln!(
+                "battery save: {} not found; starting without one",
+                sav.display()
+            ),
             Ok(n) => eprintln!("battery save: loaded {n} bytes from {}", sav.display()),
             Err(err) => eprintln!("battery save: {err}"),
         }
@@ -82,53 +176,114 @@ fn run(
     if format != retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_XRGB8888 {
         eprintln!("video: core is not XRGB8888; the page will show the bytes as they are");
     }
-    let mut saver = config.sav.as_ref().map(|sav| {
-        ryu_frontend::sram::Saver::new(sav, fps).seeded(emu.save_ram())
-    });
+    let mut saver = config
+        .sav
+        .as_ref()
+        .map(|sav| ryu_frontend::sram::Saver::new(sav, fps).seeded(emu.save_ram()));
 
+    let relay = config.relay.clone().or_else(|| {
+        let from_env = relay_from_env(&config.player);
+        if let Some(config) = &from_env {
+            eprintln!("relay: RYU_RELAY names {}", config.url);
+        }
+        from_env
+    });
+    // The page's panel and the relay both get this state; a session without them keeps running.
+    let mut feed = match feed::Feed::new(&config.rom, fps, &config.player, relay) {
+        Ok(feed) => Some(feed),
+        Err(err) => {
+            eprintln!("feed: {err}; the page will show no stats");
+            None
+        }
+    };
+
+    let mut gamepads = pad::Gamepads::open();
+    let mut aural = audio::Aural::new(audio.cloned(), sample_rate);
+    let mut playback = Playback::default();
     let frame_time = Duration::from_secs_f64(1.0 / fps);
     let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 4);
     let mut next_frame = Instant::now();
     let mut frames: u64 = 0;
+    let mut last_clock_log = Instant::now();
 
     while running.load(Ordering::Relaxed) {
-        let mask = controls.mask() | tap_mask(frames + 1, config.tap);
+        // The pad and the page's keys flip the same switches; both act on the press.
+        let device = gamepads.poll();
+        for hotkey in controls.take_switches().into_iter().chain(device.hotkeys) {
+            playback.apply(hotkey);
+        }
+        let mask = controls.mask() | device.mask | tap_mask(frames + 1, config.tap);
         let pointer = controls.touch().map(|point| Pointer(vec![point]));
-        emu.run(&[Input {
+        let inputs = [Input {
             joypad: Some(ryu_frontend::input::buttons_from_mask(mask)),
             pointer,
             ..Input::default()
-        }]);
-        frames += 1;
+        }];
+        // None while paused; N frames per displayed one at N× (souldew's turbo steps 2/3/4).
+        let steps = playback.frames_per_tick();
 
-        let pitch = emu.framebuffer_pitch();
-        let published = emu.peek_framebuffer(|src| {
-            frame::pack(src, pitch, width, height, &mut pixels);
-        });
-        if published.is_ok() {
-            #[allow(clippy::cast_possible_truncation)]
-            let header = Header {
-                index: frames,
-                unix_ns: unix_ns(SystemTime::now()),
-                width: width as u16,
-                height: height as u16,
-                format: FORMAT_XRGB8888,
-            };
-            hub.publish(Frame {
-                header,
-                pixels: std::mem::take(&mut pixels),
+        for _ in 0..steps {
+            emu.run(&inputs);
+            frames += 1;
+            // Drained every frame either way, so the core's buffer never grows.
+            let samples = emu.peek_audio_sample(<[i16]>::to_vec);
+            if !playback.silent() {
+                aural.collect(&samples);
+            }
+            if let Some(saver) = saver.as_mut()
+                && let Err(err) = saver.tick(&emu, frames)
+            {
+                eprintln!("battery save: {err}");
+            }
+        }
+
+        // Paused shows the frame that stopped; a running tick shows the last one it stepped.
+        if steps > 0 {
+            let pitch = emu.framebuffer_pitch();
+            let published = emu.peek_framebuffer(|src| {
+                frame::pack(src, pitch, width, height, &mut pixels);
             });
+            if published.is_ok() {
+                #[allow(clippy::cast_possible_truncation)]
+                let header = Header {
+                    index: frames,
+                    unix_ns: unix_ns(SystemTime::now()),
+                    width: width as u16,
+                    height: height as u16,
+                    format: FORMAT_XRGB8888,
+                };
+                hub.publish(Frame {
+                    header,
+                    pixels: std::mem::take(&mut pixels),
+                });
+            }
+        }
+        if playback.silent() {
+            aural.silence();
+        } else {
+            aural.play();
         }
 
-        // Drained every frame either way, so the core's buffer never grows.
-        let samples = emu.peek_audio_sample(<[i16]>::to_vec);
-        if let Some(audio) = audio {
-            audio.push(&samples);
+        if let Some(feed) = feed.as_mut() {
+            if steps > 0 {
+                feed.read(&emu, frames, hub);
+            }
+            feed.pump(
+                hub,
+                feed::Status {
+                    paused: playback.paused,
+                    speed: playback.speed,
+                    pad: gamepads.name(),
+                },
+            );
         }
-        if let Some(saver) = saver.as_mut()
-            && let Err(err) = saver.tick(&emu, frames)
-        {
-            eprintln!("battery save: {err}");
+        if last_clock_log.elapsed() >= audio::REPORT_EVERY {
+            last_clock_log = Instant::now();
+            let (fill, stretch) = aural.state();
+            eprintln!(
+                "audio clock: fill {fill:.2} s, correction {:+.2}%",
+                stretch * 100.0
+            );
         }
 
         next_frame += frame_time;
@@ -147,6 +302,8 @@ fn run(
             Err(err) => eprintln!("battery save: {err}"),
         }
     }
+    // Leave no sound queued for the next session: its clock starts from an empty queue.
+    aural.silence();
     hub.stop();
     eprintln!("emulator: stopped after {frames} frames");
 }
@@ -171,7 +328,11 @@ fn unix_ns(now: SystemTime) -> u64 {
 
 /// The core's fps when it reports something usable, 60 otherwise.
 fn sane_fps(fps: f64) -> f64 {
-    if fps.is_finite() && fps > 1.0 { fps } else { 60.0 }
+    if fps.is_finite() && fps > 1.0 {
+        fps
+    } else {
+        60.0
+    }
 }
 
 #[cfg(test)]
@@ -183,8 +344,16 @@ mod tests {
     #[test]
     fn the_tap_holds_a_few_frames_each_period() {
         assert_eq!(tap_mask(89, Some((A, 90))), 0, "the period has not come");
-        assert_eq!(tap_mask(90, Some((A, 90))), 1 << A, "first frame of the period");
-        assert_eq!(tap_mask(95, Some((A, 90))), 1 << A, "still held after five frames");
+        assert_eq!(
+            tap_mask(90, Some((A, 90))),
+            1 << A,
+            "first frame of the period"
+        );
+        assert_eq!(
+            tap_mask(95, Some((A, 90))),
+            1 << A,
+            "still held after five frames"
+        );
         assert_eq!(tap_mask(96, Some((A, 90))), 0, "released after six");
         assert_eq!(tap_mask(180, Some((A, 90))), 1 << A, "the next period");
     }
@@ -206,5 +375,29 @@ mod tests {
         assert_eq!(sane_fps(59.826), 59.826);
         assert_eq!(sane_fps(0.0), 60.0);
         assert_eq!(sane_fps(f64::NAN), 60.0);
+    }
+
+    #[test]
+    fn pause_toggles_and_silences_the_sound() {
+        let mut playback = Playback::default();
+        assert_eq!((playback.frames_per_tick(), playback.silent()), (1, false));
+        playback.apply(Hotkey::Pause);
+        assert!(playback.paused);
+        assert_eq!(playback.frames_per_tick(), 0, "no frame is stepped");
+        assert!(playback.silent());
+        playback.apply(Hotkey::Pause);
+        assert!(!playback.paused);
+        assert_eq!(playback.frames_per_tick(), 1);
+    }
+
+    #[test]
+    fn turbo_steps_the_frames_per_tick_to_four_and_back() {
+        let mut playback = Playback::default();
+        for (expected, silent) in [(2, true), (3, true), (4, true), (1, false)] {
+            playback.apply(Hotkey::Turbo);
+            assert_eq!(playback.speed, expected);
+            assert_eq!(playback.frames_per_tick(), u64::from(expected));
+            assert_eq!(playback.silent(), silent, "fast-forward is silent");
+        }
     }
 }

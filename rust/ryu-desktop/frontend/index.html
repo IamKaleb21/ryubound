@@ -2,20 +2,147 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ryu — spike</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ryu</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- Everything the app shows is this page: the game on a WebGL2 canvas, the numbers beside it.
-     No framework, no bundler — the same page is what a full ryu window would restyle. -->
-<main>
-  <canvas id="screen" width="256" height="384"></canvas>
-  <aside id="hud">
-    <h1>ryu spike</h1>
-    <dl id="numbers"></dl>
-    <p id="hint">arrows move · X = A · Z = B · Enter = Start · click the bottom screen = touch</p>
-  </aside>
-</main>
-<script type="module" src="app.js"></script>
+<!--
+  THE DIRECTION CONTRACT (change style.css, not this comment)
+  THESIS      The game is the exhibit; the interface around it is a quiet instrument panel that
+              gets out of the way. It refuses the dashboard-of-equal-cards shell and the
+              spinner-and-toast chrome that category apps ship.
+  OWN-WORLD   The app icon's own colours: a blue-slate ground (#1b2a3a → #0d141c), one cyan accent
+              (#5cc8ff) and one live green (#3ddc97). Flat surfaces, a single 1px rule, one soft
+              shadow, tabular numerals; the only saturated fills are HP bars and the primary action.
+  STORY       Pick the ROM and the save, create or join a room, play — and see the room's teams
+              while you play.
+  FIRST       Launcher: one centred card, ~520px, the wordmark above the form, Play at its foot.
+  VIEWPORT    Game: the 256×384 canvas integer-scaled into the left column, a 340px panel to its
+              right, both collapsing to one column under 900px. The window opens at 1180×840.
+  FORM        Operate mode; the palette is pinned by the brief (the app icon), so no concept roll.
+  FINISH      unreviewed and undocumented is unfinished; this build ends with the finish review,
+              the verdict, and DESIGN.md
+-->
+<div id="app">
+
+  <!-- ---------------------------------------------------------------- launcher --------------- -->
+  <section class="screen launcher" id="launcher" aria-labelledby="launcher-title">
+    <div class="card launcher-card">
+      <header class="brand">
+        <img class="brand-mark" src="icon.png" width="48" height="48" alt="">
+        <div class="brand-text">
+          <h1 id="launcher-title">ryu</h1>
+          <p>Boundless Black 2 — the game and the room in one window</p>
+        </div>
+      </header>
+
+      <form id="launcher-form" novalidate>
+        <div class="field">
+          <span class="label" id="rom-label">ROM</span>
+          <div class="row">
+            <button type="button" class="button ghost" id="rom-pick">Choose…</button>
+            <output class="value path" id="rom-path" aria-labelledby="rom-label">No ROM chosen</output>
+          </div>
+          <p class="note" id="rom-hint"></p>
+        </div>
+
+        <div class="field">
+          <span class="label" id="sav-label">Save</span>
+          <div class="row">
+            <button type="button" class="button ghost" id="sav-pick">Choose .sav…</button>
+            <button type="button" class="button ghost quiet" id="sav-new">New game</button>
+            <output class="value path" id="sav-path" aria-labelledby="sav-label">New game</output>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label" for="name">Name</label>
+          <input id="name" name="name" maxlength="16" autocomplete="off" spellcheck="false"
+                 placeholder="Your trainer name">
+        </div>
+
+        <div class="field">
+          <span class="label" id="mode-label">Room</span>
+          <div class="segmented" id="mode-switch" data-mode="host" role="radiogroup" aria-labelledby="mode-label">
+            <label class="segment">
+              <input type="radio" name="mode" value="host" checked>
+              <span>Create room</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="mode" value="join">
+              <span>Join a room</span>
+            </label>
+          </div>
+
+          <div class="row host-row" id="host-row">
+            <output class="value address" id="host-address">looking for this machine's address…</output>
+            <button type="button" class="button ghost quiet" id="host-copy">Copy</button>
+          </div>
+          <p class="note" id="host-note">Friends join with this address. The room is hosted on port 7878.</p>
+
+          <div class="row" id="join-row" hidden>
+            <input id="join" name="join" autocomplete="off" spellcheck="false"
+                   placeholder="192.168.1.5 (or ws://host:port/ws)">
+          </div>
+        </div>
+
+        <p class="note" id="backup-note"></p>
+
+        <div class="actions">
+          <button type="submit" class="button primary" id="play">Play</button>
+          <p class="status" id="status" role="status" aria-live="polite"></p>
+        </div>
+      </form>
+
+      <footer class="foot">
+        <p id="core-line"></p>
+        <p>Settings <code id="config-path">~/.config/ryu/config.toml</code></p>
+        <p>Backups <code id="backup-path">~/.local/share/ryu/backups</code></p>
+        <p class="foot-page">The room in a browser <code id="room-page">http://localhost:7878/?room=boundless</code></p>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ---------------------------------------------------------------- game ------------------- -->
+  <section class="screen game" id="game" aria-label="Game" hidden>
+    <div class="stage" id="stage">
+      <div class="screen-frame">
+        <canvas id="screen" width="256" height="384" aria-label="The two DS screens"></canvas>
+        <p class="overlay" id="overlay" hidden></p>
+      </div>
+    </div>
+
+    <aside class="panel" aria-label="Room and teams">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span class="dot" id="panel-dot" aria-hidden="true"></span>
+          <h2 id="panel-name">ryu</h2>
+        </div>
+        <button type="button" class="button ghost small" id="leave">Launcher</button>
+      </div>
+      <div class="panel-meta">
+        <span class="room" id="panel-room">room boundless</span>
+        <span class="chip" id="chip-paused" hidden>Paused</span>
+        <span class="chip" id="chip-speed" hidden></span>
+        <span class="chip" id="chip-pad" hidden></span>
+        <span class="chip fixture" id="chip-fixture" hidden>sample data</span>
+      </div>
+      <div class="cards" id="cards"></div>
+      <p class="empty" id="empty" hidden>
+        Nobody else is here yet. Create a room in the launcher and share the address, or join a
+        friend's — their teams appear here as they play.
+      </p>
+      <p class="panel-error" id="panel-error" hidden></p>
+      <footer class="keys">
+        <p><b>Arrows</b> move · <b>X</b> A · <b>Z</b> B · <b>S</b> X · <b>A</b> Y · <b>Q</b> L ·
+           <b>W</b> R · <b>Enter</b> start · <b>Right Shift</b> select</p>
+        <p>Click or drag the bottom screen to touch it. A gamepad works with souldew's defaults.</p>
+      </footer>
+    </aside>
+  </section>
+
+</div>
+<script type="module" src="js/main.js"></script>
 </body>
 </html>
