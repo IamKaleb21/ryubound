@@ -293,3 +293,32 @@ const fractional = Array(27).fill(null);
 fractional[25] = 25.5;
 fractional[26] = 26.5;
 emit('readParty5', [hex(partyWindow([makeMon({ pid: 1, num: 25 }), makeMon({ pid: 1, num: 26 })])), { sp5: { max: 26, map: fractional } }]);
+
+// settled: a known mon's level/maxHp change waits for a second read; HP and new mons show at once.
+const stat = (key, level, maxHp, hp = maxHp) => monObj({ key, species: 25, level, maxHp, hp });
+const settledCases = [
+  // first read: nothing is known yet
+  [[stat('a', 11, 33)], { stats: null, pending: null }],
+  // unchanged
+  [[stat('a', 11, 33)], { stats: [['a', '11:33']], pending: null }],
+  // a level-up waits for the next read, then counts
+  [[stat('a', 12, 33)], { stats: [['a', '11:33']], pending: null }],
+  [[stat('a', 12, 33)], { stats: [['a', '11:33']], pending: 'a,12:33' }],
+  // a pending signature that doesn't match is a new change: wait again
+  [[stat('a', 12, 33)], { stats: [['a', '11:33']], pending: 'a,12:34' }],
+  // HP is not part of the signature: at once, and no signature is touched
+  [[stat('a', 11, 33, 10)], { stats: [['a', '11:33']], pending: null }],
+  // maxHp alone waits too
+  [[stat('a', 11, 34)], { stats: [['a', '11:33']], pending: null }],
+  // the signature follows the party order
+  [[stat('a', 11, 33), stat('b', 7, 22)], { stats: [['a', '11:33'], ['b', '7:22']], pending: null }],
+  [[stat('b', 7, 22), stat('a', 11, 33)], { stats: [['a', '11:33'], ['b', '7:22']], pending: null }],
+  [[stat('b', 8, 22), stat('a', 11, 33)], { stats: [['a', '11:33'], ['b', '7:22']], pending: null }],
+  // an empty stored map, and a team that lost a mon (only a known key can wait)
+  [[stat('a', 11, 33)], { stats: [], pending: null }],
+  [[], { stats: [['a', '11:33']], pending: null }],
+  [[], { stats: null, pending: null }],
+  // the same key twice: the last reading is the one that counts
+  [[stat('a', 11, 33), stat('a', 12, 33)], { stats: [['a', '11:33']], pending: null }],
+];
+for (const [party, prev] of settledCases) emit('settled', [party, prev]);

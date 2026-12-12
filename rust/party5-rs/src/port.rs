@@ -953,6 +953,101 @@ pub fn confirm_faints(party: Vec<Value>, prev: Value, held: bool) -> Result<Valu
     Ok(Value::Object(result))
 }
 
+/// Port of `settled` (`rust/adapter/party5.ts`): a known mon's level or max HP changes only on a
+/// level-up, an evolution or a loaded savestate, so a new value counts once two reads in a row agree.
+/// The reader state's `dsStats` / `dsPending` cross as plain JSON (`stats`, `pending`).
+pub fn settled(party: Vec<Value>, prev: Value) -> Result<Value, String> {
+    let known: Vec<(String, String)> = prev
+        .get("stats")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| {
+                    let pair = e.as_array()?;
+                    Some((
+                        pair.first()?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let pending_before = prev
+        .get("pending")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // `new Map(party.map(..))`: one entry per key, its last reading's value, its first place kept.
+    let mut next: Vec<(String, String)> = Vec::new();
+    for m in &party {
+        let key = get(m, "key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let reading = format!(
+            "{}:{}",
+            js_number_field(m, "level"),
+            js_number_field(m, "maxHp")
+        );
+        match next.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = reading,
+            None => next.push((key, reading)),
+        }
+    }
+    let changed = party.iter().any(|m| {
+        let Some(key) = get(m, "key").and_then(Value::as_str) else {
+            return false;
+        };
+        let was = known
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
+        let now = next.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        was.is_some() && was != now
+    });
+    let sig = next
+        .iter()
+        .map(|(k, v)| format!("{k},{v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut out = Map::new();
+    if changed && pending_before.as_deref() != Some(sig.as_str()) {
+        let unchanged = prev.get("stats").cloned().unwrap_or(Value::Null);
+        out.insert("settled".to_string(), Value::Bool(false));
+        out.insert(
+            "stats".to_string(),
+            if unchanged.is_null() {
+                Value::Array(Vec::new())
+            } else {
+                unchanged
+            },
+        );
+        out.insert("pending".to_string(), Value::String(sig));
+        return Ok(Value::Object(out));
+    }
+    out.insert("settled".to_string(), Value::Bool(true));
+    out.insert(
+        "stats".to_string(),
+        Value::Array(
+            next.iter()
+                .map(|(k, v)| {
+                    Value::Array(vec![Value::String(k.clone()), Value::String(v.clone())])
+                })
+                .collect(),
+        ),
+    );
+    out.insert("pending".to_string(), Value::Null);
+    Ok(Value::Object(out))
+}
+
+/// `${m.<field>}`: a number the way JS prints it, `undefined` for anything else.
+fn js_number_field(v: &Value, k: &str) -> String {
+    match get(v, k).and_then(Value::as_f64) {
+        Some(n) => crate::js::number_to_string(n),
+        None => "undefined".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,5 +1247,79 @@ mod tests {
         assert_eq!(second["party"][0]["hp"], 0);
         assert_eq!(second["hp"]["k1"], 0);
         assert_eq!(second["zero"], json!(["k1"]));
+    }
+
+    fn settled_party(pairs: &[(&str, i64, i64)]) -> Vec<Value> {
+        pairs
+            .iter()
+            .map(|(key, level, max_hp)| json!({"key": key, "level": level, "maxHp": max_hp, "hp": max_hp}))
+            .collect()
+    }
+
+    #[test]
+    fn settled_waits_for_a_second_read_on_a_level_change() {
+        let first = settled(
+            settled_party(&[("a", 11, 33)]),
+            json!({"stats": null, "pending": null}),
+        )
+        .unwrap();
+        assert_eq!(first["settled"], json!(true));
+        assert_eq!(first["stats"], json!([["a", "11:33"]]));
+        assert_eq!(first["pending"], Value::Null);
+        // A level-up is not stored on the first read that shows it.
+        let waiting = settled(
+            settled_party(&[("a", 12, 33)]),
+            json!({"stats": [["a", "11:33"]], "pending": null}),
+        )
+        .unwrap();
+        assert_eq!(waiting["settled"], json!(false));
+        assert_eq!(waiting["pending"], json!("a,12:33"));
+        assert_eq!(
+            waiting["stats"],
+            json!([["a", "11:33"]]),
+            "the old readings stay"
+        );
+        // The next read that agrees stores it and clears the pending signature.
+        let confirmed = settled(
+            settled_party(&[("a", 12, 33)]),
+            json!({"stats": [["a", "11:33"]], "pending": "a,12:33"}),
+        )
+        .unwrap();
+        assert_eq!(confirmed["settled"], json!(true));
+        assert_eq!(confirmed["stats"], json!([["a", "12:33"]]));
+        assert_eq!(confirmed["pending"], Value::Null);
+    }
+
+    #[test]
+    fn settled_takes_a_hp_change_at_once() {
+        // HP is not part of the signature: the team shows at once, the readings stay the same.
+        let out = settled(
+            settled_party(&[("a", 11, 33)]),
+            json!({"stats": [["a", "11:33"]], "pending": null}),
+        )
+        .unwrap();
+        assert_eq!(out["settled"], json!(true));
+        assert_eq!(out["stats"], json!([["a", "11:33"]]));
+    }
+
+    #[test]
+    fn settled_signature_follows_the_team_order() {
+        let out = settled(
+            settled_party(&[("b", 7, 22), ("a", 11, 33)]),
+            json!({"stats": [["a", "11:33"], ["b", "7:22"]], "pending": null}),
+        )
+        .unwrap();
+        assert_eq!(
+            out["settled"],
+            json!(true),
+            "the same readings in another order"
+        );
+        assert_eq!(out["stats"], json!([["b", "7:22"], ["a", "11:33"]]));
+        let changed = settled(
+            settled_party(&[("b", 8, 22), ("a", 11, 33)]),
+            json!({"stats": [["a", "11:33"], ["b", "7:22"]], "pending": null}),
+        )
+        .unwrap();
+        assert_eq!(changed["pending"], json!("b,8:22,a,11:33"));
     }
 }

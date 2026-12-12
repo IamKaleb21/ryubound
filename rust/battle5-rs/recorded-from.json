@@ -1,0 +1,98 @@
+{
+  "unit": "rust/adapter/battle5.ts",
+  "files": 5,
+  "fingerprint": "906483c2c9785b0e",
+  "file_sha256": {
+    "rust/adapter/battle5.guard.ts": "13ea76e400120891e91025a48d116bab00f59fa601975689ae95a186ae402846",
+    "rust/adapter/battle5.ts": "6d0854e71a5833d0f40728fa2e5c91279a4e8fca21e54f20c426ff158b7c49a4",
+    "shared/hackprofiles.mjs": "2249a6600294328f3212f81e8180f61545a37b0a8c76be7ebaa838fa7ac8f4be",
+    "shared/live/battle5.mjs": "b4f284656275e27743673ce8a1746105b4b3d3b2061142abe77a013e41def3f9",
+    "shared/nds.mjs": "0bb9e715e1d80f3fef6116a30b345ccfba13215cfdbb4bb4a0daf09b36afb69b"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "America/Lima"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "en_US.UTF-8"
+  },
+  "cases": 14,
+  "cases_hash": "768270fe54e05b5c",
+  "coverage": {
+    "lines": 543,
+    "reached": 295,
+    "files": [
+      {
+        "file": "rust/adapter/battle5.guard.ts",
+        "lines": 14,
+        "reached": 12,
+        "missed": "12-13"
+      },
+      {
+        "file": "rust/adapter/battle5.ts",
+        "lines": 33,
+        "reached": 33,
+        "missed": ""
+      },
+      {
+        "file": "shared/hackprofiles.mjs",
+        "lines": 83,
+        "reached": 71,
+        "missed": "69-78, 88-89"
+      },
+      {
+        "file": "shared/live/battle5.mjs",
+        "lines": 108,
+        "reached": 99,
+        "missed": "73-74, 104-105, 112-116"
+      },
+      {
+        "file": "shared/nds.mjs",
+        "lines": 305,
+        "reached": 80,
+        "missed": "7-17, 25-68, 72-94, 96-100, 104-137, 190-230, 240-287, 295-310, 314-316"
+      }
+    ]
+  },
+  "generated": 14,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "ran": [
+    "rust/adapter/battle5.guard.ts",
+    "rust/adapter/battle5.ts",
+    "shared/hackprofiles.mjs",
+    "shared/live/battle5.mjs",
+    "shared/nds.mjs"
+  ],
+  "runtime": {
+    "program": "node",
+    "version": "v24.19.0",
+    "v8": "13.6.233.17-node.51",
+    "icu": "78.3",
+    "unicode": "17.0",
+    "tz": "2026b",
+    "cldr": "48.0",
+    "intl_locale": "en-US"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "--inputs",
+      "gen/probes.jsonl",
+      "."
+    ],
+    "cwd": "."
+  }
+}

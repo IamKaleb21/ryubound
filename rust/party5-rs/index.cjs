@@ -71,6 +71,7 @@ const specs = {
   ownedCopy5: [[0, 1], 'json', false],
   playerParty5: [[1, 1], 'raw', false],
   confirmFaints: [[1, 1, 0], 'json', false],
+  settled: [[1, 1], 'json', false],
 }
 const classes = {
 
@@ -2436,7 +2437,7 @@ module.exports.confirmFaints = { ["confirmFaints"]: function (a0, a1, a2) {
 } }["confirmFaints"]
 }
 const guards = {
-
+  settled: [false, []],
 }
 const guardedClasses = {
 
@@ -2497,6 +2498,7 @@ const checked = {
   "ownedCopy5": false,
   "playerParty5": false,
   "confirmFaints": false,
+  "settled": false,
 }
 for (const [name, isAsync] of Object.entries(checked)) {
   const check = adapterChecks[name]

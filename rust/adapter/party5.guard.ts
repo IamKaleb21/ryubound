@@ -94,3 +94,25 @@ export function confirmFaints(party: unknown, prev: unknown, held: unknown): voi
   if (!Array.isArray(prev.zero)) throw new TypeError('confirmFaints: prev.zero must be an array');
   if (typeof held !== 'boolean') throw new TypeError('confirmFaints: held must be a boolean');
 }
+
+export function settled(party: unknown, prev: unknown): void {
+  if (!Array.isArray(party)) throw new TypeError('settled: party must be an array');
+  for (const m of party) {
+    if (!isObject(m)) throw new TypeError('settled: party members must be objects');
+    if (typeof m.key !== 'string' || !m.key) throw new TypeError('settled: party members need a key');
+    if (!Number.isInteger(m.level)) throw new TypeError('settled: party members need an integer level');
+    if (!Number.isInteger(m.maxHp)) throw new TypeError('settled: party members need an integer maxHp');
+  }
+  if (!isObject(prev)) throw new TypeError('settled: state must be an object');
+  if (prev.stats !== null && prev.stats !== undefined) {
+    if (!Array.isArray(prev.stats)) throw new TypeError('settled: state.stats must be an array or null');
+    for (const e of prev.stats) {
+      if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string') {
+        throw new TypeError('settled: state.stats entries must be [key, "level:maxHp"] pairs');
+      }
+    }
+  }
+  if (prev.pending !== null && prev.pending !== undefined && typeof prev.pending !== 'string') {
+    throw new TypeError('settled: state.pending must be a string or null');
+  }
+}

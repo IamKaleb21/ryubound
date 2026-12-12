@@ -203,6 +203,30 @@
       "is_generator": false,
       "type_params": [],
       "uses_instanceof": false
+    },
+    {
+      "name": "settled",
+      "file": "rust/adapter/party5.ts",
+      "line": 344,
+      "params": [
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "SettledState",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "SettledResult",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
     }
   ],
   "classes": [],

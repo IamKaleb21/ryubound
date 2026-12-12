@@ -119,6 +119,17 @@ pub fn confirm_faints(party: String, prev: String, held: bool) -> napi::Result<S
     })
 }
 
+/// `settled`.
+#[napi(js_name = "settled")]
+pub fn settled(party: String, prev: String) -> napi::Result<String> {
+    crate::run(move || {
+        let party = crate::js::from_json(&party)?;
+        let prev = crate::js::from_json(&prev)?;
+        let out = port::settled(party, prev)?;
+        crate::js::to_json(&out)
+    })
+}
+
 // ---- the binary wire ------------------------------------------------------------------------
 
 type WireBuffers = (

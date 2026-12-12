@@ -316,6 +316,44 @@ export function keyClones(party: Mon5[], prev: CloneState | null): CloneResult {
 }
 
 /**
+ * What `settled` keeps between polls, as plain data: the reader state's `dsStats` and `dsPending`.
+ * `stats` is `[[key, "level:maxHp"], ...]` in the party order of the last settled read.
+ */
+export interface SettledState {
+  /** The last settled readings, or `null`/`[]` before the first one. */
+  stats?: Array<[string, string]> | null;
+  /** The signature that is waiting for a second read (`state.dsPending`), or `null`. */
+  pending?: string | null;
+}
+
+export interface SettledResult {
+  /** `false` while a level/maxHp change waits for the next read to agree. */
+  settled: boolean;
+  /** The readings to pass back next poll. */
+  stats: Array<[string, string]>;
+  pending: string | null;
+}
+
+/**
+ * `settled` (`parse.mjs:1617`, private) restated over plain data: a known mon's level or max HP changes
+ * only on a level-up, an evolution or a loaded savestate, so a new value counts once two reads in a row
+ * agree – a read torn in some way the checks miss is not stored as the mon's level. HP and new mons show
+ * at once. The original mutates `state.dsStats`/`state.dsPending`; here they cross in and out as
+ * `SettledState`.
+ */
+export function settled(party: Mon5[], prev: SettledState): SettledResult {
+  guard.settled(party, prev);
+  const known = new Map<string, string>(prev.stats ?? []);
+  // (`new Map(party.map(..))`: one entry per key, the last reading's values, the first place kept)
+  const next = new Map<string, string>();
+  for (const m of party) next.set(m.key, `${m.level}:${m.maxHp}`);
+  const changed = party.some((m) => known.has(m.key) && known.get(m.key) !== next.get(m.key));
+  const sig = [...next].join();
+  if (changed && prev.pending !== sig) return { settled: false, stats: prev.stats ?? [], pending: sig };
+  return { settled: true, stats: [...next], pending: null };
+}
+
+/**
  * `confirmFaints` (parse.mjs:2906) with the reader state as plain in/out data. `held` is
  * `!!battle?.held`: the battle reader handed the same reading out again.
  */

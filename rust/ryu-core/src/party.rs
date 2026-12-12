@@ -26,6 +26,8 @@ pub struct Mon {
     pub hp: u16,
     pub max_hp: u16,
     pub is_egg: bool,
+    /// Held item's name from the ROM (`sp5.items`), if any.
+    pub item: Option<String>,
     /// Fainted for good (Nuzlocke): set once a faint is confirmed and never cleared.
     pub dead: bool,
 }
@@ -46,6 +48,9 @@ pub struct PartyTracker {
     tables: Option<Value>,
     /// `keyClones`'s state (`clones` / `clonesPending`, souldew's reader state).
     clones: Value,
+    /// `settled`'s state (`dsStats` / `dsPending`): the last level/max HP readings and a change waiting
+    /// for a second read.
+    settled: Value,
     faints: Value,
     dead: BTreeSet<String>,
 }
@@ -63,6 +68,7 @@ impl PartyTracker {
         Self {
             tables: species.map(|sp5| json!({ "sp5": sp5 })),
             clones: json!({ "clones": {}, "clonesPending": {} }),
+            settled: json!({ "stats": null, "pending": null }),
             faints: json!({ "hp": {}, "zero": [] }),
             dead: BTreeSet::new(),
         }
@@ -85,6 +91,15 @@ impl PartyTracker {
         let Some(party) = keyed["party"].as_array().cloned() else {
             return Ok(None);
         };
+        // A known mon's level or max HP counts once two reads agree (souldew's `settled`, parse.mjs:1617:
+        // `readLiveParty` calls it right after `keyClones`, before the faint check). Until then the read is
+        // torn and the caller keeps the team it showed – a read torn in a way the checks above miss must not
+        // reach a partner as the mon's level.
+        let settled = party5_rs::port::settled(party.clone(), std::mem::take(&mut self.settled))?;
+        self.settled = json!({ "stats": settled["stats"], "pending": settled["pending"] });
+        if settled["settled"] != json!(true) {
+            return Ok(None);
+        }
         let prev = std::mem::take(&mut self.faints);
         let out = party5_rs::port::confirm_faints(party, prev, false)?;
         let team = out["party"]
@@ -126,6 +141,7 @@ pub fn party_json(party: &[Mon]) -> Value {
                 "hp": m.hp,
                 "maxHp": m.max_hp,
                 "isEgg": m.is_egg,
+                "item": m.item,
                 "dead": m.dead,
             })
         })
@@ -148,6 +164,7 @@ fn mon_from(v: &Value) -> Result<Mon, String> {
         hp: int_field(v, "hp", 65535.0)? as u16,
         max_hp: int_field(v, "maxHp", 65535.0)? as u16,
         is_egg: v["isEgg"].as_bool().unwrap_or(false),
+        item: v["itemName"].as_str().map(str::to_string),
         dead: false,
     })
 }
@@ -264,9 +281,12 @@ mod tests {
     fn reads_the_team_fields() {
         let mut map: Vec<Value> = (0..900).map(|n| json!(n)).collect();
         map[0] = Value::Null;
-        let mut t = PartyTracker::new(Some(json!({ "map": map, "max": 899 })));
+        let items = json!({ "4": "Poké Ball" });
+        let mut t = PartyTracker::new(Some(json!({ "map": map, "max": 899, "items": items })));
+        let mut held = bulba(33);
+        held[0x0A] = 4;
         let team = t
-            .update(&core(&[bulba(33), plain_mon(0x3333_4444, 887, 7, 22, 22, "DREEPY")]))
+            .update(&core(&[held, plain_mon(0x3333_4444, 887, 7, 22, 22, "DREEPY")]))
             .expect("read")
             .expect("team");
         assert_eq!(team.len(), 2);
@@ -274,6 +294,8 @@ mod tests {
         assert_eq!(team[0].nickname, "BULBA");
         assert_eq!(team[1].species, 887);
         assert!(!team[0].dead && !team[0].is_egg);
+        assert_eq!(team[0].item.as_deref(), Some("Poké Ball"));
+        assert_eq!(team[1].item, None, "no held item");
     }
 
     #[test]
@@ -312,6 +334,22 @@ mod tests {
     }
 
     #[test]
+    fn a_level_up_counts_once_two_reads_agree() {
+        let mut t = PartyTracker::default();
+        let team = t.update(&core(&[bulba(33)])).unwrap().expect("team");
+        assert_eq!(team[0].level, 11);
+        // A new level is not the mon's level on the first read that shows it (`settled`, parse.mjs:1617):
+        // a read torn in some way the checks miss must not reach the team, or a partner.
+        let levelled = core(&[plain_mon(0x1111_2222, 1, 12, 33, 33, "BULBA")]);
+        assert_eq!(t.update(&levelled).unwrap(), None, "the first read waits");
+        let team = t.update(&levelled).unwrap().expect("team");
+        assert_eq!(team[0].level, 12, "the second read that agrees stores it");
+        // HP is not part of the signature: it shows at once.
+        let hurt = core(&[plain_mon(0x1111_2222, 1, 12, 5, 33, "BULBA")]);
+        assert_eq!(t.update(&hurt).unwrap().expect("team")[0].hp, 5);
+    }
+
+    #[test]
     fn party_json_has_the_page_fields() {
         let mon = Mon {
             key: "k".into(),
@@ -321,12 +359,13 @@ mod tests {
             hp: 0,
             max_hp: 33,
             is_egg: false,
+            item: Some("Oran Berry".into()),
             dead: true,
         };
         assert_eq!(
             party_json(&[mon]),
             json!([{ "key": "k", "species": 1, "nickname": "BULBA", "level": 11, "hp": 0,
-                     "maxHp": 33, "isEgg": false, "dead": true }])
+                     "maxHp": 33, "isEgg": false, "item": "Oran Berry", "dead": true }])
         );
     }
 }
