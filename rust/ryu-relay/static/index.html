@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ryu · live teams</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --card: #141a22;
+    --card-dead: #12161b;
+    --line: #24303d;
+    --text: #e6edf5;
+    --muted: #7d8ea1;
+    --accent: #5ac8fa;
+    --online: #4ade80;
+    --offline: #57657a;
+    --hp: #34d399;
+    --hp-mid: #fbbf24;
+    --hp-low: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(1200px 600px at 50% -10%, #16202b, var(--bg));
+    color: var(--text);
+    font: 15px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    padding: 18px 22px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  h1 span { color: var(--accent); }
+  .room {
+    font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--muted);
+  }
+  .status { margin-left: auto; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 7px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--offline); }
+  .dot.live { background: var(--online); box-shadow: 0 0 8px var(--online); }
+  main {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 16px;
+    padding: 22px;
+  }
+  article {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  article.offline { opacity: .62; }
+  .who { display: flex; align-items: center; gap: 9px; }
+  .who h2 { font-size: 16px; margin: 0; font-weight: 600; }
+  .who .tag { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+  .meta b { color: var(--text); font-weight: 500; }
+  ul.party { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  ul.party li {
+    display: grid;
+    grid-template-columns: 26px 1fr auto;
+    gap: 10px;
+    align-items: center;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #10161d;
+  }
+  li.dead { background: var(--card-dead); border-color: #2a2328; color: var(--muted); }
+  li.dead .name { text-decoration: line-through; }
+  .slot { text-align: center; font-size: 12px; color: var(--muted); }
+  .name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name small { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .bar { height: 5px; border-radius: 999px; background: #1d2733; margin-top: 5px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; background: var(--hp); }
+  .lv { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .empty { padding: 46px 22px; text-align: center; color: var(--muted); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>ryu</span> live teams</h1>
+  <span class="room" id="room">no room</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="status">connecting…</span></span>
+</header>
+<main id="grid"></main>
+<p class="empty" id="empty" hidden>Waiting for players. Join from the game with <code>room</code> set to this room.</p>
+
+<script>
+"use strict";
+
+var ROOM = new URLSearchParams(location.search).get("room") || "";
+var DASH = "\u2014";
+var players = {};      // name -> last state object sent by that player
+var online = [];       // player names currently connected
+
+var grid = document.getElementById("grid");
+var empty = document.getElementById("empty");
+var statusEl = document.getElementById("status");
+var dot = document.getElementById("dot");
+
+document.getElementById("room").textContent = ROOM ? "room " + ROOM : "no room";
+
+function text(value) {
+  if (value === undefined || value === null || value === "") return DASH;
+  return String(value);
+}
+
+function num(value) {
+  return typeof value === "number" && isFinite(value) ? value : null;
+}
+
+function badgeText(badges) {
+  if (typeof badges === "number") return String(badges);
+  if (Array.isArray(badges)) {
+    if (badges.length === 0) return DASH;
+    return badges.map(function (b) {
+      if (typeof b === "string") return b;
+      if (b && typeof b === "object") return String(b.name || b.label || b.id || DASH);
+      return String(b);
+    }).join(", ");
+  }
+  return text(badges);
+}
+
+function hpColor(ratio) {
+  if (ratio <= 0.2) return "var(--hp-low)";
+  if (ratio <= 0.5) return "var(--hp-mid)";
+  return "var(--hp)";
+}
+
+function monRow(mon, index) {
+  var li = document.createElement("li");
+  var dead = Boolean(mon && mon.dead);
+  if (dead) li.classList.add("dead");
+
+  var slot = document.createElement("span");
+  slot.className = "slot";
+  slot.textContent = dead ? "\u2020" : String(index + 1);
+
+  var body = document.createElement("div");
+  var name = document.createElement("div");
+  name.className = "name";
+  var nickname = mon && mon.nickname ? String(mon.nickname) : "";
+  var species = mon && mon.species ? String(mon.species) : "";
+  name.textContent = nickname || species || DASH;
+  if (nickname && species) {
+    var small = document.createElement("small");
+    small.textContent = species;
+    name.appendChild(small);
+  }
+
+  var hp = mon ? num(mon.hp) : null;
+  var maxHp = mon ? num(mon.maxHp) : null;
+  if (hp !== null && maxHp !== null && maxHp > 0) {
+    var bar = document.createElement("div");
+    bar.className = "bar";
+    var fill = document.createElement("i");
+    var ratio = Math.max(0, Math.min(1, hp / maxHp));
+    fill.style.width = (ratio * 100).toFixed(1) + "%";
+    fill.style.background = hpColor(ratio);
+    bar.appendChild(fill);
+    body.appendChild(name);
+    body.appendChild(bar);
+  } else {
+    body.appendChild(name);
+  }
+
+  var lv = document.createElement("span");
+  lv.className = "lv";
+  var level = mon ? num(mon.level) : null;
+  var hpText = hp !== null && maxHp !== null ? hp + " / " + maxHp : DASH;
+  lv.textContent = "Lv " + (level === null ? DASH : level) + " \u00b7 " + (hp !== null ? hpText : DASH);
+
+  li.appendChild(slot);
+  li.appendChild(body);
+  li.appendChild(lv);
+  return li;
+}
+
+function card(name) {
+  var state = players[name] || {};
+  var isOnline = online.indexOf(name) !== -1;
+
+  var article = document.createElement("article");
+  if (!isOnline) article.classList.add("offline");
+
+  var who = document.createElement("div");
+  who.className = "who";
+  var dotEl = document.createElement("span");
+  dotEl.className = "dot" + (isOnline ? " live" : "");
+  var h2 = document.createElement("h2");
+  h2.textContent = name;
+  var tag = document.createElement("span");
+  tag.className = "tag";
+  tag.textContent = isOnline ? "online" : "offline";
+  who.appendChild(dotEl);
+  who.appendChild(h2);
+  who.appendChild(tag);
+
+  var meta = document.createElement("div");
+  meta.className = "meta";
+  var zone = document.createElement("span");
+  zone.textContent = "Zone: ";
+  var zoneValue = document.createElement("b");
+  zoneValue.textContent = text(state.zone);
+  zone.appendChild(zoneValue);
+  var badges = document.createElement("span");
+  badges.textContent = "Badges: ";
+  var badgeValue = document.createElement("b");
+  badgeValue.textContent = badgeText(state.badges);
+  badges.appendChild(badgeValue);
+  meta.appendChild(zone);
+  meta.appendChild(badges);
+
+  var party = Array.isArray(state.party) ? state.party : [];
+  var list = document.createElement("ul");
+  list.className = "party";
+  if (party.length === 0) {
+    var none = document.createElement("li");
+    var noneSlot = document.createElement("span");
+    noneSlot.className = "slot";
+    noneSlot.textContent = DASH;
+    var noneBody = document.createElement("div");
+    noneBody.className = "name";
+    noneBody.textContent = "No party reported";
+    none.appendChild(noneSlot);
+    none.appendChild(noneBody);
+    none.appendChild(document.createElement("span"));
+    list.appendChild(none);
+  } else {
+    party.forEach(function (mon, index) {
+      list.appendChild(monRow(mon, index));
+    });
+  }
+
+  article.appendChild(who);
+  article.appendChild(meta);
+  article.appendChild(list);
+  return article;
+}
+
+function render() {
+  var names = Object.keys(players);
+  online.forEach(function (name) {
+    if (names.indexOf(name) === -1) names.push(name);
+  });
+  names.sort(function (a, b) { return a.localeCompare(b); });
+
+  grid.textContent = "";
+  names.forEach(function (name) {
+    grid.appendChild(card(name));
+  });
+  empty.hidden = names.length !== 0;
+}
+
+function setStatus(label, live) {
+  statusEl.textContent = label;
+  dot.classList.toggle("live", Boolean(live));
+}
+
+function apply(message) {
+  if (message.type === "snapshot") {
+    players = message.players && typeof message.players === "object" ? message.players : {};
+    render();
+  } else if (message.type === "presence") {
+    online = Array.isArray(message.online) ? message.online.slice() : [];
+    render();
+  } else if (message.type === "error") {
+    setStatus("relay error: " + text(message.message), false);
+  }
+}
+
+var attempt = 0;
+function connect() {
+  if (!ROOM) {
+    setStatus("add ?room=<id> to the URL", false);
+    return;
+  }
+  var proto = location.protocol === "https:" ? "wss:" : "ws:";
+  var socket = new WebSocket(proto + "//" + location.host + "/ws");
+
+  socket.addEventListener("open", function () {
+    attempt = 0;
+    setStatus("live", true);
+    socket.send(JSON.stringify({ type: "hello", room: ROOM }));
+  });
+
+  socket.addEventListener("message", function (event) {
+    var message;
+    try {
+      message = JSON.parse(event.data);
+    } catch (error) {
+      return;
+    }
+    apply(message);
+  });
+
+  socket.addEventListener("close", function () {
+    setStatus("reconnecting…", false);
+    attempt += 1;
+    var delay = Math.min(1000 * Math.pow(1.6, attempt), 10000);
+    setTimeout(connect, delay);
+  });
+
+  socket.addEventListener("error", function () {
+    socket.close();
+  });
+}
+
+render();
+connect();
+</script>
+</body>
+</html>

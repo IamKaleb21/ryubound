@@ -1,0 +1,83 @@
+# ryu-relay
+
+Small WebSocket relay for Boundless Black 2 sessions: every player pushes their team as opaque JSON, the relay keeps
+the last state per player per room, and one static page shows all the teams of a room side by side.
+
+Standalone crate (edition 2024, no workspace). GPL-3.0-or-later.
+
+## Run
+
+```bash
+cargo run --release                 # listens on 0.0.0.0:7878
+cargo run --release -- --bind 127.0.0.1:9000
+```
+
+Then open the page for a room:
+
+```
+http://localhost:7878/?room=main
+```
+
+The page is embedded in the binary (`static/index.html` via `include_str!`), so the relay is a single executable.
+`GET /` serves it and `GET /ws` is the WebSocket.
+
+## Protocol
+
+A client sends `hello` first, then any number of `state` messages. Everything is a JSON object with a `type`.
+
+Player joining a room:
+
+```json
+{"type": "hello", "room": "main", "player": "ana"}
+```
+
+Viewer joining the same room (the page does this — no `player`, so it receives snapshots only):
+
+```json
+{"type": "hello", "room": "main"}
+```
+
+The player's state. The payload is opaque: the relay stores the whole object, exactly as sent, and never interprets
+`party`, `zone` or `badges` (that is the page's and the frontend's business).
+
+```json
+{"type": "state", "zone": "Nacrene City", "badges": 3,
+ "party": [{"species": "Pikachu", "nickname": "Sparky", "level": 12, "hp": 30, "maxHp": 35, "dead": false}]}
+```
+
+The relay answers every change with a snapshot to every client of the room, and one to a client right after it joins:
+
+```json
+{"type": "snapshot", "room": "main", "players": {"ana": {"type": "state", "zone": "Nacrene City", "...": "..."}}}
+```
+
+`players` holds the last state of every player that ever sent one, connected or not, so a disconnected player stays on
+the page. Online state travels separately, broadcast on join and on leave:
+
+```json
+{"type": "presence", "room": "main", "online": ["ana"]}
+```
+
+A malformed message, `state` before `hello`, a second `hello`, or a `state` from a viewer is answered with an error and
+the connection stays open:
+
+```json
+{"type": "error", "message": "send hello before state"}
+```
+
+## The page
+
+`/?room=<id>` connects as a viewer and renders one card per player: level, HP bar, `dead` marked as a greyed crossed
+out row (a `†` in the slot), `zone`, `badges`, and whether the player is online. Missing fields render as `—`.
+Deaths are never linked between players: each player's `dead` flags are shown exactly as sent.
+
+## Tests
+
+```bash
+cargo test                            # room unit tests + WebSocket integration tests
+cargo clippy --all-targets -- -D warnings
+```
+
+`src/room.rs` is the pure hub (rooms, hello/state, snapshots, presence) with no I/O. `tests/relay.rs` starts the real
+server on an ephemeral port and drives two clients with `tokio-tungstenite`, proving that a second player's state
+reaches the first one.
