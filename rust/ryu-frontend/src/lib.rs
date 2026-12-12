@@ -8,16 +8,17 @@
 //! `ryu-frontend <core.so> <rom.nds> --headless <frames>` skips SDL entirely and
 //! only proves the core loads and the RAM dump works.
 
-mod input;
+pub mod input;
 pub mod net;
 mod pad;
 mod ram;
 mod script;
 mod species;
-mod sram;
+pub mod sram;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -935,11 +936,13 @@ fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOut
         format: Some(sdl3::audio::AudioFormat::s16_sys()),
     };
     let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let stats = Arc::new(AudioStats::default());
     let stream = audio
         .open_playback_stream(
             &spec,
             RingAudio {
                 queue: Arc::clone(&queue),
+                stats: Arc::clone(&stats),
             },
         )
         .map_err(|e| format!("audio stream: {e}"))?;
@@ -947,27 +950,55 @@ fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOut
     Ok(AudioOutput {
         _stream: stream,
         queue,
+        stats,
     })
 }
 
 /// Samples produced by the emulator, drained by SDL on its own thread.
 type SampleQueue = Arc<Mutex<VecDeque<i16>>>;
 
+/// Counters that judge the sound without listening: a callback that ran out of samples
+/// (a crackle), how many samples it filled with silence, and how many a push threw away
+/// because the queue was full.
+#[derive(Debug, Default)]
+pub struct AudioStats {
+    underruns: AtomicU64,
+    silent_samples: AtomicU64,
+    dropped_samples: AtomicU64,
+}
+
+/// A snapshot of [`AudioStats`], for a host that reports numbers once a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioCounters {
+    /// Callbacks that had fewer samples than they asked for.
+    pub underruns: u64,
+    /// Samples those callbacks had to fill with silence.
+    pub silent_samples: u64,
+    /// Samples a push dropped because the queue was at `max_queued`.
+    pub dropped_samples: u64,
+}
+
+impl AudioStats {
+    fn snapshot(&self) -> AudioCounters {
+        AudioCounters {
+            underruns: self.underruns.load(Ordering::Relaxed),
+            silent_samples: self.silent_samples.load(Ordering::Relaxed),
+            dropped_samples: self.dropped_samples.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Audio playback pushed into a bounded queue, so the frame loop never blocks.
-struct AudioOutput {
+pub struct AudioOutput {
     _stream: sdl3::audio::AudioStreamWithCallback<RingAudio>,
     queue: SampleQueue,
+    stats: Arc<AudioStats>,
 }
 
 impl AudioOutput {
     /// Queue one frame of samples, dropping the oldest when the queue backs up.
     fn push(&self, samples: &[i16], max_queued: usize) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.extend(samples.iter().copied());
-            while queue.len() > max_queued {
-                queue.pop_front();
-            }
-        }
+        push_into(&self.queue, &self.stats, samples, max_queued);
     }
 
     /// Drop what is queued, so pause and fast-forward fall silent at once.
@@ -976,10 +1007,93 @@ impl AudioOutput {
             queue.clear();
         }
     }
+
+    /// The writing end, for a host that runs the emulator on another thread.
+    pub fn pusher(&self, max_queued: usize) -> Pusher {
+        Pusher {
+            queue: Arc::clone(&self.queue),
+            max_queued,
+            stats: Arc::clone(&self.stats),
+        }
+    }
+}
+
+/// Queue one frame of samples, keeping the queue under `max_queued` and counting what it drops.
+fn push_into(queue: &SampleQueue, stats: &AudioStats, samples: &[i16], max_queued: usize) {
+    let Ok(mut queue) = queue.lock() else {
+        return;
+    };
+    queue.extend(samples.iter().copied());
+    let excess = queue.len().saturating_sub(max_queued.max(1));
+    if excess > 0 {
+        queue.drain(..excess);
+        stats.dropped_samples.fetch_add(
+            u64::try_from(excess).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The writing end of one [`AudioOutput`]: cloning it hands the queue to another thread.
+#[derive(Clone)]
+pub struct Pusher {
+    queue: SampleQueue,
+    max_queued: usize,
+    stats: Arc<AudioStats>,
+}
+
+impl Pusher {
+    /// Queue one frame of samples, dropping the oldest when the queue backs up.
+    pub fn push(&self, samples: &[i16]) {
+        push_into(&self.queue, &self.stats, samples, self.max_queued);
+    }
+
+    /// Drop what is queued (a pause or a fast-forward falls silent at once).
+    pub fn clear(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
+        }
+    }
+
+    /// The underruns and drops seen so far.
+    #[must_use]
+    pub fn counters(&self) -> AudioCounters {
+        self.stats.snapshot()
+    }
+}
+
+/// SDL audio opened here and outliving the caller: SDL wants its main thread, so an embedding
+/// host opens this in `main` and hands a [`Pusher`] to the thread that runs the emulator.
+pub struct AudioPlayer {
+    // Dropped last: SDL's audio subsystem needs the library alive.
+    _audio: sdl3::AudioSubsystem,
+    _sdl: sdl3::Sdl,
+    output: AudioOutput,
+}
+
+impl AudioPlayer {
+    /// Open the default output device at `sample_rate` (stereo, signed 16-bit).
+    pub fn open(sample_rate: f64) -> Result<AudioPlayer, String> {
+        let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
+        let audio = sdl.audio().map_err(|e| format!("SDL audio: {e}"))?;
+        let output = open_audio(&audio, sample_rate)?;
+        Ok(AudioPlayer {
+            _audio: audio,
+            _sdl: sdl,
+            output,
+        })
+    }
+
+    /// A queue writer for another thread, bounded to `max_queued` samples.
+    #[must_use]
+    pub fn pusher(&self, max_queued: usize) -> Pusher {
+        self.output.pusher(max_queued)
+    }
 }
 
 struct RingAudio {
     queue: SampleQueue,
+    stats: Arc<AudioStats>,
 }
 
 impl sdl3::audio::AudioCallback<i16> for RingAudio {
@@ -988,11 +1102,26 @@ impl sdl3::audio::AudioCallback<i16> for RingAudio {
         let mut out = Vec::with_capacity(wanted);
         match self.queue.lock() {
             Ok(mut queue) => {
-                for _ in 0..wanted {
-                    out.push(queue.pop_front().unwrap_or(0));
+                while let Some(sample) = queue.pop_front() {
+                    if out.len() == wanted {
+                        queue.push_front(sample);
+                        break;
+                    }
+                    out.push(sample);
+                }
+                if out.len() < wanted {
+                    let missing = wanted - out.len();
+                    self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .silent_samples
+                        .fetch_add(u64::try_from(missing).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    out.resize(wanted, 0);
                 }
             }
-            Err(_) => out.resize(wanted, 0),
+            Err(_) => {
+                self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+                out.resize(wanted, 0);
+            }
         }
         let _ = stream.put_data_i16(&out);
     }
@@ -1341,5 +1470,33 @@ mod tests {
     fn as_bytes_matches_pixel_count() {
         let pixels = [0x1122_3344u32; 3];
         assert_eq!(as_bytes(&pixels).len(), 12);
+    }
+
+    #[test]
+    fn push_keeps_the_newest_samples_and_counts_the_drops() {
+        let queue: SampleQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let stats = AudioStats::default();
+        push_into(&queue, &stats, &[1, 2, 3], 4);
+        assert_eq!(samples(&queue), vec![1, 2, 3]);
+        assert_eq!(stats.snapshot().dropped_samples, 0, "nothing to drop yet");
+        push_into(&queue, &stats, &[4, 5, 6], 4);
+        assert_eq!(samples(&queue), vec![3, 4, 5, 6], "the oldest two go");
+        assert_eq!(stats.snapshot().dropped_samples, 2);
+    }
+
+    #[test]
+    fn a_push_larger_than_the_queue_keeps_only_its_tail() {
+        let queue: SampleQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let stats = AudioStats::default();
+        push_into(&queue, &stats, &[1, 2, 3], 4);
+        push_into(&queue, &stats, &[7; 6], 4);
+        assert_eq!(samples(&queue), vec![7; 4]);
+        assert_eq!(stats.snapshot().dropped_samples, 5, "three old and two new");
+        let counters = stats.snapshot();
+        assert_eq!(counters.underruns, 0, "nothing asked for samples yet");
+    }
+
+    fn samples(queue: &SampleQueue) -> Vec<i16> {
+        queue.lock().expect("queue").iter().copied().collect()
     }
 }
