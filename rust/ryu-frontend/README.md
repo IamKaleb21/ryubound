@@ -53,6 +53,7 @@ to 300 headless frames, so the RAM dump still gets exercised.
 | `--room <id>` | Room on the relay (default `boundless`). |
 | `--player <name>` | Name shown on the page (default `$USER`). |
 | `--hex` | Also print the raw 220-byte party slots in hex. |
+| `--script <file>` | Headless only: hold buttons over frame ranges, one step per line: `<from>-<to> <button>[+<button>...]`, `<button>@<n>` taps every n frames, `#` comments. Example: `1-2600 a@90` then `3000-3400 down` walks out of a Pokémon Center. |
 
 Play together: one player runs `ryu-relay`, everyone starts the frontend with
 `--relay ws://<that host>:7878/ws --player <name>`, and the page at

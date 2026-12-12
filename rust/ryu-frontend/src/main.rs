@@ -11,6 +11,7 @@
 mod input;
 mod net;
 mod ram;
+mod script;
 mod species;
 mod sram;
 
@@ -69,6 +70,13 @@ fn run() -> Result<(), String> {
         );
     }
 
+    let steps = match &args.script {
+        Some(path) => script::parse(
+            &std::fs::read_to_string(path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?,
+        )?,
+        None => Vec::new(),
+    };
     let code = game_code(&args.rom)?;
     // The hack's species table and names, read from the ROM; without them only retail numbers
     // (1..=649) read as a team.
@@ -102,13 +110,19 @@ fn run() -> Result<(), String> {
     );
 
     if let Some(frames) = args.headless {
-        run_headless(&mut emu, frames, &mut dump, args.tap);
+        run_headless(&mut emu, frames, &mut dump, args.tap, &steps);
     } else if let Err(err) = run_windowed(&mut emu, fps, sample_rate, fb_w, fb_h, format, &mut dump)
     {
         eprintln!(
             "window unavailable ({err}); falling back to {FALLBACK_HEADLESS_FRAMES} headless frames"
         );
-        run_headless(&mut emu, FALLBACK_HEADLESS_FRAMES, &mut dump, args.tap);
+        run_headless(
+            &mut emu,
+            FALLBACK_HEADLESS_FRAMES,
+            &mut dump,
+            args.tap,
+            &steps,
+        );
     }
 
     if let Some(shot) = &args.shot {
@@ -160,6 +174,8 @@ struct Args {
     relay: Option<net::RelayConfig>,
     /// Also print the raw party slots in hex.
     hex: bool,
+    /// Headless only: input script (see `script.rs`).
+    script: Option<PathBuf>,
 }
 
 /// Reads the team every `every` frames, prints it and sends it to the relay.
@@ -260,25 +276,11 @@ const TAP_HOLD: u64 = 6;
 impl Tap {
     /// `"a:60"` → tap A every 60 frames.
     fn parse(spec: &str) -> Result<Tap, String> {
-        use input::libretro_id as id;
         let (name, every) = spec
             .split_once(':')
             .ok_or_else(|| format!("--tap {spec:?}: expected <button>:<frames>"))?;
-        let button = match name.to_ascii_lowercase().as_str() {
-            "a" => id::A,
-            "b" => id::B,
-            "x" => id::X,
-            "y" => id::Y,
-            "l" => id::L,
-            "r" => id::R,
-            "start" => id::START,
-            "select" => id::SELECT,
-            "up" => id::UP,
-            "down" => id::DOWN,
-            "left" => id::LEFT,
-            "right" => id::RIGHT,
-            other => return Err(format!("--tap: unknown button {other:?}")),
-        };
+        let button = script::button_id(name)
+            .ok_or_else(|| format!("--tap: unknown button {:?}", name.to_ascii_lowercase()))?;
         let every = every
             .parse::<u64>()
             .ok()
@@ -303,6 +305,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut room = None;
     let mut player = None;
     let mut hex = false;
+    let mut script = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--sav" => {
@@ -312,6 +315,12 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                 ));
             }
             "--hex" => hex = true,
+            "--script" => {
+                script = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--script needs a path".to_string())?,
+                ));
+            }
             "--relay" | "--room" | "--player" => {
                 let value = argv.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 match arg.as_str() {
@@ -375,6 +384,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                 .unwrap_or_else(|| "player".into()),
         }),
         hex,
+        script,
     })
 }
 
@@ -593,15 +603,26 @@ impl sdl3::audio::AudioCallback<i16> for RingAudio {
     }
 }
 
-fn run_headless(emu: &mut Emulator, frames: u64, dump: &mut Reporter, tap: Option<Tap>) {
+fn run_headless(
+    emu: &mut Emulator,
+    frames: u64,
+    dump: &mut Reporter,
+    tap: Option<Tap>,
+    steps: &[script::Step],
+) {
     eprintln!("headless: running {frames} frames");
     for frame in 1..=frames {
-        match tap.filter(|t| t.pressed(frame)) {
-            Some(t) => emu.run(&[Input {
-                joypad: Some(input::buttons_from_mask(1 << t.button)),
+        let tapped = tap
+            .filter(|t| t.pressed(frame))
+            .map_or(0, |t| 1 << t.button);
+        let mask = tapped | script::mask_at(steps, frame);
+        if mask == 0 {
+            emu.run(&[]);
+        } else {
+            emu.run(&[Input {
+                joypad: Some(input::buttons_from_mask(mask)),
                 ..Input::default()
-            }]),
-            None => emu.run(&[]),
+            }]);
         }
         dump.tick(emu, frame);
     }
@@ -739,6 +760,16 @@ mod tests {
         assert_eq!(args(&["c.so", "r.nds"]).expect("args").relay, None);
         assert!(args(&["c.so", "r.nds", "--room"]).is_err(), "missing value");
         assert!(args(&["c.so", "r.nds", "--hex"]).expect("args").hex);
+        assert_eq!(
+            args(&["c.so", "r.nds", "--script", "s.txt"])
+                .expect("args")
+                .script,
+            Some(PathBuf::from("s.txt"))
+        );
+        assert!(
+            args(&["c.so", "r.nds", "--script"]).is_err(),
+            "missing script path"
+        );
     }
 
     #[test]
