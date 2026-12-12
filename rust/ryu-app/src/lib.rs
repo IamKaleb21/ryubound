@@ -2,12 +2,14 @@
 //! needs that can be tested without a display. The window itself is `main.rs`.
 
 pub mod addr;
+pub mod cli;
 pub mod config;
 pub mod corepath;
 pub mod launch;
 pub mod netip;
 pub mod relay;
 pub mod rom;
+pub mod theme;
 
 /// Scratch directories for tests: under the system temp dir, removed on drop.
 #[cfg(test)]
@@ -22,10 +24,8 @@ pub(crate) mod scratch {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "ryu-app-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("ryu-app-{tag}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("create the temp dir");
             TempDir(dir)
         }

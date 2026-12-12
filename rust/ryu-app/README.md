@@ -19,6 +19,9 @@ cargo build --release
 
 `ryu --smoke` opens the launcher, logs that the window works and closes it again — useful without a click.
 
+`ryu --smoke-shot <file.png>` does the same but saves a PNG of this window alone (egui's own
+viewport screenshot, never the desktop), for checking the layout without a screen capture.
+
 The ROM must be Boundless Black 2 (game code `IMWE`); any other ROM is refused with a clear message.
 
 ## The emulator core
