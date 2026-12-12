@@ -5,6 +5,7 @@
 //! the same process. Hosting a room starts the relay on a background thread.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,15 @@ struct Launcher {
     /// `--smoke` bookkeeping: the open line is printed once, and so is the closing one.
     logged: bool,
     closing: bool,
+    /// A file dialog open on its own thread (so the window keeps answering the compositor).
+    picking: Option<(Pick, Receiver<Option<PathBuf>>)>,
+}
+
+/// Which field an open file dialog fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Rom,
+    Sav,
 }
 
 impl Launcher {
@@ -118,6 +128,7 @@ impl Launcher {
             started: Instant::now(),
             logged: false,
             closing: false,
+            picking: None,
         }
     }
 
@@ -135,10 +146,7 @@ impl Launcher {
         if let Some(dir) = self.cfg.rom.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(path) = dialog.pick_file() {
-            self.rom_state = Some(ryu_app::rom::check(&path));
-            self.cfg.rom = Some(path);
-        }
+        self.open_dialog(Pick::Rom, dialog);
     }
 
     fn choose_sav(&mut self) {
@@ -154,8 +162,42 @@ impl Launcher {
         {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(path) = dialog.pick_file() {
-            self.cfg.sav = Some(path);
+        self.open_dialog(Pick::Sav, dialog);
+    }
+
+    /// Run the (blocking) native dialog on its own thread; `poll_dialog` picks up the answer.
+    fn open_dialog(&mut self, pick: Pick, dialog: rfd::FileDialog) {
+        if self.picking.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(dialog.pick_file());
+        });
+        self.picking = Some((pick, rx));
+    }
+
+    /// Apply a finished dialog's choice; keep repainting while one is open.
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some((pick, rx)) = &self.picking else {
+            return;
+        };
+        let pick = *pick;
+        match rx.try_recv() {
+            Ok(choice) => {
+                self.picking = None;
+                if let Some(path) = choice {
+                    match pick {
+                        Pick::Rom => {
+                            self.rom_state = Some(ryu_app::rom::check(&path));
+                            self.cfg.rom = Some(path);
+                        }
+                        Pick::Sav => self.cfg.sav = Some(path),
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(TryRecvError::Disconnected) => self.picking = None,
         }
     }
 
@@ -217,6 +259,8 @@ impl eframe::App for Launcher {
         if self.smoke {
             self.tick_smoke(ui.ctx());
         }
+        self.poll_dialog(ui.ctx());
+        let picking = self.picking.is_some();
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Boundless Black 2");
             ui.label("Play with friends from one window.");
@@ -238,7 +282,10 @@ impl eframe::App for Launcher {
                                 ui.add(egui::Label::new("No ROM chosen").truncate());
                             }
                         }
-                        if ui.button("Choose…").clicked() {
+                        if ui
+                            .add_enabled(!picking, egui::Button::new("Choose…"))
+                            .clicked()
+                        {
                             self.choose_rom();
                         }
                     });
@@ -256,7 +303,10 @@ impl eframe::App for Launcher {
                                 ui.add(egui::Label::new("New game (no save)").truncate());
                             }
                         }
-                        if ui.button("Choose…").clicked() {
+                        if ui
+                            .add_enabled(!picking, egui::Button::new("Choose…"))
+                            .clicked()
+                        {
                             self.choose_sav();
                         }
                         if self.cfg.sav.is_some() && ui.button("Clear").clicked() {
