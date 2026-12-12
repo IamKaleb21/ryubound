@@ -24,9 +24,15 @@ pub fn hello(cfg: &RelayConfig) -> String {
     json!({ "type": "hello", "room": cfg.room, "player": cfg.player }).to_string()
 }
 
-/// One `state` message: the team (`party[]`), zone and badges (`null` while unknown).
-pub fn state_message(party: Value, zone: Option<u16>, badges: Option<u8>) -> String {
-    json!({ "type": "state", "party": party, "zone": zone, "badges": badges }).to_string()
+/// One `state` message: the team (`party[]`), zone id, place name and badges (`null` while unknown).
+pub fn state_message(
+    party: Value,
+    zone: Option<u16>,
+    place: Option<&str>,
+    badges: Option<u8>,
+) -> String {
+    json!({ "type": "state", "party": party, "zone": zone, "place": place, "badges": badges })
+        .to_string()
 }
 
 /// Reconnect delay after `failures` failed attempts in a row: 1 s doubling up to 30 s.
@@ -146,12 +152,16 @@ mod tests {
 
     #[test]
     fn state_carries_party_zone_and_badges() {
-        let v: Value =
-            serde_json::from_str(&state_message(json!([{ "species": 1 }]), Some(42), None))
-                .expect("json");
+        let msg = state_message(
+            json!([{ "species": 1 }]),
+            Some(443),
+            Some("Pueblo Ocre"),
+            None,
+        );
+        let v: Value = serde_json::from_str(&msg).expect("json");
         assert_eq!(
             v,
-            json!({ "type": "state", "party": [{ "species": 1 }], "zone": 42, "badges": null })
+            json!({ "type": "state", "party": [{ "species": 1 }], "zone": 443, "place": "Pueblo Ocre", "badges": null })
         );
     }
 

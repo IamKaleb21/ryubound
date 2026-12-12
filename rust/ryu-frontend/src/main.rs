@@ -94,11 +94,23 @@ fn run() -> Result<(), String> {
         }
     };
     let names = species::by_species(table.as_ref().unwrap_or(&serde_json::Value::Null), &names);
+    // Zone ids → the names the town signs show; also what tells a real zone from boot-time noise.
+    let places = match ryu_core::places::Places::from_file(&args.rom) {
+        Ok(places) => {
+            eprintln!("places: {} zones from the ROM", places.zones());
+            Some(places)
+        }
+        Err(err) => {
+            eprintln!("places: cannot read the ROM's zones ({err}); zone ids only");
+            None
+        }
+    };
     let mut dump = Reporter {
         every: ((fps * 2.0).round() as u64).max(1),
         layout: ram::layout_for_game_code(&code),
         tracker: ryu_core::party::PartyTracker::new(table),
         names,
+        places,
         game_code: code.clone(),
         relay: args.relay.clone().map(net::Relay::spawn),
         hex: args.hex,
@@ -185,6 +197,7 @@ struct Reporter {
     tracker: ryu_core::party::PartyTracker,
     /// Reported species number → name.
     names: std::collections::HashMap<u32, String>,
+    places: Option<ryu_core::places::Places>,
     game_code: Vec<u8>,
     relay: Option<net::Relay>,
     hex: bool,
@@ -211,10 +224,16 @@ impl Reporter {
         match self.tracker.update(core) {
             Ok(Some(team)) => {
                 let badges = ryu_core::progress::badges(view.data, &self.game_code);
-                let zone = ryu_core::progress::zone(view.data, &self.game_code);
+                let (zone, place) = checked_zone(
+                    ryu_core::progress::zone(view.data, &self.game_code),
+                    self.places.as_ref(),
+                );
                 println!(
                     "[team f{frame}] zone {} badges {} | {}",
-                    zone.map_or("?".into(), |z| z.to_string()),
+                    zone.map_or("?".into(), |z| match place {
+                        Some(p) => format!("{z} ({p})"),
+                        None => z.to_string(),
+                    }),
                     badges.map_or("?".into(), |b| b.to_string()),
                     team_summary(&team)
                 );
@@ -225,12 +244,27 @@ impl Reporter {
                             member["name"] = serde_json::Value::from(name.as_str());
                         }
                     }
-                    relay.send(net::state_message(party, zone, badges));
+                    relay.send(net::state_message(party, zone, place, badges));
                 }
             }
             Ok(None) => println!("[team f{frame}] no team"),
             Err(err) => eprintln!("[team f{frame}] cannot read the team: {err}"),
         }
+    }
+}
+
+/// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
+/// it, ids the table does not name (boot-time noise, zones with no sign) are dropped.
+fn checked_zone(
+    zone: Option<u16>,
+    places: Option<&ryu_core::places::Places>,
+) -> (Option<u16>, Option<&str>) {
+    match (zone, places) {
+        (Some(z), Some(places)) => match places.name(z) {
+            Some(name) => (Some(z), Some(name)),
+            None => (None, None),
+        },
+        (zone, _) => (zone, None),
     }
 }
 
@@ -769,6 +803,29 @@ mod tests {
         assert!(
             args(&["c.so", "r.nds", "--script"]).is_err(),
             "missing script path"
+        );
+    }
+
+    #[test]
+    fn checked_zone_passes_ids_without_a_table() {
+        assert_eq!(checked_zone(Some(443), None), (Some(443), None));
+        assert_eq!(checked_zone(None, None), (None, None));
+    }
+
+    #[test]
+    #[ignore = "needs the ROM: RYU_ROM=<Boundless Black 2.nds>"]
+    fn checked_zone_drops_ids_the_rom_does_not_name() {
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM");
+        let places =
+            ryu_core::places::Places::from_file(std::path::Path::new(&rom)).expect("places");
+        assert_eq!(
+            checked_zone(Some(443), Some(&places)),
+            (Some(443), Some("Pueblo Ocre"))
+        );
+        assert_eq!(
+            checked_zone(Some(37980), Some(&places)),
+            (None, None),
+            "boot-time noise"
         );
     }
 

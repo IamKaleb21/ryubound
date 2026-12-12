@@ -215,9 +215,9 @@ function card(name) {
   var meta = document.createElement("div");
   meta.className = "meta";
   var zone = document.createElement("span");
-  zone.textContent = "Zone: ";
+  zone.textContent = "Place: ";
   var zoneValue = document.createElement("b");
-  zoneValue.textContent = text(state.zone);
+  zoneValue.textContent = state.place ? String(state.place) : text(state.zone);
   zone.appendChild(zoneValue);
   var badges = document.createElement("span");
   badges.textContent = "Badges: ";
