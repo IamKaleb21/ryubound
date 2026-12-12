@@ -108,8 +108,7 @@ impl Config {
         }
         let text = toml::to_string_pretty(self)
             .map_err(|err| format!("Cannot write the config: {err}"))?;
-        std::fs::write(path, text)
-            .map_err(|err| format!("Cannot write {}: {err}", path.display()))
+        std::fs::write(path, text).map_err(|err| format!("Cannot write {}: {err}", path.display()))
     }
 }
 

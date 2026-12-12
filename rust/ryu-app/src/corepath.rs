@@ -48,11 +48,7 @@ mod tests {
         std::fs::create_dir_all(dev.parent().expect("parent")).expect("mkdir");
         std::fs::write(&dev, b"core").expect("write");
 
-        let found = resolve(
-            &dir.file("bin"),
-            &dir.file("data/ryu"),
-            dir.path(),
-        );
+        let found = resolve(&dir.file("bin"), &dir.file("data/ryu"), dir.path());
         assert_eq!(found, Some(dev));
     }
 
@@ -85,7 +81,10 @@ mod tests {
     #[test]
     fn nothing_found_is_reported_as_missing() {
         let dir = TempDir::new("core-none");
-        assert_eq!(resolve(&dir.file("bin"), &dir.file("data/ryu"), dir.path()), None);
+        assert_eq!(
+            resolve(&dir.file("bin"), &dir.file("data/ryu"), dir.path()),
+            None
+        );
     }
 
     #[test]

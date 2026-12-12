@@ -36,10 +36,7 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
     let sav = match &cfg.sav {
         Some(sav) => {
             if !sav.is_file() {
-                return Err(format!(
-                    "The save file does not exist: {}",
-                    sav.display()
-                ));
+                return Err(format!("The save file does not exist: {}", sav.display()));
             }
             Some(sav.clone())
         }
@@ -151,7 +148,10 @@ mod tests {
         std::fs::write(&other, header).expect("write");
         config.rom = Some(other);
         let message = plan(&config, &core, &backup(&dir)).expect_err("other ROM");
-        assert!(message.contains("This is not Boundless Black 2"), "{message}");
+        assert!(
+            message.contains("This is not Boundless Black 2"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -185,10 +185,7 @@ mod tests {
     fn the_teams_page_follows_the_mode() {
         let dir = TempDir::new("plan-teams");
         let (mut config, _core) = form(&dir);
-        assert_eq!(
-            teams_page(&config),
-            "http://localhost:7878/?room=boundless"
-        );
+        assert_eq!(teams_page(&config), "http://localhost:7878/?room=boundless");
         config.host = false;
         config.join = "192.168.1.5:8000".to_string();
         assert_eq!(
@@ -203,9 +200,6 @@ mod tests {
         let (mut config, _core) = form(&dir);
         config.host = false;
         config.join = "http://example.com".to_string();
-        assert_eq!(
-            teams_page(&config),
-            "http://localhost:7878/?room=boundless"
-        );
+        assert_eq!(teams_page(&config), "http://localhost:7878/?room=boundless");
     }
 }

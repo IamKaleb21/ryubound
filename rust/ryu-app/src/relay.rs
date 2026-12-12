@@ -84,7 +84,10 @@ mod tests {
             response.starts_with("HTTP/1.") && response.contains("200 OK"),
             "unexpected response: {response}"
         );
-        assert!(response.contains("<!doctype html>"), "the page is served: {response}");
+        assert!(
+            response.contains("<!doctype html>"),
+            "the page is served: {response}"
+        );
     }
 
     #[test]

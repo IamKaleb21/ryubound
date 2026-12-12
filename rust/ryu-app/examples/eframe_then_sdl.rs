@@ -10,7 +10,8 @@ impl eframe::App for CloseSoon {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         ui.label("launcher");
         if self.0.elapsed() > Duration::from_secs(1) {
-            ui.ctx().send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            ui.ctx()
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
         }
         ui.ctx().request_repaint();
     }
@@ -41,6 +42,9 @@ fn main() -> Result<(), String> {
         canvas.present();
         std::thread::sleep(Duration::from_millis(16));
     }
-    println!("sdl: window opened and rendered after eframe (driver {})", video.current_video_driver());
+    println!(
+        "sdl: window opened and rendered after eframe (driver {})",
+        video.current_video_driver()
+    );
     Ok(())
 }
