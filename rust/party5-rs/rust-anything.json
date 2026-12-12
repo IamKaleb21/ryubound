@@ -1,0 +1,190 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "rust/adapter/party5.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "party5-rs",
+  "exports": [
+    {
+      "name": "gen5Status",
+      "file": "rust/adapter/party5.ts",
+      "line": 15,
+      "params": [
+        {
+          "name": "status",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "parseMon5",
+      "file": "rust/adapter/party5.ts",
+      "line": 189,
+      "params": [
+        {
+          "name": "hex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "tables",
+          "ts_type": "Tables5 | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Mon5 | null",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "readParty5",
+      "file": "rust/adapter/party5.ts",
+      "line": 211,
+      "params": [
+        {
+          "name": "ramHex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "tables",
+          "ts_type": "Tables5 | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Mon5[] | null",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "scanParty5",
+      "file": "rust/adapter/party5.ts",
+      "line": 217,
+      "params": [
+        {
+          "name": "ramHex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "tables",
+          "ts_type": "Tables5 | null",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "limit",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "ownedCopy5",
+      "file": "rust/adapter/party5.ts",
+      "line": 234,
+      "params": [
+        {
+          "name": "ramHex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "tables",
+          "ts_type": "Tables5 | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "OwnedCopy5",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "playerParty5",
+      "file": "rust/adapter/party5.ts",
+      "line": 255,
+      "params": [
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "opts",
+          "ts_type": "PlayerOpts",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "confirmFaints",
+      "file": "rust/adapter/party5.ts",
+      "line": 268,
+      "params": [
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "FaintState",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "held",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "FaintResult",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "end_state": "scaffold",
+  "domain": {
+    "generator": "node gen/inputs.mjs"
+  }
+}
