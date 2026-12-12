@@ -44,7 +44,8 @@ to 300 headless frames, so the RAM dump still gets exercised.
 
 | Option | Effect |
 | --- | --- |
-| `--sav <file>` | Load this battery save into the core before the first frame and write it back on exit (like RetroArch's `.srm`). A missing file starts without a save. |
+| `--sav <file>` | Load this battery save into the core before the first frame and write it back while it changes and on exit (like RetroArch's `.srm`). A missing file starts without a save. |
+| `--backup-dir <dir>` | Before loading, copy `--sav` to `<dir>/<save stem>-<YYYYmmdd-HHMMSS>.sav` (UTC), keeping the newest 10 backups per save. Off when omitted. |
 | `--headless <frames>` | Run that many frames with no window or audio. |
 | `--tap <button>:<frames>` | Headless only: press `a`, `b`, `x`, `y`, `l`, `r`, `start`, `select`, `up`, `down`, `left` or `right` for 6 frames every N frames, to get past the title screen and menus. |
 | `--shot <file.ppm>` | Write the last frame as a binary PPM at the end. |
@@ -66,6 +67,25 @@ cp "my game.sav" /tmp/test.sav
 ./target/release/ryu-frontend <core.so> <rom.nds> --sav /tmp/test.sav \
   --headless 3000 --tap a:90 --shot /tmp/last.ppm
 ```
+
+### Save safety
+
+With `--sav`, the battery save is treated as the player's real save:
+
+* **Backup first.** With `--backup-dir`, the file is copied to
+  `<dir>/<stem>-<YYYYmmdd-HHMMSS>.sav` (UTC timestamp) before it is loaded, and
+  only the newest 10 backups of that save are kept. The copy is itself written
+  atomically.
+* **Written while playing.** Every ~5 s of emulated frames (the core's fps × 5)
+  the frontend compares the core's save memory with what it last wrote and
+  writes only if they differ.
+* **Written on exit.** The same check runs at the end, so quitting a session
+  that never saved leaves the file untouched.
+* **Atomic writes.** The bytes go to `<save>.tmp` in the same directory, are
+  flushed to disk (`fsync`), and the file is then renamed over the save, so a
+  crash never leaves a half-written save. A failed write removes its `.tmp`.
+
+The app passes `~/.local/share/ryu/backups` as the backup dir.
 
 The build is a debug build by default; melonDS DS runs much slower unoptimized,
 so use `--release` for playable speed.
@@ -131,7 +151,9 @@ not fit in main RAM, is printed and skipped instead of read.
 
 | File            | Contents                                                     |
 | --------------- | ------------------------------------------------------------ |
-| `src/main.rs`   | CLI, window/audio/input loop, framebuffer conversion          |
+| `src/lib.rs`    | `run(Args)`: window/audio/input loops, team read-out, args     |
+| `src/main.rs`   | thin CLI: parse args, call `ryu_frontend::run`                 |
+| `src/sram.rs`   | battery save: backups, atomic periodic/exit writes (unit-tested) |
 | `src/input.rs`  | keyboard → joypad map, mouse → pointer map (unit-tested)      |
 | `src/ram.rs`    | DS address math, pointer validation, party dump (unit-tested) |
 

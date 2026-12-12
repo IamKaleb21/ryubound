@@ -40,6 +40,13 @@ const WINDOW_SCALE: u32 = 2;
 pub fn run(args: Args) -> Result<(), String> {
     let mut emu = Emulator::create(&args.core, &args.rom);
     // The save goes in before the first frame, as RetroArch loads `.srm` files.
+    if let (Some(sav), Some(dir)) = (&args.sav, &args.backup_dir) {
+        match sram::backup(dir, sav) {
+            Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
+            Ok(None) => eprintln!("backup: {} does not exist yet; nothing to copy", sav.display()),
+            Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
+        }
+    }
     if let Some(sav) = &args.sav {
         let n = sram::load(&mut emu, sav)?;
         eprintln!("battery save: loaded {n} bytes from {}", sav.display());
@@ -48,6 +55,11 @@ pub fn run(args: Args) -> Result<(), String> {
     emu.run(&[]);
 
     let fps = sane_fps(emu.get_video_fps());
+    // Seeded with what was loaded, so a session that never saves writes nothing.
+    let mut saver = args
+        .sav
+        .as_ref()
+        .map(|sav| sram::Saver::new(sav, fps).seeded(emu.save_ram()));
     let sample_rate = emu.get_audio_sample_rate();
     let (fb_w, fb_h) = emu.framebuffer_size();
     let format = emu.pixel_format();
@@ -115,9 +127,17 @@ pub fn run(args: Args) -> Result<(), String> {
     );
 
     if let Some(frames) = args.headless {
-        run_headless(&mut emu, frames, &mut dump, args.tap, &steps);
-    } else if let Err(err) = run_windowed(&mut emu, fps, sample_rate, fb_w, fb_h, format, &mut dump)
-    {
+        run_headless(&mut emu, frames, &mut dump, args.tap, &steps, saver.as_mut());
+    } else if let Err(err) = run_windowed(
+        &mut emu,
+        fps,
+        sample_rate,
+        fb_w,
+        fb_h,
+        format,
+        &mut dump,
+        saver.as_mut(),
+    ) {
         eprintln!(
             "window unavailable ({err}); falling back to {FALLBACK_HEADLESS_FRAMES} headless frames"
         );
@@ -127,6 +147,7 @@ pub fn run(args: Args) -> Result<(), String> {
             &mut dump,
             args.tap,
             &steps,
+            saver.as_mut(),
         );
     }
 
@@ -154,9 +175,13 @@ pub fn run(args: Args) -> Result<(), String> {
         eprintln!("ram dump: {} bytes to {}", bytes.len(), path.display());
     }
 
-    if let Some(sav) = &args.sav {
-        let n = sram::store(&emu, sav)?;
-        eprintln!("battery save: wrote {n} bytes to {}", sav.display());
+    if let Some(mut saver) = saver
+        && !saver.flush(&emu)?
+    {
+        eprintln!(
+            "battery save: unchanged since the last write; {} left as is",
+            saver.path().display()
+        );
     }
     Ok(())
 }
@@ -167,8 +192,10 @@ pub struct Args {
     pub core: PathBuf,
     pub rom: PathBuf,
     pub headless: Option<u64>,
-    /// Battery save loaded at start and written back on exit.
+    /// Battery save loaded at start and written back as it changes and on exit.
     pub sav: Option<PathBuf>,
+    /// Where the timestamped backup of `sav` goes (`None` disables backups).
+    pub backup_dir: Option<PathBuf>,
     /// Headless only: tap this joypad button every N frames (to get past menus).
     pub tap: Option<Tap>,
     /// Write the last frame to this file as a binary PPM.
@@ -341,6 +368,7 @@ impl Args {
             rom: rom.into(),
             headless: None,
             sav: None,
+            backup_dir: None,
             tap: None,
             shot: None,
             dump_ram: None,
@@ -376,6 +404,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
     let mut positional: Vec<String> = Vec::new();
     let mut headless = None;
     let mut sav = None;
+    let mut backup_dir = None;
     let mut tap = None;
     let mut shot = None;
     let mut dump_ram = None;
@@ -390,6 +419,12 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
                 sav = Some(PathBuf::from(
                     argv.next()
                         .ok_or_else(|| "--sav needs a path".to_string())?,
+                ));
+            }
+            "--backup-dir" => {
+                backup_dir = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--backup-dir needs a path".to_string())?,
                 ));
             }
             "--hex" => hex = true,
@@ -442,7 +477,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
     }
     if positional.len() != 2 {
         return Err(format!(
-            "usage: ryu-frontend <core.so> <rom.nds> [--sav <file>] [--headless <frames>] [--tap <button>:<frames>] (got {} paths)",
+            "usage: ryu-frontend <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>] [--headless <frames>] [--tap <button>:<frames>] (got {} paths)",
             positional.len()
         ));
     }
@@ -451,6 +486,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
         rom: PathBuf::from(&positional[1]),
         headless,
         sav,
+        backup_dir,
         tap,
         shot,
         dump_ram,
@@ -483,12 +519,13 @@ fn run_windowed(
     fb_h: usize,
     format: retro_pixel_format,
     dump: &mut Reporter,
+    mut saver: Option<&mut sram::Saver>,
 ) -> Result<(), String> {
     let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
     let video = sdl.video().map_err(|e| format!("SDL video: {e}"))?;
     let window = video
         .window(
-            "ryu-frontend",
+            "ryu — Boundless Black 2",
             fb_w as u32 * WINDOW_SCALE,
             fb_h as u32 * WINDOW_SCALE,
         )
@@ -607,6 +644,9 @@ fn run_windowed(
 
         frame += 1;
         dump.tick(emu, frame);
+        if let Some(saver) = saver.as_mut() {
+            saver.tick(emu, frame)?;
+        }
 
         next_frame += frame_time;
         let now = Instant::now();
@@ -687,6 +727,7 @@ fn run_headless(
     dump: &mut Reporter,
     tap: Option<Tap>,
     steps: &[script::Step],
+    mut saver: Option<&mut sram::Saver>,
 ) {
     eprintln!("headless: running {frames} frames");
     for frame in 1..=frames {
@@ -703,6 +744,11 @@ fn run_headless(
             }]);
         }
         dump.tick(emu, frame);
+        if let Some(saver) = saver.as_mut()
+            && let Err(err) = saver.tick(emu, frame)
+        {
+            eprintln!("battery save: {err}");
+        }
     }
 }
 
@@ -912,6 +958,19 @@ mod tests {
             })
         );
         assert_eq!(args(&["c.so", "r.nds"]).expect("args").sav, None);
+    }
+
+    #[test]
+    fn parses_the_backup_dir() {
+        let parsed = args(&["c.so", "r.nds", "--sav", "r.sav", "--backup-dir", "b"])
+            .expect("args");
+        assert_eq!(parsed.backup_dir, Some(PathBuf::from("b")));
+        assert_eq!(parsed.sav, Some(PathBuf::from("r.sav")));
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").backup_dir, None);
+        assert!(
+            args(&["c.so", "r.nds", "--backup-dir"]).is_err(),
+            "missing dir"
+        );
     }
 
     #[test]
