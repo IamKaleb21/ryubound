@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en" data-state="world">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A · The Strip — ryu proposals</title>
+<style>
+/* ============================ tokens ============================ */
+:root{
+  --stage:#05080b;
+  --deck:#0a1015;
+  --deck-hi:#0d151d;
+  --line:#1e2c38;
+  --line-2:#152129;
+  --ink:#e9f2f8;
+  --dim:#97acbe;
+  --faint:#687d8f;
+  --accent:#5cc8ff;
+  --live:#3ddc97;
+  --warn:#f5c451;
+  --bad:#ff8080;
+  --track:#1a2833;
+  --ui:"Fira Sans",ui-sans-serif,system-ui,sans-serif;
+  --semi:"Nimbus Sans Narrow","Fira Sans",ui-sans-serif,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,monospace;
+
+  --normal:#b9b8a3; --fire:#ef8455; --water:#6aa2f2; --grass:#6fc45a;
+  --electric:#e6c95a; --ice:#8ad3dc; --fighting:#d1755f; --poison:#b06bc0;
+  --ground:#d6b87a; --flying:#9d9af0; --psychic:#ee7fa0; --bug:#b4be4a;
+  --rock:#b6a15c; --ghost:#8d7bb0; --dragon:#7f6ae0; --dark:#95806d;
+  --steel:#a9b0c4; --fairy:#e6a3bb;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--stage);color:var(--ink);
+  font:400 13px/1.45 var(--ui);
+  -webkit-font-smoothing:antialiased;
+  display:flex;flex-direction:column;overflow:hidden;
+}
+p,h1,h2,h3,ul,li{margin:0;padding:0}
+li{list-style:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* ============================ proto bar ============================ */
+.proto{
+  flex:none;height:40px;display:flex;align-items:center;gap:14px;
+  padding:0 14px;background:#000;border-bottom:1px solid #141d24;
+  font:500 11px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;
+  color:#5f7381;position:relative;z-index:20;
+}
+.proto a{color:#7e94a3;text-decoration:none;border-bottom:1px solid #2b3a45;padding-bottom:1px}
+.proto a:hover{color:var(--accent)}
+.proto .tag{color:#3f515c}
+.proto .hint{margin-left:auto;color:#7e94a3}
+.proto .hint b{color:var(--accent);font-weight:500}
+.seg{display:flex;border:1px solid #232f38;border-radius:2px;overflow:hidden}
+.seg button{
+  padding:6px 12px;font:inherit;letter-spacing:.04em;color:#6e8492;
+  background:#080c0f;transition:background .12s,color .12s;
+}
+.seg button+button{border-left:1px solid #232f38}
+.seg button[aria-pressed="true"]{background:#16232c;color:#dceaf4}
+.seg button:hover{color:#cfe2ee}
+.databtn{
+  padding:6px 12px;border:1px solid #232f38;border-radius:2px;background:#080c0f;
+  font:inherit;letter-spacing:.04em;color:#6e8492;
+}
+.databtn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#04161f}
+
+/* ============================ the stage ============================ */
+.win{flex:1;min-height:0;display:flex;flex-direction:column}
+.stage{
+  flex:1;min-height:0;position:relative;display:grid;place-items:center;
+  padding:24px 24px 18px;overflow:hidden;
+  background:
+    radial-gradient(38% 46% at 50% 42%, #17293a 0%, #0d1922 40%, #070d12 72%, var(--stage) 100%);
+}
+.stage::before,.stage::after{
+  content:"";position:absolute;top:50%;width:1px;height:110px;transform:translateY(-50%);
+  background:linear-gradient(#0a1219,#263c4b,#0a1219);
+}
+.stage::before{left:28px}
+.stage::after{right:28px}
+
+.ds{
+  height:100%;aspect-ratio:2/3;display:flex;flex-direction:column;gap:7px;max-width:100%;position:relative;
+  padding:11px;background:linear-gradient(#0b141b,#070c11);border:1px solid #243845;border-radius:7px;
+  box-shadow:0 40px 90px -50px #000, inset 0 1px 0 #ffffff0a;
+  z-index:1;
+}
+.ds::after{
+  content:"";position:absolute;left:2%;right:2%;bottom:-18px;height:22px;
+  background:radial-gradient(50% 50% at 50% 50%, #000000e0, transparent 72%);
+  filter:blur(6px);z-index:-1;
+}
+.pane{
+  flex:1;position:relative;border-radius:2px;overflow:hidden;
+  background:radial-gradient(120% 120% at 50% 0%, #101c26, #060b10 76%);
+  box-shadow:0 0 0 1px #2b4353, inset 0 0 22px -6px #000;
+}
+.pane::after{
+  content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(#ffffff06,#0000 42%);
+}
+.pane b{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font:500 13px/1 var(--mono);letter-spacing:.36em;text-transform:uppercase;color:#2b4150;
+}
+.pane span{
+  position:absolute;bottom:9px;right:11px;
+  font:400 9px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:#1d2d37;
+}
+
+/* ============================ strip ============================ */
+.strip{
+  flex:none;background:var(--deck);border-top:1px solid #24343f;
+  box-shadow:0 -20px 44px -30px #000;
+}
+.strip-in{
+  max-width:1520px;margin:0 auto;padding:9px 20px 12px;display:grid;
+  grid-template-columns:1fr 1fr 1fr 1.15fr;column-gap:10px;row-gap:9px;
+}
+.top{grid-column:1/-1;display:flex;align-items:center;height:28px}
+.top>*{display:flex;align-items:center}
+.who{gap:8px;padding-right:14px;margin-right:14px;border-right:1px solid var(--line-2)}
+.who b{font:700 14px/1 var(--semi);letter-spacing:.01em}
+.who .on{font:500 9px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--live);gap:5px}
+.who .on::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--live);box-shadow:0 0 7px var(--live)}
+.place{font:700 12px/1 var(--semi);letter-spacing:.16em;text-transform:uppercase;color:#cfe0ec}
+.top .sep{width:1px;height:14px;background:var(--line-2);margin:0 14px}
+.badges{gap:6px}
+.pip{display:inline-block;width:9px;height:9px;border:1px solid #2e4354;border-radius:1px;transform:rotate(45deg)}
+.pip.lit{background:var(--accent);border-color:var(--accent)}
+.pip.live{background:var(--live);border-color:var(--live)}
+.badges b{font:500 10px/1 var(--mono);color:var(--faint);margin-left:5px;letter-spacing:.04em}
+.cap{gap:7px}
+.cap .k{font:500 9px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:#4d6374}
+.cap .v{font:500 11px/1 var(--mono);letter-spacing:.02em;color:var(--dim)}
+.cap .sm{font:500 8px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:#5b7385;border:1px solid #24343f;border-radius:2px;padding:2px 4px}
+.room{margin-left:auto;gap:12px;font:400 10px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)}
+.room .speed{color:var(--dim)}
+
+/* -- world row ----------------------------------------------------------------------------- */
+.row{display:contents}
+.mon{
+  display:grid;grid-template-columns:auto minmax(0,1fr) 104px;gap:10px;align-items:center;
+  padding:9px 12px;background:var(--deck-hi);border:1px solid var(--line-2);border-radius:4px;min-width:0;
+  position:relative;
+}
+.mon.lead{border-color:#274054;background:linear-gradient(90deg,#0f1d27,#0d151d 70%)}
+.mon.lead::before{
+  content:"LEAD";position:absolute;top:-1px;left:10px;
+  font:600 7px/1 var(--mono);letter-spacing:.18em;color:var(--accent);
+  background:var(--deck);padding:2px 4px;transform:translateY(-50%);
+}
+.spr{display:grid;place-items:center;position:relative;flex:none;width:var(--s,52px);height:var(--s,52px)}
+.spr img{width:100%;height:100%;object-fit:contain;image-rendering:pixelated;display:block}
+.spr.miss img{display:none}
+.spr.miss::before{content:"";position:absolute;inset:12%;border:1px dashed #2b3f4e;border-radius:50%}
+.spr.miss b{position:relative;font:600 10px/1 var(--mono);letter-spacing:.06em;color:#5e7688}
+.mon .body{min-width:0;display:flex;flex-direction:column;gap:4px}
+.mon .name{font:700 16px/1.15 var(--semi);display:flex;align-items:baseline;gap:6px;min-width:0}
+.mon .name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mon .name i{font:500 10px/1 var(--mono);font-style:normal;color:var(--faint);flex:none}
+.mon .sub{font:400 11px/1.25 var(--ui);color:var(--dim);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mon .sub .lv{font:500 11px/1 var(--mono);color:var(--ink)}
+.mon .sub .ball{font:400 10px/1 var(--mono);color:var(--faint);border:1px solid var(--line-2);border-radius:2px;padding:2px 4px}
+.hpc{display:flex;flex-direction:column;gap:6px;min-width:0}
+.cells{display:flex;gap:2px;height:6px;min-width:40px}
+.cells i{flex:1;background:var(--track);border-radius:1px;overflow:hidden}
+.cells i::before{content:"";display:block;height:100%;width:var(--w,0%);background:var(--hp,var(--live));border-radius:1px}
+.cells.mid{--hp:var(--warn)}
+.cells.low{--hp:#ff7a7a}
+.nums{font:500 11px/1 var(--mono);color:var(--faint);letter-spacing:.02em;text-align:right}
+.nums b{color:var(--ink);font-weight:500}
+.mon.dead{opacity:.5}
+.mon.dead .name span{text-decoration:line-through}
+
+/* -- friends block -------------------------------------------------------------------------- */
+.friends{display:flex;flex-direction:column;justify-content:center;gap:6px;padding:0 2px;min-width:0}
+.fr{display:grid;grid-template-columns:auto auto auto auto auto;align-items:center;gap:7px;min-width:0;justify-content:start}
+.fr .dot{width:5px;height:5px;border-radius:50%;background:#33454f}
+.fr.on .dot{background:var(--live);box-shadow:0 0 6px var(--live)}
+.fr .nm{font:700 12px/1 var(--semi);letter-spacing:.03em;color:var(--dim);white-space:nowrap}
+.fr.on .nm{color:var(--ink)}
+.fr .pl{font:400 10px/1 var(--mono);color:var(--faint);white-space:nowrap;letter-spacing:.02em;overflow:hidden;text-overflow:ellipsis}
+.fr .pt{display:flex;gap:3px;align-items:center}
+.fr .pt .spr{width:22px;height:22px}
+.fr .pt .spr.dead{filter:grayscale(1) brightness(.7);opacity:.45}
+.fr .bd{display:flex;align-items:center;gap:4px;font:500 9px/1 var(--mono);color:#4f6473}
+.fr .xs{font:600 8px/1 var(--mono);color:#c9707c;letter-spacing:.06em}
+.st{font:600 8px/1 var(--mono);letter-spacing:.1em;padding:2px 3px;border-radius:2px;background:#5b2b6a;color:#f2cfff}
+
+/* ============================ battle ============================ */
+html:not([data-state="battle"]) .battle-only{display:none!important}
+html[data-state="battle"] .world-only{display:none!important}
+html[data-state="battle"] .strip-in{grid-template-columns:minmax(0,1fr) minmax(0,1.35fr) minmax(0,1fr) 1.15fr}
+
+.side{
+  display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;
+  padding:8px 12px;border:1px solid var(--line-2);border-radius:4px;background:var(--deck-hi);min-width:0;
+}
+.side.foe{border-color:#3a2b33;background:linear-gradient(90deg,#170f15,#0d1319 62%)}
+.side.you{border-color:#274054;background:linear-gradient(90deg,#0f1d27,#0d151d 70%)}
+.side .col{min-width:0;display:flex;flex-direction:column;gap:5px}
+.side .nm{display:flex;align-items:baseline;gap:7px;min-width:0}
+.side .nm h3{font:700 20px/1 var(--semi);letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.side.foe .nm h3{color:#ffdcdc}
+.side .nm span{font:500 11px/1 var(--mono);color:var(--faint);flex:none}
+.side .types{display:flex;gap:4px}
+.tag-type{font:600 8px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;padding:3px 4px;border-radius:2px;color:#0a1015;background:var(--t,#888)}
+.side .hp{display:flex;align-items:center;gap:8px}
+.side .hp .cells{flex:1;height:7px}
+.side .hp .nums{font-size:11px;text-align:left}
+
+.mid{display:flex;flex-direction:column;gap:5px;min-width:0}
+.lbl{font:500 8px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint);display:flex;justify-content:space-between}
+.lbl em{font-style:normal;color:#40566a;letter-spacing:.1em}
+.moves{display:grid;grid-template-columns:1fr 1fr;gap:5px;flex:1;min-height:0}
+.mv{
+  display:grid;grid-template-columns:7px minmax(0,1fr) auto;
+  grid-template-areas:"dot t x" "dot m x";
+  column-gap:7px;align-items:center;padding:5px 8px;border-radius:3px;
+  background:#0b1319;border:1px solid var(--line-2);min-width:0;
+}
+.mv .dot{grid-area:dot;width:5px;height:22px;border-radius:1px;background:var(--t,var(--line));align-self:center}
+.mv .t{grid-area:t;font:500 12px/1.15 var(--semi);letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mv .m{grid-area:m;font:400 9px/1 var(--mono);color:var(--faint);letter-spacing:.07em;text-transform:uppercase}
+.mv .x{grid-area:x;font:600 12px/1 var(--mono);letter-spacing:-.02em;align-self:center}
+.mv .x.n1{color:var(--dim)}
+.mv .x.half{color:var(--warn)}
+.mv .x.na{color:#4d6274}
+.mv.weak{border-color:#3a3020;background:#12110c}
+
+.catch{display:flex;align-items:center;gap:7px;padding-left:14px;margin-left:14px;border-left:1px solid var(--line-2)}
+.catch .k{font:500 9px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.catch .v{font:600 14px/1 var(--mono);letter-spacing:-.02em}
+.catch .m{display:flex;gap:2px;width:44px}
+.catch .m i{flex:1;height:5px;background:var(--track);border-radius:1px;overflow:hidden}
+.catch .m i::before{content:"";display:block;height:100%;width:var(--w,0%);background:var(--accent)}
+.team-mini{display:flex;gap:5px;align-items:center;padding-left:14px;margin-left:14px;border-left:1px solid var(--line-2)}
+.team-mini .k{font:500 8px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin-right:1px}
+.team-mini .spr{width:24px;height:24px;opacity:.45}
+.team-mini .spr.active{opacity:1;outline:1px solid #33546a;outline-offset:1px;border-radius:2px}
+
+/* ============================ data tags ============================ */
+.costkey{display:none;grid-column:1/-1;margin-top:4px;padding:12px 0 2px;border-top:1px solid var(--line-2)}
+.costkey h2{font:600 9px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint);margin-bottom:9px}
+.costkey dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:baseline;max-width:1180px}
+.costkey dt{font:600 8px/1 var(--mono);letter-spacing:.1em;padding:3px 5px;border-radius:2px;text-align:center}
+.costkey dd{font:400 11px/1.5 var(--ui);color:var(--dim)}
+.costkey .n{color:var(--faint);font-family:var(--mono)}
+.tag-now{background:#12405a;color:#9fe2ff}
+.tag-cheap{background:#4a3a12;color:#ffdf9b}
+.tag-port{background:#43204a;color:#f2b8ff}
+html[data-tags] .costkey{display:block}
+html[data-tags] .f{position:relative;outline:1px dashed currentColor;outline-offset:2px;border-radius:1px}
+html[data-tags] .f::after{
+  content:attr(data-c);position:absolute;top:-8px;left:-2px;
+  font:600 7px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;
+  padding:2px;border-radius:1px;background:#000;color:#fff;pointer-events:none;z-index:9;white-space:nowrap;
+}
+html[data-tags] .f[data-c="now"]{outline-color:#5cc8ffaa}
+html[data-tags] .f[data-c="now"]::after{background:#12405a;color:#c6ecff}
+html[data-tags] .f[data-c="cheap"]{outline-color:#f5c451aa}
+html[data-tags] .f[data-c="cheap"]::after{background:#4a3a12;color:#ffe4ad}
+html[data-tags] .f[data-c="port"]{outline-color:#e08cffaa}
+html[data-tags] .f[data-c="port"]::after{background:#43204a;color:#f4c8ff}
+
+/* ============================ narrow / short ============================ */
+@media (max-width:1360px){
+  .fr .pl{display:none}
+}
+@media (max-width:1120px){
+  .strip-in,html[data-state="battle"] .strip-in{grid-template-columns:1fr 1fr}
+  .top{flex-wrap:wrap;height:auto;row-gap:6px}
+  .friends{grid-column:1/-1;flex-direction:row;gap:18px;padding-top:4px;border-top:1px solid var(--line-2)}
+  .mid{grid-column:1/-1}
+}
+@media (max-height:820px){
+  .stage{padding:14px 20px 10px}
+  .strip-in{padding:7px 16px 9px;row-gap:7px}
+  .mon{padding:7px 10px}
+  .mon .spr{--s:44px}
+  .duel .spr{--s:52px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@keyframes rise{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+html[data-state="battle"] .duel{animation:rise .24s cubic-bezier(.22,1,.36,1)}
+</style>
+</head>
+<body>
+<!--
+  DIRECTION CONTRACT · A
+  THESIS      The game is the whole window; the interface is an instrument strip docked under it,
+              so a glance down costs nothing. It refuses the right-hand column of text rows.
+  OWN-WORLD   Blue-black room, one cyan live accent, HP green. Hairline rules, 4px panels, tabular
+              numerals, condensed names over mono data. Everything reads as a panel with switches.
+  STORY       Play; see who is out, what the foe is, which move is worth pressing, and what your
+              friends are doing — without leaving the picture.
+  FIRST       A portrait 2:3 screen lit on a dark stage; under it a full-width strip: identity, run,
+              then three party tiles, with the room's players at the strip's right end.
+  FORM        Operate. Structures derived from the run's own instruments (console deck, scoreboard,
+              ledger, binder, overlay). Held: the console deck. Seed: no PRODUCT.md, so the roll was
+              not run — three hand-authored directions instead.
+  FINISH      unreviewed and undocumented is unfinished; this build ends with the finish review,
+              the verdict, and DESIGN.md
+-->
+<div class="proto">
+  <a href="index.html">all three</a>
+  <span class="tag">prototype</span>
+  <div class="seg" role="group" aria-label="Game state">
+    <button type="button" data-state-btn="world" aria-pressed="true">Overworld</button>
+    <button type="button" data-state-btn="battle" aria-pressed="false">In battle</button>
+  </div>
+  <button type="button" class="databtn" data-data-btn aria-pressed="false">Data cost</button>
+  <span class="hint">A · <b>The Strip</b></span>
+</div>
+
+<main class="win">
+  <section class="stage" aria-label="Game screen">
+    <div class="ds" role="img" aria-label="Game screen placeholder: two stacked 256 by 192 pixel screens, 256 by 384 total">
+      <div class="pane"><b>game</b><span>upper 256×192</span></div>
+      <div class="pane"><span>lower 256×192 · touch</span></div>
+    </div>
+  </section>
+
+  <footer class="strip">
+   <div class="strip-in">
+
+    <div class="top">
+      <span class="who"><b class="f" data-c="now">imkaleb21</b><span class="on f" data-c="now">online</span></span>
+      <span class="place f" data-c="now">Ruta 19</span>
+      <span class="sep"></span>
+      <span class="badges" aria-label="0 of 8 badges">
+        <i class="pip"></i><i class="pip"></i><i class="pip"></i><i class="pip"></i>
+        <i class="pip"></i><i class="pip"></i><i class="pip"></i><i class="pip"></i>
+        <b class="f" data-c="now">0/8</b>
+      </span>
+      <span class="sep"></span>
+      <span class="cap world-only f" data-c="port"><span class="k">Next cap</span><span class="v">Cheren · Lv 13</span><span class="sm">sample</span></span>
+      <span class="cap battle-only"><span class="k f" data-c="port">Wild encounter</span></span>
+      <span class="catch battle-only">
+        <span class="k">Catch</span><span class="v f" data-c="port">39%</span>
+        <span class="m" data-hp="39/100" aria-hidden="true"></span>
+      </span>
+      <span class="team-mini battle-only">
+        <span class="k">Team</span>
+        <span class="spr active" style="--s:24px" data-n="Luke"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt="Luke"></span>
+        <span class="spr" style="--s:24px" data-n="webito"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/824.png" alt="webito"></span>
+        <span class="spr" style="--s:24px" data-n="paloma"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt="paloma"></span>
+      </span>
+      <span class="room">
+        <span class="f" data-c="now">room boundless</span>
+        <span class="speed f" data-c="now">×2</span>
+        <span class="f" data-c="now">DualSense</span>
+      </span>
+    </div>
+
+    <!-- world row -->
+    <div class="row world-only">
+      <div class="mon lead">
+        <span class="spr" style="--s:48px" data-n="Luke"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt=""></span>
+        <div class="body">
+          <p class="name"><span class="f" data-c="now">Luke</span><i class="f" data-c="cheap">♂</i></p>
+          <p class="sub"><span class="f" data-c="now">Bulbasaur</span><span class="lv f" data-c="now">Lv 11</span></p>
+        </div>
+        <div class="hpc">
+          <span class="nums f" data-c="now"><b>33</b>/33</span>
+          <span class="cells f" data-hp="33/33" data-c="now" role="img" aria-label="33 of 33 HP"></span>
+        </div>
+      </div>
+
+      <div class="mon">
+        <span class="spr" style="--s:48px" data-n="webito"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/824.png" alt=""></span>
+        <div class="body">
+          <p class="name"><span class="f" data-c="now">webito</span></p>
+          <p class="sub"><span class="f" data-c="now">Blipbug</span><span class="lv f" data-c="now">Lv 7</span></p>
+        </div>
+        <div class="hpc">
+          <span class="nums f" data-c="now"><b>22</b>/22</span>
+          <span class="cells f" data-hp="22/22" data-c="now" role="img" aria-label="22 of 22 HP"></span>
+        </div>
+      </div>
+
+      <div class="mon">
+        <span class="spr" style="--s:48px" data-n="paloma"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt=""></span>
+        <div class="body">
+          <p class="name"><span class="f" data-c="now">paloma</span><i class="f" data-c="cheap">♀</i></p>
+          <p class="sub"><span class="f" data-c="now">Fletchling</span><span class="lv f" data-c="now">Lv 7</span><span class="ball f" data-c="now">Poké Ball</span></p>
+        </div>
+        <div class="hpc">
+          <span class="nums f" data-c="now"><b>23</b>/23</span>
+          <span class="cells f" data-hp="23/23" data-c="now" role="img" aria-label="23 of 23 HP"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- battle row -->
+    <div class="row duel battle-only">
+      <div class="side foe">
+        <span class="spr" style="--s:62px" data-n="Fletchling"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt=""></span>
+        <div class="col">
+          <div class="nm"><h3 class="f" data-c="port">Fletchling</h3><span class="f" data-c="cheap">♀</span><span class="f" data-c="port">Lv 2</span></div>
+          <div class="types f" data-c="port">
+            <span class="tag-type" style="--t:var(--normal)">Normal</span>
+            <span class="tag-type" style="--t:var(--flying)">Flying</span>
+          </div>
+          <div class="hp">
+            <span class="cells f" data-c="port" data-hp="13/13" role="img" aria-label="13 of 13 HP"></span>
+            <span class="nums f" data-c="port"><b>13</b>/13</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mid">
+        <div class="lbl"><span>Moves · vs foe typing</span><em>sample</em></div>
+        <div class="moves">
+          <div class="mv" style="--t:var(--normal)">
+            <span class="dot"></span><span class="t f" data-c="cheap">Tackle</span><span class="x n1 f" data-c="port">×1</span><span class="m f" data-c="cheap">Normal</span>
+          </div>
+          <div class="mv" style="--t:var(--normal)">
+            <span class="dot"></span><span class="t f" data-c="cheap">Growl</span><span class="x na f" data-c="port">—</span><span class="m f" data-c="cheap">Status</span>
+          </div>
+          <div class="mv weak" style="--t:var(--grass)">
+            <span class="dot"></span><span class="t f" data-c="cheap">Vine Whip</span><span class="x half f" data-c="port">×½</span><span class="m f" data-c="cheap">Grass 45</span>
+          </div>
+          <div class="mv" style="--t:var(--grass)">
+            <span class="dot"></span><span class="t f" data-c="cheap">Leech Seed</span><span class="x na f" data-c="port">—</span><span class="m f" data-c="cheap">Status</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="side you">
+        <span class="spr" style="--s:62px" data-n="Bulbasaur"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt=""></span>
+        <div class="col">
+          <div class="nm"><h3 class="f" data-c="port">Luke</h3><span class="f" data-c="port">Lv 11</span></div>
+          <div class="types f" data-c="port">
+            <span class="tag-type" style="--t:var(--grass)">Grass</span>
+            <span class="tag-type" style="--t:var(--poison)">Poison</span>
+          </div>
+          <div class="hp">
+            <span class="cells f" data-c="port" data-hp="33/33" role="img" aria-label="33 of 33 HP"></span>
+            <span class="nums f" data-c="port"><b>33</b>/33</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="friends">
+      <div class="fr on">
+        <span class="dot"></span>
+        <span class="nm f" data-c="now">nando</span>
+        <span class="pl f" data-c="now">Pueblo Ocre</span>
+        <span class="pt">
+          <span class="spr" style="--s:22px" data-n="Tepig"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/498.png" alt="Tepig"></span>
+          <span class="spr dead" style="--s:22px" data-n="Patrat"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/504.png" alt="Patrat"></span>
+        </span>
+        <span class="bd"><i class="pip lit"></i>1</span>
+      </div>
+      <div class="fr">
+        <span class="dot"></span>
+        <span class="nm f" data-c="now">willow</span>
+        <span class="pl f" data-c="now">Ciudad Virbank</span>
+        <span class="pt">
+          <span class="spr" style="--s:22px" data-n="Snivy"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/495.png" alt="Snivy"></span>
+          <span class="spr" style="--s:22px" data-n="Pidove"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/519.png" alt="Pidove"></span>
+          <span class="st f" data-c="cheap">PSN</span>
+        </span>
+        <span class="bd"><i class="pip lit"></i>1</span>
+      </div>
+    </div>
+
+    <section class="costkey">
+      <h2>Data cost · what each outlined field needs</h2>
+      <dl>
+        <dt class="tag-now">NOW</dt><dd>Already sent by the core: species id and name, nickname, level, HP, held item, egg, dead, key, place, badges, battle flag, online, room, paused, speed, gamepad. Sprites are fetched at runtime by dex id. <b class="n" data-count="now"></b></dd>
+        <dt class="tag-cheap">CHEAP</dt><dd>Decoded but not yet sent: gender, shiny, status, form, nature, IVs/EVs, ability, move name/type/power. <b class="n" data-count="cheap"></b></dd>
+        <dt class="tag-port">PORT</dt><dd>Needs a port from the ROM: both sides' types, effectiveness, foe species/level/HP, wild vs trainer, catch odds, the next cap. <b class="n" data-count="port"></b></dd>
+      </dl>
+    </section>
+
+   </div>
+  </footer>
+</main>
+
+<script>
+const q = new URLSearchParams(location.search);
+const hash = location.hash.replace('#','');
+let state = (q.get('s') || hash).includes('battle') ? 'battle' : 'world';
+let tags  = q.get('d') === '1' || hash.includes('data');
+
+const root = document.documentElement;
+function apply(){
+  root.dataset.state = state;
+  root.toggleAttribute('data-tags', tags);
+  document.querySelectorAll('[data-state-btn]').forEach(b =>
+    b.setAttribute('aria-pressed', String(b.dataset.stateBtn === state)));
+  document.querySelector('[data-data-btn]').setAttribute('aria-pressed', String(tags));
+  const u = new URL(location.href);
+  u.searchParams.set('s', state);
+  if (tags) u.searchParams.set('d','1'); else u.searchParams.delete('d');
+  u.hash = '';
+  history.replaceState(null,'',u);
+}
+document.querySelectorAll('[data-state-btn]').forEach(b =>
+  b.addEventListener('click', () => { state = b.dataset.stateBtn; apply(); }));
+document.querySelector('[data-data-btn]').addEventListener('click', () => { tags = !tags; apply(); });
+apply();
+
+// every image degrades to an initials chip
+function guard(img){
+  const host = img.closest('.spr');
+  const miss = () => {
+    host.classList.add('miss');
+    if (!host.querySelector('b')){
+      const b = document.createElement('b');
+      b.textContent = (host.dataset.n || '??').slice(0,2).toUpperCase();
+      host.append(b);
+    }
+    img.remove();
+  };
+  img.addEventListener('error', miss, { once:true });
+  if (img.complete && img.naturalWidth === 0) miss();
+}
+document.querySelectorAll('.spr img').forEach(guard);
+
+// ten-segment HP cells, last segment partly filled
+document.querySelectorAll('[data-hp]').forEach(el => {
+  const [cur, max] = el.dataset.hp.split('/').map(Number);
+  const p = Math.max(0, Math.min(1, max ? cur / max : 0));
+  if (p > 0 && p <= 0.2) el.classList.add('low');
+  else if (p <= 0.5) el.classList.add('mid');
+  const N = 10;
+  let html = '';
+  for (let i = 0; i < N; i++){
+    const f = Math.max(0, Math.min(1, (p - i / N) * N));
+    html += `<i style="--w:${(f * 100).toFixed(0)}%"></i>`;
+  }
+  el.innerHTML = html;
+});
+
+document.querySelectorAll('[data-count]').forEach(el => {
+  el.textContent = document.querySelectorAll(`.f[data-c="${el.dataset.count}"]`).length + ' fields';
+});
+</script>
+</body>
+</html>

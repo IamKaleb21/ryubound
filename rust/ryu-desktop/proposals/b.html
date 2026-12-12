@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="en" data-state="world">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · The Board — ryu proposals</title>
+<style>
+:root{
+  --ground:#07080a;
+  --panel:#0b0d10;
+  --panel-2:#0e1115;
+  --row:#0d1014;
+  --line:#1b2027;
+  --line-2:#141920;
+  --ink:#e8edf4;
+  --dim:#93a0af;
+  --faint:#6f7c8a;
+  --accent:#5cc8ff;
+  --live:#3ddc97;
+  --warn:#f5c451;
+  --bad:#ff6b6b;
+  --ui:"Fira Sans",ui-sans-serif,system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,monospace;
+
+  --normal:#b6b59e; --fire:#f08030; --water:#6890f0; --grass:#78c850;
+  --electric:#f8d030; --ice:#98d8d8; --fighting:#c03028; --poison:#a040a0;
+  --ground:#e0c068; --flying:#a890f0; --psychic:#f85888; --bug:#a8b820;
+  --rock:#b8a038; --ghost:#705898; --dragon:#7038f8; --dark:#705848;
+  --steel:#b8b8d0; --fairy:#ee99ac;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--ground);color:var(--ink);
+  font:400 12px/1.45 var(--ui);-webkit-font-smoothing:antialiased;
+  display:flex;flex-direction:column;overflow:hidden;
+}
+p,h1,h2,h3,ul,li,dl,dt,dd{margin:0;padding:0}
+li{list-style:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* proto */
+.proto{
+  flex:none;height:40px;display:flex;align-items:center;gap:14px;padding:0 14px;
+  background:#000;border-bottom:1px solid #14171c;
+  font:500 11px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:#5b6672;
+}
+.proto a{color:#7a8794;text-decoration:none;border-bottom:1px solid #2a323b;padding-bottom:1px}
+.proto a:hover{color:var(--accent)}
+.proto .tag{color:#3d464f}
+.proto .hint{margin-left:auto;color:#7a8794}
+.proto .hint b{color:var(--accent);font-weight:500}
+.seg{display:flex;border:1px solid #222932;border-radius:2px;overflow:hidden}
+.seg button{padding:6px 12px;font:inherit;letter-spacing:.04em;color:#6b7885;background:#0a0c0f}
+.seg button+button{border-left:1px solid #222932}
+.seg button[aria-pressed="true"]{background:#161b21;color:#dde6ef}
+.databtn{padding:6px 12px;border:1px solid #222932;border-radius:2px;background:#0a0c0f;font:inherit;color:#6b7885}
+.databtn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#04161f}
+
+/* layout */
+.win{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 468px}
+.stage{
+  min-width:0;min-height:0;display:grid;grid-template-rows:minmax(0,1fr);place-items:center;
+  padding:28px;overflow:hidden;
+  background:
+    radial-gradient(46% 50% at 50% 46%, #101317 0%, #0a0c0f 46%, #07080a 80%);
+}
+.ds{height:100%;max-height:100%;aspect-ratio:2/3;display:flex;flex-direction:column;gap:6px;max-width:100%}
+.pane{
+  flex:1;position:relative;border:1px solid #1d2530;border-radius:2px;
+  background:radial-gradient(120% 100% at 50% 0%, #0d1116, #06080a 78%);
+  box-shadow:0 24px 60px -40px #000;
+}
+.pane b{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font:500 12px/1 var(--mono);letter-spacing:.36em;text-transform:uppercase;color:#33404c;
+}
+.pane span{position:absolute;bottom:8px;right:10px;font:400 9px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:#1c242c}
+
+/* panel */
+.panel{
+  background:var(--panel);border-left:1px solid #1e242c;
+  display:flex;flex-direction:column;min-height:0;overflow:hidden;
+}
+.panel-head{padding:13px 16px 11px;border-bottom:1px solid var(--line);flex:none}
+.hrow{display:flex;align-items:center;gap:9px}
+.hrow h1{font:600 14px/1 var(--ui);letter-spacing:-.01em}
+.hrow .room{font:500 9px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--faint);border:1px solid var(--line);border-radius:2px;padding:3px 5px}
+.hrow .on{margin-left:auto;display:flex;align-items:center;gap:5px;font:500 9px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--live)}
+.hrow .on::before{content:"";width:5px;height:5px;background:var(--live);border-radius:50%;box-shadow:0 0 7px var(--live)}
+.subline{display:flex;align-items:center;gap:10px;margin-top:7px;font:500 10px/1 var(--mono);color:var(--dim);letter-spacing:.02em}
+.subline .dotsep{width:2px;height:2px;background:#3a4551;border-radius:50%}
+.subline .k{color:var(--faint)}
+
+.body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column}
+.body>*{flex:none}
+.sec{border-bottom:1px solid var(--line-2)}
+.sec-h{
+  display:flex;align-items:center;gap:8px;padding:14px 16px 8px;
+  font:500 9px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint);
+}
+.sec-h .right{margin-left:auto;letter-spacing:.08em;color:#4c5967}
+.sec-b{padding:0 16px 18px}
+
+/* type chip */
+.tip{
+  display:inline-block;font:600 8.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;
+  padding:3px 4px 2px;border-radius:2px;color:#0a0c0f;background:var(--t,#888);white-space:nowrap;
+}
+.types{display:flex;gap:3px}
+
+/* team table */
+.team{width:100%;border-collapse:collapse}
+.team th{
+  text-align:left;font:500 8.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;
+  color:#495664;padding:0 0 6px;font-weight:500;border-bottom:1px solid var(--line-2);
+}
+.team td{padding:11px 0;border-bottom:1px solid var(--line-2);vertical-align:middle}
+.team tr:last-child td{border-bottom:0}
+.team tr.lead-moves td{padding:6px 0 2px;border-bottom:1px solid var(--line-2)}
+.team .slot{width:14px;font:500 10px/1 var(--mono);color:#3f4b58;text-align:right;padding-right:2px}
+.team .spr{width:40px;height:40px}
+.team .who{min-width:96px}
+.team .nm{font:600 13px/1.15 var(--ui);display:flex;align-items:baseline;gap:5px}
+.team .nm em{font:500 9px/1 var(--mono);font-style:normal;color:var(--faint)}
+.team .sp{font:400 10px/1.2 var(--ui);color:var(--faint);display:block;margin-top:2px}
+.team .sp .it{color:#7d8b99}
+.team .lvcol{width:30px;font:500 11px/1 var(--mono);color:var(--dim);text-align:right;padding-right:8px}
+.team .hpcol{width:104px}
+.team .hpn{font:500 10px/1 var(--mono);color:var(--faint);text-align:right}
+.team .hpn b{color:var(--ink);font-weight:500}
+.team .bars{height:5px;background:#161b22;border-radius:1px;overflow:hidden;margin-top:4px}
+.team .bars i{display:block;height:100%;background:var(--live)}
+.team .bars.mid i{background:var(--warn)}
+.team .bars.low i{background:var(--bad)}
+.team tr.dead .nm{text-decoration:line-through;text-decoration-color:#ff6b6b80;color:#8d99a6}
+.team tr.dead .spr{filter:grayscale(1) brightness(.62);opacity:.6}
+.team tr.dead .bars i{background:#4a2b30}
+.team.tight td{padding:5px 0}
+.team.tight .spr{width:26px;height:26px}
+.team.tight .nm{font-size:12px}
+.team.tight .sp{margin:0}
+.team.tight .sp:empty{display:none}
+.mvstrip{display:flex;gap:4px;flex-wrap:wrap;padding:0 0 10px}
+.mvstrip .mvb{
+  display:flex;align-items:center;gap:5px;font:500 10px/1 var(--ui);color:var(--dim);
+  border:1px solid var(--line-2);border-radius:2px;padding:4px 6px;background:#0b0f13;
+}
+.mvstrip .mvb i{width:3px;height:9px;border-radius:1px;background:var(--t)}
+.mvstrip .none{font:400 10px/1 var(--ui);color:#5c6875;font-style:italic;padding:4px 0}
+.spr{display:grid;place-items:center;position:relative;flex:none;width:var(--s,34px);height:var(--s,34px)}
+.spr img{width:100%;height:100%;object-fit:contain;image-rendering:pixelated;display:block}
+.spr.miss img{display:none}
+.spr.miss::before{content:"";position:absolute;inset:10%;border:1px dashed #2b3640;border-radius:2px}
+.spr.miss b{position:relative;font:600 8px/1 var(--mono);letter-spacing:.04em;color:#5b6875}
+
+/* run block */
+.run{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}
+.badgebox{text-align:right}
+.badgebox .k{font:500 8.5px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+.badgebox .badges{justify-content:flex-end;margin-top:7px}
+.capbox{border:1px solid var(--line);border-radius:3px;padding:8px 10px;background:var(--panel-2)}
+.capbox .k{font:500 8.5px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+.capbox .v{font:600 15px/1.15 var(--ui);margin-top:5px;display:flex;align-items:center;gap:6px}
+.capbox .v em{font:500 10px/1 var(--mono);font-style:normal;color:var(--dim)}
+.capbox .sm{font:500 7.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:#66727f;border:1px solid #232b34;border-radius:2px;padding:2px 4px}
+.badges{display:flex;gap:4px;align-items:center}
+.badges i{width:9px;height:9px;border:1px solid #2c3641;border-radius:1px;transform:rotate(45deg)}
+.badges i.lit{background:var(--accent);border-color:var(--accent)}
+.badges span{font:500 10px/1 var(--mono);color:var(--faint);margin-left:3px}
+
+/* friends */
+.fr-row{display:grid;grid-template-columns:10px 1fr auto;gap:0 9px;padding:9px 0;border-bottom:1px solid var(--line-2);align-items:baseline}
+.fr-row:last-child{border-bottom:0}
+.fr-row .dot{width:5px;height:5px;border-radius:50%;background:#333d47;grid-row:1}
+.fr-row.on .dot{background:var(--live);box-shadow:0 0 6px var(--live)}
+.fr-row .nm{font:600 13px/1 var(--ui)}
+.fr-row .pl{font:400 10px/1 var(--mono);color:var(--faint);grid-column:2;margin-top:4px}
+.fr-row .bd{font:500 9.5px/1 var(--mono);color:var(--dim);grid-row:1;grid-column:3;display:flex;align-items:center;gap:4px}
+.fr-party{grid-column:2/4;display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.fr-m .hp{font:500 9px/1 var(--mono);color:var(--faint);text-align:right;white-space:nowrap}
+.fr-m .hp b{color:var(--ink);font-weight:500}
+.fr-m .b{height:3px;background:#161b22;border-radius:1px;overflow:hidden}
+.fr-m .b i{display:block;height:100%;background:var(--live)}
+.fr-m .b.mid i{background:var(--warn)}
+.fr-m .b.low i{background:var(--bad)}
+.fr-m .b.dead i{background:#33232a}
+.fr-m{display:grid;grid-template-columns:24px minmax(0,1fr) 24px 46px 52px;gap:7px;align-items:center}
+.fr-m .spr{width:24px;height:24px}
+.fr-m .n{font:400 10.5px/1 var(--ui);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fr-m .l{font:500 9px/1 var(--mono);color:var(--faint)}
+.fr-m .st{font:600 7.5px/1 var(--mono);letter-spacing:.08em;padding:2px 3px;border-radius:2px;background:#5a2b46;color:#ffc9d8}
+.fr-m .lost{font:600 7.5px/1 var(--mono);letter-spacing:.1em;color:#e07676}
+.fr-m.dead .n{text-decoration:line-through;color:#6d7885}
+.fr-m.dead .spr{filter:grayscale(1) brightness(.6);opacity:.55}
+
+/* battle: two columns */
+.vs{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.side{border:1px solid var(--line);border-top:2px solid var(--t,#2a333d);border-radius:3px;background:var(--panel-2);padding:11px 11px 12px;min-width:0}
+.side .k{font:500 8px/1 var(--mono);letter-spacing:.22em;text-transform:uppercase;color:var(--faint);display:flex;justify-content:space-between}
+.side .k .tagw{color:var(--warn);letter-spacing:.12em}
+.side .art{display:grid;place-items:center;height:82px;margin:2px 0 0}
+.side .art .spr{width:82px;height:82px}
+.side.foe .art{filter:drop-shadow(0 0 18px #ff6b6b1f)}
+.side .nm{display:flex;align-items:baseline;gap:6px;min-width:0}
+.side .nm h3{font:600 19px/1 var(--ui);letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.side.foe .nm h3{color:#ffd7d7}
+.side .nm em{font:500 10px/1 var(--mono);font-style:normal;color:var(--faint);flex:none}
+.side .sp{font:400 10px/1.3 var(--ui);color:var(--faint);margin-top:3px;display:flex;gap:5px;align-items:center}
+.side .types{margin-top:7px}
+.side .hp{margin-top:8px}
+.side .hpn{display:flex;align-items:baseline;justify-content:space-between;font:500 9px/1 var(--mono);color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+.side .hpn b{font:600 12px/1 var(--mono);color:var(--ink);letter-spacing:0;text-transform:none}
+.side .bar{height:7px;background:#161b22;border-radius:1px;overflow:hidden;margin-top:4px}
+.side .bar i{display:block;height:100%;background:var(--live)}
+.side .bar.mid i{background:var(--warn)}
+.side .bar.low i{background:var(--bad)}
+.side .foot{display:flex;justify-content:space-between;margin-top:7px;font:400 9.5px/1 var(--mono);color:var(--faint)}
+.side .foot b{color:var(--dim);font-weight:500}
+
+/* matchup table */
+.match{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.match th{
+  font:500 8px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:#54616f;
+  padding:0 0 6px;text-align:right;font-weight:500;
+}
+.match th:first-child{text-align:left}
+.match th .tip{font-size:7.5px;padding:2px 3px}
+.match td{padding:6px 0;border-top:1px solid var(--line-2);text-align:right;font:500 11px/1 var(--mono);color:var(--dim)}
+.match td:first-child{text-align:left;font-family:var(--ui)}
+.match .mv{display:flex;align-items:center;gap:6px}
+.match .mv .dot{width:3px;height:13px;border-radius:1px;background:var(--t)}
+.match .mv .n{font:500 12px/1 var(--ui)}
+.match .mv .p{font:500 9px/1 var(--mono);color:var(--faint);margin-left:1px}
+.match .x1{color:var(--dim)}
+.match .xh{color:var(--warn)}
+.match .x2{color:var(--live)}
+.match .x0{color:var(--bad)}
+.match .xn{color:#41505e}
+.match .net{width:46px;font-weight:600}
+.match tr{transition:background .1s}
+.match tbody tr:hover{background:#0f141a}
+
+/* odds */
+.odds{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;margin-top:2px}
+.odds .n{font:600 24px/1 var(--mono);letter-spacing:-.03em}
+.odds .n span{font-size:12px;color:var(--faint);letter-spacing:0}
+.odds .meter{height:6px;background:#161b22;border-radius:1px;overflow:hidden;display:flex;gap:2px}
+.odds .meter i{flex:1;background:#161b22}
+.odds .meter i.on{background:var(--accent)}
+.odds .note{font:400 9.5px/1.4 var(--mono);color:var(--faint);text-align:right}
+
+/* misc */
+.note{font:400 10px/1.5 var(--ui);color:var(--faint)}
+.empty-line{font:400 10.5px/1.4 var(--ui);color:#5a6673;font-style:italic}
+.kv{display:flex;justify-content:space-between;gap:10px;font:400 10px/1.6 var(--mono)}
+.kv span:first-child{color:var(--faint)}
+.kv span:last-child{color:var(--dim)}
+.foot-bar{flex:none;border-top:1px solid var(--line);padding:8px 16px;display:flex;gap:12px;font:400 9px/1 var(--mono);color:#4d5a67;letter-spacing:.06em;text-transform:uppercase}
+.foot-bar b{color:var(--dim);font-weight:500}
+
+/* state visibility */
+html:not([data-state="battle"]) .battle-only{display:none!important}
+html[data-state="battle"] .world-only{display:none!important}
+
+/* data tags */
+.costkey{display:none;border-top:1px solid var(--line);padding:12px 16px;background:#080a0d}
+.costkey h2{font:600 8.5px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint);margin-bottom:8px}
+.costkey dl{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:baseline}
+.costkey dt{font:600 8px/1 var(--mono);letter-spacing:.1em;padding:3px 5px;border-radius:2px;text-align:center}
+.costkey dd{font:400 10px/1.45 var(--ui);color:var(--dim)}
+.costkey .n{color:var(--faint);font-family:var(--mono)}
+.tag-now{background:#12405a;color:#9fe2ff}
+.tag-cheap{background:#4a3a12;color:#ffdf9b}
+.tag-port{background:#43204a;color:#f2b8ff}
+html[data-tags] .costkey{display:block}
+html[data-tags] .f{position:relative;outline:1px dashed currentColor;outline-offset:2px;border-radius:1px}
+html[data-tags] .f::after{
+  content:attr(data-c);position:absolute;top:-8px;left:-2px;z-index:9;
+  font:600 7px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;
+  padding:2px;border-radius:1px;background:#000;color:#fff;pointer-events:none;white-space:nowrap;
+}
+html[data-tags] .f[data-c="now"]{outline-color:#5cc8ffaa}
+html[data-tags] .f[data-c="now"]::after{background:#12405a;color:#c6ecff}
+html[data-tags] .f[data-c="cheap"]{outline-color:#f5c451aa}
+html[data-tags] .f[data-c="cheap"]::after{background:#4a3a12;color:#ffe4ad}
+html[data-tags] .f[data-c="port"]{outline-color:#e08cffaa}
+html[data-tags] .f[data-c="port"]::after{background:#43204a;color:#f4c8ff}
+
+@media (max-width:1180px){
+  .win{grid-template-columns:minmax(0,1fr) 400px}
+  .side .art{height:74px}
+  .side .art .spr{width:74px;height:74px}
+}
+@media (max-height:820px){
+  .sec-h{padding:10px 16px 6px}
+  .sec-b{padding-bottom:11px}
+  .side .art{height:58px}
+  .side .art .spr{width:58px;height:58px}
+  .side .nm h3{font-size:17px}
+  .side .bar{height:6px}
+  .odds .n{font-size:20px}
+  .match td{padding:4px 0}
+  .match .note{display:none}
+  .team td{padding:8px 0}
+  .team.tight td{padding:4px 0}
+  .team.tight .sp{display:none}
+  .note{display:none}
+}
+/* short windows: the board keeps the fight, the roster lives in the overworld */
+@media (max-height:820px){
+  html[data-state="battle"] .team-sec{display:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<!--
+  DIRECTION CONTRACT · B
+  THESIS      A battle instrument, read like a competitive battle log: both sides side by side, the
+              type table open, every number exact. It refuses the one-line-per-mon list with a bar.
+  OWN-WORLD   Flat near-black, 1px rules, 2px type-coloured rules, type chips as solid slabs, all
+              figures in mono with tabular numerals. No glow, no rounded cards, no ornament.
+  STORY       Know which move to press and whether the throw is worth it, and read a friend's run at
+              a glance without asking them what happened.
+  FIRST       Screen left on a black stage; a 468px board right: identity, run cap, a roster table,
+              and the room. In battle the board splits into THEM | YOU above a matchup table.
+  FORM        Operate. Structures derived from the run's own instruments; held: the scoreboard /
+              battle log. Seed: no PRODUCT.md, so the roll was not run — three hand-authored
+              directions instead.
+  FINISH      unreviewed and undocumented is unfinished; this build ends with the finish review,
+              the verdict, and DESIGN.md
+-->
+<div class="proto">
+  <a href="index.html">all three</a>
+  <span class="tag">prototype</span>
+  <div class="seg" role="group" aria-label="Game state">
+    <button type="button" data-state-btn="world" aria-pressed="true">Overworld</button>
+    <button type="button" data-state-btn="battle" aria-pressed="false">In battle</button>
+  </div>
+  <button type="button" class="databtn" data-data-btn aria-pressed="false">Data cost</button>
+  <span class="hint">B · <b>The Board</b></span>
+</div>
+
+<main class="win">
+  <section class="stage" aria-label="Game screen">
+    <div class="ds" role="img" aria-label="Game screen placeholder: two stacked 256 by 192 pixel screens">
+      <div class="pane"><b>game</b><span>upper 256×192</span></div>
+      <div class="pane"><span>lower 256×192 · touch</span></div>
+    </div>
+  </section>
+
+  <aside class="panel" aria-label="Battle board">
+    <header class="panel-head">
+      <div class="hrow">
+        <h1>ryu</h1>
+        <span class="room f" data-c="now">room boundless</span>
+        <span class="on f" data-c="now">online</span>
+      </div>
+      <div class="subline">
+        <span class="f" data-c="now">imkaleb21</span>
+        <i class="dotsep"></i>
+        <span class="f" data-c="now">Ruta 19</span>
+        <i class="dotsep"></i>
+                <span class="k f" data-c="now">×2</span>
+        <i class="dotsep"></i>
+        <span class="f" data-c="now">DualSense</span>
+      </div>
+    </header>
+
+    <div class="body">
+
+      <!-- ===================== WORLD ===================== -->
+      <div class="world-only">
+        <section class="sec">
+          <div class="sec-h"><span>Run</span><span class="right">bounds are known, not guessed</span></div>
+          <div class="sec-b">
+            <div class="run">
+              <div class="capbox f" data-c="port">
+                <div class="k">Next level cap</div>
+                <div class="v">Cheren <em>Lv 13</em><span class="sm">sample</span></div>
+              </div>
+              <div class="badgebox">
+                <div class="k">Badges</div>
+                <div class="badges" aria-label="0 of 8 badges">
+                  <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><span class="f" data-c="now">0/8</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-h"><span>Your team</span><span class="right f" data-c="now">3 in party</span></div>
+          <div class="sec-b">
+            <table class="team">
+              <thead>
+                <tr><th></th><th></th><th>Pokémon</th><th>Types</th><th style="text-align:right">Lv</th><th style="text-align:right">HP</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="slot">1</td>
+                  <td><span class="spr" data-n="Bulbasaur"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt=""></span></td>
+                  <td class="who">
+                    <span class="nm"><span class="f" data-c="now">Luke</span><em class="f" data-c="cheap">♂</em></span>
+                    <span class="sp"><span class="f" data-c="now">Bulbasaur</span> <span class="it f" data-c="cheap">Modest</span></span>
+                  </td>
+                  <td><span class="types f" data-c="port"><span class="tip" style="--t:var(--grass)">Grass</span><span class="tip" style="--t:var(--poison)">Poison</span></span></td>
+                  <td class="lvcol f" data-c="now">11</td>
+                  <td class="hpcol">
+                    <div class="hpn f" data-c="now"><b>33</b>/33</div>
+                    <div class="bars"><i style="width:100%"></i></div>
+                  </td>
+                </tr>
+                <tr class="lead-moves">
+                  <td colspan="6">
+                    <div class="mvstrip f" data-c="cheap">
+                      <span class="mvb"><i style="--t:var(--normal)"></i>Tackle</span>
+                      <span class="mvb"><i style="--t:var(--normal)"></i>Growl</span>
+                      <span class="mvb"><i style="--t:var(--grass)"></i>Vine Whip</span>
+                      <span class="mvb"><i style="--t:var(--grass)"></i>Leech Seed</span>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td class="slot">2</td>
+                  <td><span class="spr" data-n="Blipbug"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/824.png" alt=""></span></td>
+                  <td class="who">
+                    <span class="nm"><span class="f" data-c="now">webito</span></span>
+                    <span class="sp"><span class="f" data-c="now">Blipbug</span> <span class="it f" data-c="cheap">—</span></span>
+                  </td>
+                  <td><span class="types f" data-c="port"><span class="tip" style="--t:var(--bug)">Bug</span></span></td>
+                  <td class="lvcol f" data-c="now">7</td>
+                  <td class="hpcol">
+                    <div class="hpn f" data-c="now"><b>22</b>/22</div>
+                    <div class="bars"><i style="width:100%"></i></div>
+                  </td>
+                </tr>
+                <tr>
+                  <td class="slot">3</td>
+                  <td><span class="spr" data-n="Fletchling"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt=""></span></td>
+                  <td class="who">
+                    <span class="nm"><span class="f" data-c="now">paloma</span><em class="f" data-c="cheap">♀</em></span>
+                    <span class="sp"><span class="f" data-c="now">Fletchling</span> <span class="it f" data-c="now">Poké Ball</span></span>
+                  </td>
+                  <td><span class="types f" data-c="port"><span class="tip" style="--t:var(--normal)">Normal</span><span class="tip" style="--t:var(--flying)">Flying</span></span></td>
+                  <td class="lvcol f" data-c="now">7</td>
+                  <td class="hpcol">
+                    <div class="hpn f" data-c="now"><b>23</b>/23</div>
+                    <div class="bars"><i style="width:100%"></i></div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p class="note" style="margin-top:10px">Empty slots are not sent by the core; the party length is whatever the save holds.</p>
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-h"><span>Connection</span><span class="right f" data-c="now">host</span></div>
+          <div class="sec-b">
+            <div class="kv"><span class="f" data-c="now">Room</span><span class="f" data-c="now">boundless</span></div>
+            <div class="kv"><span>Peers</span><span class="f" data-c="now">2 of 3 online</span></div>
+            <div class="kv"><span class="f" data-c="now">Speed</span><span class="f" data-c="now">×2</span></div>
+            <div class="kv"><span class="f" data-c="now">Gamepad</span><span class="f" data-c="now">DualSense</span></div>
+            <div class="kv"><span class="f" data-c="now">Paused</span><span class="f" data-c="now">no</span></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================== BATTLE ===================== -->
+      <div class="battle-only">
+        <section class="sec">
+          <div class="sec-h"><span>Wild encounter · Ruta 19</span><span class="right f" data-c="port">single battle</span></div>
+          <div class="sec-b">
+            <div class="vs">
+              <div class="side foe" style="--t:#c95656">
+                <div class="k"><span class="f" data-c="port">Them</span><span class="tagw f" data-c="port">Wild</span></div>
+                <div class="art"><span class="spr" data-n="Fletchling"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt=""></span></div>
+                <div class="nm"><h3 class="f" data-c="port">Fletchling</h3><em class="f" data-c="cheap">♀</em></div>
+                <div class="sp"><span class="f" data-c="port">Lv 2</span><i class="dotsep"></i><span class="f" data-c="cheap">—</span></div>
+                <div class="types f" data-c="port"><span class="tip" style="--t:var(--normal)">Normal</span><span class="tip" style="--t:var(--flying)">Flying</span></div>
+                <div class="hp">
+                  <div class="hpn"><span>HP</span><span class="f" data-c="port"><b>13</b> / 13</span></div>
+                  <div class="bar"><i style="width:100%"></i></div>
+                </div>
+                <div class="foot"><span>Status <b class="f" data-c="port">—</b></span><span>Moves seen <b class="f" data-c="port">0</b></span></div>
+              </div>
+
+              <div class="side you" style="--t:#5cc8ff">
+                <div class="k"><span class="f" data-c="port">You</span><span>Active</span></div>
+                <div class="art"><span class="spr" data-n="Bulbasaur"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt=""></span></div>
+                <div class="nm"><h3 class="f" data-c="port">Luke</h3><em class="f" data-c="port">Lv 11</em></div>
+                <div class="sp"><span class="f" data-c="now">Bulbasaur</span><i class="dotsep"></i><span class="f" data-c="cheap">Overgrow</span></div>
+                <div class="types f" data-c="port"><span class="tip" style="--t:var(--grass)">Grass</span><span class="tip" style="--t:var(--poison)">Poison</span></div>
+                <div class="hp">
+                  <div class="hpn"><span>HP</span><span class="f" data-c="port"><b>33</b> / 33</span></div>
+                  <div class="bar"><i style="width:100%"></i></div>
+                </div>
+                <div class="foot"><span>Status <b class="f" data-c="port">OK</b></span><span>Slot <b class="f" data-c="port">1</b></span></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-h"><span>Matchup</span><span class="right">their typing × your moves</span></div>
+          <div class="sec-b">
+            <table class="match">
+              <thead>
+                <tr>
+                  <th>Move</th>
+                  <th><span class="tip f" data-c="port" style="--t:var(--normal)">Normal</span></th>
+                  <th><span class="tip f" data-c="port" style="--t:var(--flying)">Flying</span></th>
+                  <th class="net">Net</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="mv" style="--t:var(--normal)"><i class="dot"></i><span class="n f" data-c="cheap">Tackle</span><span class="p f" data-c="cheap">40</span></span></td>
+                  <td class="x1 f" data-c="port">1×</td>
+                  <td class="x1 f" data-c="port">1×</td>
+                  <td class="net x1 f" data-c="port">1×</td>
+                </tr>
+                <tr>
+                  <td><span class="mv" style="--t:var(--normal)"><i class="dot"></i><span class="n f" data-c="cheap">Growl</span><span class="p f" data-c="cheap">—</span></span></td>
+                  <td class="xn f" data-c="port">—</td>
+                  <td class="xn f" data-c="port">—</td>
+                  <td class="net xn f" data-c="port">—</td>
+                </tr>
+                <tr>
+                  <td><span class="mv" style="--t:var(--grass)"><i class="dot"></i><span class="n f" data-c="cheap">Vine Whip</span><span class="p f" data-c="cheap">45</span></span></td>
+                  <td class="x1 f" data-c="port">1×</td>
+                  <td class="xh f" data-c="port">½×</td>
+                  <td class="net xh f" data-c="port">½×</td>
+                </tr>
+                <tr>
+                  <td><span class="mv" style="--t:var(--grass)"><i class="dot"></i><span class="n f" data-c="cheap">Leech Seed</span><span class="p f" data-c="cheap">—</span></span></td>
+                  <td class="xn f" data-c="port">—</td>
+                  <td class="xn f" data-c="port">—</td>
+                  <td class="net xn f" data-c="port">—</td>
+                </tr>
+              </tbody>
+            </table>
+            <p class="note" style="margin-top:9px">Status moves carry no multiplier. A type the hack adds but the chart never covers stays blank, not guessed.</p>
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-h"><span>Catch odds</span><span class="right f" data-c="port">Poké Ball</span></div>
+          <div class="sec-b">
+            <div class="odds">
+              <div class="n f" data-c="port">39<span>%</span></div>
+              <div class="meter" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              <div class="note">before any<br>status bonus</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec team-sec">
+          <div class="sec-h"><span>Your team</span><span class="right">Luke is out</span></div>
+          <div class="sec-b">
+            <table class="team tight">
+              <tbody>
+                <tr>
+                  <td class="slot">1</td>
+                  <td><span class="spr" data-n="Bulbasaur"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/1.png" alt=""></span></td>
+                  <td class="who"><span class="nm"><span>Luke</span></span><span class="sp">Bulbasaur</span></td>
+                  <td class="lvcol">11</td>
+                  <td class="hpcol"><div class="hpn"><b>33</b>/33</div><div class="bars"><i style="width:100%"></i></div></td>
+                </tr>
+                <tr>
+                  <td class="slot">2</td>
+                  <td><span class="spr" data-n="Blipbug"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/824.png" alt=""></span></td>
+                  <td class="who"><span class="nm"><span>webito</span></span><span class="sp">Blipbug</span></td>
+                  <td class="lvcol">7</td>
+                  <td class="hpcol"><div class="hpn"><b>22</b>/22</div><div class="bars"><i style="width:100%"></i></div></td>
+                </tr>
+                <tr>
+                  <td class="slot">3</td>
+                  <td><span class="spr" data-n="Fletchling"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/661.png" alt=""></span></td>
+                  <td class="who"><span class="nm"><span>paloma</span></span><span class="sp">Fletchling</span></td>
+                  <td class="lvcol">7</td>
+                  <td class="hpcol"><div class="hpn"><b>23</b>/23</div><div class="bars"><i style="width:100%"></i></div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================== ROOM (both states) ===================== -->
+      <section class="sec" style="border-bottom:0">
+        <div class="sec-h"><span>The room</span><span class="right f" data-c="now">2 of 3 online</span></div>
+        <div class="sec-b">
+          <div class="fr-row on">
+            <span class="dot"></span>
+            <span class="nm f" data-c="now">nando</span>
+            <span class="bd"><i class="tip" style="--t:#2f4a5e">1 badge</i></span>
+            <span class="pl f" data-c="now">Pueblo Ocre</span>
+            <span class="fr-party">
+              <span class="fr-m">
+                <span class="spr" data-n="Tepig"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/498.png" alt="Tepig"></span>
+                <span class="n f" data-c="now">Tepig</span>
+                <span class="l f" data-c="now">12</span>
+                <span class="hp f" data-c="now"><b>31</b>/34</span>
+                <span class="b"><i style="width:91%"></i></span>
+              </span>
+              <span class="fr-m dead">
+                <span class="spr" data-n="Patrat"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/504.png" alt="Patrat"></span>
+                <span class="n f" data-c="now">Patrat</span>
+                <span class="l f" data-c="now">5</span>
+                <span class="hp f" data-c="now"><b>0</b>/21</span>
+                <span class="b dead"><i style="width:0%"></i></span>
+              </span>
+            </span>
+          </div>
+
+          <div class="fr-row">
+            <span class="dot"></span>
+            <span class="nm f" data-c="now">willow</span>
+            <span class="bd"><i class="tip" style="--t:#2f4a5e">1 badge</i></span>
+            <span class="pl f" data-c="now">Ciudad Virbank</span>
+            <span class="fr-party">
+              <span class="fr-m">
+                <span class="spr" data-n="Snivy"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/495.png" alt="Snivy"></span>
+                <span class="n f" data-c="now">Snivy <span class="st f" data-c="cheap">PSN</span></span>
+                <span class="l f" data-c="now">14</span>
+                <span class="hp f" data-c="now"><b>27</b>/38</span>
+                <span class="b mid"><i style="width:71%"></i></span>
+              </span>
+              <span class="fr-m">
+                <span class="spr" data-n="Pidove"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-vii/icons/519.png" alt="Pidove"></span>
+                <span class="n f" data-c="now">Pidove</span>
+                <span class="l f" data-c="now">9</span>
+                <span class="hp f" data-c="now"><b>24</b>/26</span>
+                <span class="b"><i style="width:92%"></i></span>
+              </span>
+            </span>
+          </div>
+      </section>
+
+      <section class="costkey">
+        <h2>Data cost</h2>
+        <dl>
+          <dt class="tag-now">NOW</dt><dd>Sent by the core: species id and name, nickname, level, HP, item, egg, dead, key, place, badges, battle flag, online, room, paused, speed, gamepad. Sprites fetch by dex id. <b class="n" data-count="now"></b></dd>
+          <dt class="tag-cheap">CHEAP</dt><dd>Decoded, not sent: gender, shiny, status, nature, ability, move name/type/power, met data. <b class="n" data-count="cheap"></b></dd>
+          <dt class="tag-port">PORT</dt><dd>Needs a ROM port: types on both sides, the chart, foe level/HP, wild vs trainer, catch odds, the run cap. <b class="n" data-count="port"></b></dd>
+        </dl>
+      </section>
+    </div>
+
+    <div class="foot-bar">
+      <span>Arrows <b>move</b></span><span>X <b>A</b></span><span>Z <b>B</b></span><span>Enter <b>start</b></span>
+      <span style="margin-left:auto">v0.1</span>
+    </div>
+  </aside>
+</main>
+
+<script>
+const q = new URLSearchParams(location.search);
+const hash = location.hash.replace('#','');
+let state = (q.get('s') || hash).includes('battle') ? 'battle' : 'world';
+let tags  = q.get('d') === '1' || hash.includes('data');
+const root = document.documentElement;
+function apply(){
+  root.dataset.state = state;
+  root.toggleAttribute('data-tags', tags);
+  document.querySelectorAll('[data-state-btn]').forEach(b =>
+    b.setAttribute('aria-pressed', String(b.dataset.stateBtn === state)));
+  document.querySelector('[data-data-btn]').setAttribute('aria-pressed', String(tags));
+  const u = new URL(location.href);
+  u.searchParams.set('s', state);
+  if (tags) u.searchParams.set('d','1'); else u.searchParams.delete('d');
+  u.hash = '';
+  history.replaceState(null,'',u);
+}
+document.querySelectorAll('[data-state-btn]').forEach(b =>
+  b.addEventListener('click', () => { state = b.dataset.stateBtn; apply(); }));
+document.querySelector('[data-data-btn]').addEventListener('click', () => { tags = !tags; apply(); });
+apply();
+
+function guard(img){
+  const host = img.closest('.spr');
+  const miss = () => {
+    host.classList.add('miss');
+    if (!host.querySelector('b')){
+      const b = document.createElement('b');
+      b.textContent = (host.dataset.n || '??').slice(0,2).toUpperCase();
+      host.append(b);
+    }
+    img.remove();
+  };
+  img.addEventListener('error', miss, { once:true });
+  if (img.complete && img.naturalWidth === 0) miss();
+}
+document.querySelectorAll('.spr img').forEach(guard);
+
+document.querySelectorAll('[data-count]').forEach(el => {
+  el.textContent = document.querySelectorAll(`.f[data-c="${el.dataset.count}"]`).length + ' fields';
+});
+</script>
+</body>
+</html>

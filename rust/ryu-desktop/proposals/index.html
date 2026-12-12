@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ryu · three directions for the companion panel</title>
+<style>
+:root{
+  --ground:#0d141c;
+  --ground-2:#1b2a3a;
+  --surface:#131e28;
+  --sunk:#0e1720;
+  --line:#24384a;
+  --line-2:#1b2a37;
+  --ink:#e8f1f8;
+  --dim:#9db2c4;
+  --faint:#829aad;
+  --accent:#5cc8ff;
+  --live:#3ddc97;
+  --gold:#d9b26a;
+  --ui:"Fira Sans",ui-sans-serif,system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100%;
+  background:
+    radial-gradient(1100px 560px at 50% -12%, var(--ground-2), transparent 70%), var(--ground);
+  color:var(--ink);font:400 14px/1.55 var(--ui);-webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1120px;margin:0 auto;padding:46px 28px 44px}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+
+header.top{display:flex;align-items:flex-start;gap:18px;padding-bottom:20px;border-bottom:1px solid var(--line)}
+.top h1{font:600 28px/1.15 var(--ui);letter-spacing:-.025em;max-width:24ch}
+.top h1 span{color:var(--accent)}
+.top p{color:var(--dim);font-size:13px;max-width:58ch;margin-top:9px}
+.top .meta{margin-left:auto;text-align:right;font:400 10.5px/1.9 var(--mono);color:var(--faint);white-space:nowrap}
+.top .meta b{color:var(--dim);font-weight:500}
+
+.intro{
+  display:grid;grid-template-columns:1fr 1fr;gap:26px;padding:20px 0 2px;
+}
+.intro p{color:var(--dim);font-size:14px}
+.intro p b{color:var(--ink);font-weight:500}
+.intro .k{font:600 9px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint);display:block;margin-bottom:8px}
+
+.card{
+  display:grid;grid-template-columns:180px minmax(0,1fr) 130px;gap:24px;align-items:center;
+  padding:19px 0;border-top:1px solid var(--line-2);text-decoration:none;
+  transition:background .16s;
+}
+.card:first-of-type{border-top:1px solid var(--line)}
+.card:hover{background:#ffffff05}
+.card:hover .go{color:var(--accent)}
+.card:hover .sch{border-color:#35526a}
+
+.sch{position:relative;height:92px;border:1px solid var(--line);border-radius:4px;background:var(--sunk);overflow:hidden}
+.sch .scr{position:absolute;background:#05080b;border:1px solid #23343f;border-radius:2px}
+.sch .blk{position:absolute;background:#182633;border:1px solid #27404f;border-radius:2px}
+.sch .blk.hi{background:#1d3242;border-color:#35566b}
+.sch .row{position:absolute;height:3px;background:#2c4457;border-radius:2px}
+.sch.a .scr{left:50%;top:8px;margin-left:-27px;width:54px;height:76px}
+.sch.a .blk{left:0;right:0;bottom:0;height:26px;border-radius:0;border-width:1px 0 0}
+.sch.a .row{left:62px;right:62px;bottom:15px}
+
+.sch.b .scr{left:12px;top:8px;width:84px;height:76px}
+.sch.b .blk{right:0;top:0;bottom:0;width:78px;border-radius:0;border-width:0 0 0 1px}
+.sch.b .blk.hi{left:auto;width:36px;top:26px;height:30px;border:1px solid #35566b;border-radius:2px;right:42px}
+.sch.b .row{right:34px;width:46px;top:70px}
+.sch.b .row.two{top:78px;width:30px}
+
+.sch.c .scr{left:14px;top:8px;width:82px;height:76px}
+.sch.c .blk{right:8px;width:68px;height:26px;border-radius:3px}
+.sch.c .blk:nth-of-type(1){top:8px}
+.sch.c .blk.hi{top:37px;height:30px}
+.sch.c .row{right:16px;width:52px;bottom:16px}
+
+.txt h2{font:600 20px/1.15 var(--ui);letter-spacing:-.012em;display:flex;align-items:baseline;gap:10px}
+.txt h2 em{font:600 10px/1 var(--mono);font-style:normal;letter-spacing:.16em;color:var(--accent);border:1px solid #2c4a5e;border-radius:3px;padding:3px 5px;top:-2px;position:relative}
+.txt .pitch{color:var(--dim);font-size:13.5px;margin-top:6px;max-width:60ch}
+.txt .facts{display:flex;gap:18px;margin-top:10px;flex-wrap:wrap}
+.txt .facts span{font:400 10.5px/1 var(--mono);color:#5d7183}
+.txt .facts b{color:#c3d4e1;font-weight:500}
+
+.go{font:500 11px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);text-align:right}
+.cost{display:flex;flex-direction:column;gap:5px;margin-top:10px}
+.cost span{display:flex;justify-content:space-between;font:400 9.5px/1 var(--mono);color:var(--faint)}
+.cost b{color:var(--dim);font-weight:500}
+.cost .bar{height:3px;background:#1a2836;border-radius:2px;overflow:hidden;display:flex;gap:1px}
+.cost .bar i{height:100%}
+
+footer.foot{margin-top:26px;padding-top:18px;border-top:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:26px}
+footer.foot p{font-size:11px;color:var(--faint);line-height:1.8}
+footer.foot b{color:var(--dim);font-weight:500}
+.legend{display:grid;grid-template-columns:auto 1fr;gap:7px 12px;align-items:baseline}
+.legend dt{font:600 8.5px/1 var(--mono);letter-spacing:.1em;padding:4px 6px;border-radius:2px;text-align:center}
+.legend dd{font-size:12px;color:var(--dim);margin:0}
+.now{background:#12405a;color:#9fe2ff}
+.cheap{background:#4a3a12;color:#ffdf9b}
+.port{background:#43204a;color:#f2b8ff}
+@media (max-width:860px){
+  .card{grid-template-columns:1fr;gap:16px}
+  .sch{display:none}
+  .go{text-align:left}
+  .intro,footer.foot{grid-template-columns:1fr}
+  .top{flex-wrap:wrap}
+  .top .meta{margin-left:0;text-align:left}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div>
+      <h1>Three ways to put the run <span>beside the game</span></h1>
+      <p>Same save, same data, same window. What changes is where the information lives, how dense
+         it gets, and what it feels like to look at it between turns.</p>
+    </div>
+    <div class="meta">
+      <b>sample save</b><br>
+      imkaleb21 · Ruta 19<br>
+      0 badges · 3 in party<br>
+      <b>Boundless Black 2</b>
+    </div>
+  </header>
+
+  <div class="intro">
+    <div>
+      <span class="k">The problem</span>
+      <p>Today the panel is a narrow column of text rows: a name, a species, a level, a thin bar. In
+         battle it says nothing at all, and no Pokémon has a face. The type table souldew showed is
+         gone, the foe's HP is missing, and there is no way to tell a Pokémon from another at a
+         glance.</p>
+    </div>
+    <div>
+      <span class="k">What all three keep</span>
+      <p><b>Sprites by National Dex id</b>, fetched at runtime, never bundled, with an initials chip
+         when an image or the network is missing. <b>Honest unknowns</b>: no PP, no stat stages, no
+         weather, no EXP — those read as a dash, never as a guess. <b>One data-cost switch</b> that
+         outlines every field with what it costs to show it.</p>
+    </div>
+  </div>
+
+  <a class="card" href="a.html">
+    <div class="sch a" aria-hidden="true">
+      <span class="scr"></span><span class="row"></span><span class="blk hi"></span>
+    </div>
+    <div class="txt">
+      <h2><em>A</em> The Strip</h2>
+      <p class="pitch">The game keeps the whole window; an instrument strip docked under it carries
+         the run, the party and the room. A glance down costs nothing, so the battle information is
+         always in the same place your eyes already are.</p>
+      <div class="facts">
+        <span>layout <b>full-width bottom strip</b></span>
+        <span>battle <b>horizontal duel row</b></span>
+        <span>tone <b>instrument panel</b></span>
+      </div>
+      <div class="cost">
+        <span>data cost <b>56 tagged fields</b></span>
+        <span class="bar"><i style="width:48%;background:#5cc8ff"></i><i style="width:21%;background:#f5c451"></i><i style="width:31%;background:#e08cff"></i></span>
+        <span>now 27 · cheap 12 · port 17</span>
+      </div>
+    </div>
+    <div class="go">open A →</div>
+  </a>
+
+  <a class="card" href="b.html">
+    <div class="sch b" aria-hidden="true">
+      <span class="scr"></span><span class="blk"></span><span class="blk hi"></span>
+      <span class="row"></span><span class="row two"></span>
+    </div>
+    <div class="txt">
+      <h2><em>B</em> The Board</h2>
+      <p class="pitch">A competitive battle log: the two sides side by side, the type table open,
+         every figure exact. In battle it answers the only question that matters — which move is
+         worth pressing, and whether to throw.</p>
+      <div class="facts">
+        <span>layout <b>468px right board</b></span>
+        <span>battle <b>two columns + matchup table</b></span>
+        <span>tone <b>technical, dense</b></span>
+      </div>
+      <div class="cost">
+        <span>data cost <b>102 tagged fields</b></span>
+        <span class="bar"><i style="width:48%;background:#5cc8ff"></i><i style="width:17%;background:#f5c451"></i><i style="width:35%;background:#e08cff"></i></span>
+        <span>now 49 · cheap 17 · port 36</span>
+      </div>
+    </div>
+    <div class="go">open B →</div>
+  </a>
+
+  <a class="card" href="c.html">
+    <div class="sch c" aria-hidden="true">
+      <span class="scr"></span><span class="blk"></span><span class="blk hi"></span><span class="blk"></span>
+      <span class="row"></span>
+    </div>
+    <div class="txt">
+      <h2><em>C</em> The Binder</h2>
+      <p class="pitch">The run as something you keep: every Pokémon is a card in a sleeve, friends get
+         their own page, and a battle opens as a spread. Bigger sprites, warmer colour, more of a
+         collection than a readout.</p>
+      <div class="facts">
+        <span>layout <b>404px right binder</b></span>
+        <span>battle <b>stacked spread + move cards</b></span>
+        <span>tone <b>collector's page</b></span>
+      </div>
+      <div class="cost">
+        <span>data cost <b>69 tagged fields</b></span>
+        <span class="bar"><i style="width:51%;background:#5cc8ff"></i><i style="width:23%;background:#f5c451"></i><i style="width:26%;background:#e08cff"></i></span>
+        <span>now 35 · cheap 16 · port 18</span>
+      </div>
+    </div>
+    <div class="go">open C →</div>
+  </a>
+
+  <footer class="foot">
+    <div class="legend">
+      <dt class="now">NOW</dt><dd>Already sent by the core today: species, nickname, level, HP, item,
+        dead, place, badges, online, room, speed, pad.</dd>
+      <dt class="cheap">CHEAP</dt><dd>Decoded in the save, not yet sent: gender, shiny, status, nature,
+        ability, moves with type and power.</dd>
+      <dt class="port">PORT</dt><dd>Needs a port from the ROM: types on both sides, the chart,
+        foe level and HP, wild vs trainer, catch odds, the next cap.</dd>
+    </div>
+    <div>
+      <p><b>How to look at these.</b> Each page opens on the overworld; the switch at the top left
+         flips it to a battle, and <b>Data cost</b> outlines every field with its tag. Nothing here is
+         wired to the core — the canvas is a 2:3 placeholder for the two DS screens, and every number
+         is the sample save or marked <em>sample</em>.</p>
+      <p style="margin-top:10px">The three differ on purpose: A gives the screen its full height at
+         the cost of a strip, B gives the most information per pixel, C gives the most presence per
+         Pokémon. Pick a direction, not a detail — details are cheap once the shape is right.</p>
+    </div>
+  </footer>
+
+</div>
+</body>
+</html>
