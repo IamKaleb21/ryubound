@@ -23,6 +23,12 @@ function tables(name: string, value: unknown): void {
   if (sp5 === undefined || sp5 === null) return;
   if (!isObject(sp5)) throw new TypeError(`${name}: tables.sp5 must be an object or null`);
   if (!Array.isArray(sp5.map)) throw new TypeError(`${name}: tables.sp5.map must be an array`);
+  for (let i = 0; i < sp5.map.length; i++) {
+    const v = sp5.map[i];
+    if (v !== null && !Number.isInteger(v)) {
+      throw new TypeError(`${name}: tables.sp5.map entries must be integers or null`);
+    }
+  }
   if (typeof sp5.max !== 'number') throw new TypeError(`${name}: tables.sp5.max must be a number`);
   if (sp5.fake !== undefined && sp5.fake !== null && !isObject(sp5.fake)) {
     throw new TypeError(`${name}: tables.sp5.fake must be an object or null`);
@@ -60,7 +66,25 @@ export function ownedCopy5(ramHex: string, tbls: unknown): void {
 
 export function playerParty5(party: unknown, opts: unknown): void {
   if (!Array.isArray(party)) throw new TypeError('playerParty5: party must be an array');
+  for (const m of party) {
+    if (!isObject(m)) throw new TypeError('playerParty5: party members must be objects');
+  }
   if (!isObject(opts)) throw new TypeError('playerParty5: opts must be an object');
+}
+
+export function keyClones(party: unknown, prev: unknown): void {
+  if (!Array.isArray(party)) throw new TypeError('keyClones: party must be an array');
+  for (const m of party) {
+    if (!isObject(m)) throw new TypeError('keyClones: party members must be objects');
+  }
+  if (prev === null || prev === undefined) return;
+  if (!isObject(prev)) throw new TypeError('keyClones: state must be an object or null');
+  if (prev.clones !== null && prev.clones !== undefined && !isObject(prev.clones)) {
+    throw new TypeError('keyClones: state.clones must be an object or null');
+  }
+  if (prev.clonesPending !== null && prev.clonesPending !== undefined && !isObject(prev.clonesPending)) {
+    throw new TypeError('keyClones: state.clonesPending must be an object or null');
+  }
 }
 
 export function confirmFaints(party: unknown, prev: unknown, held: unknown): void {

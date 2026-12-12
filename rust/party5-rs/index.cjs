@@ -65,6 +65,7 @@ const fromUnits = (units) => {
 module.exports = { ...native }
 const specs = {
   parseMon5: [[0, 1], 'json', false],
+  keyClones: [[1, 1], 'json', false],
   readParty5: [[0, 1], 'json', false],
   scanParty5: [[0, 1, 0], 'raw', false],
   ownedCopy5: [[0, 1], 'json', false],
@@ -580,6 +581,586 @@ module.exports.parseMon5 = { ["parseMon5"]: function (a0, a1) {
     throw jsError(e)
   }
 } }["parseMon5"]
+}
+
+// `keyClones`: binary wire; the JSON version handles inputs of other shapes.
+{
+const json = module.exports.keyClones
+const call = native.keyClonesWire
+const encode = (a0, a1) => {
+at = 0
+if (!Array.isArray(a0)) return false
+wU8(1)
+wU32(a0.length)
+for (let i0 = 0; i0 < a0.length; i0++) {
+const v0 = a0[i0]
+if (v0 === null || typeof v0 !== 'object' || Array.isArray(v0) || (Object.getPrototypeOf(v0) !== Object.prototype && Object.getPrototypeOf(v0) !== null)) return false
+{
+const at1 = at
+wU8(0)
+let n1 = 0, r1 = 0
+for (const k1 in v0) {
+switch (k1) {
+case "key": {
+wU8(0)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'string') return false
+wStr(f1)
+break
+}
+case "pid": {
+wU8(1)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "species": {
+wU8(2)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "nickname": {
+wU8(3)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'string') return false
+wStr(f1)
+break
+}
+case "isEgg": {
+wU8(4)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'boolean') return false
+wU8(f1 ? 1 : 0)
+break
+}
+case "item": {
+wU8(5)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "itemOwn": {
+wU8(6)
+const f1 = v0[k1]
+if (f1 === undefined) {
+wU8(0)
+} else if (f1 === null) {
+return false
+wU8(2)
+} else {
+wU8(1)
+if (typeof f1 !== 'boolean') return false
+wU8(f1 ? 1 : 0)
+}
+break
+}
+case "itemName": {
+wU8(7)
+const f1 = v0[k1]
+if (f1 === undefined) {
+wU8(0)
+} else if (f1 === null) {
+return false
+wU8(2)
+} else {
+wU8(1)
+if (typeof f1 !== 'string') return false
+wStr(f1)
+}
+break
+}
+case "moves": {
+wU8(8)
+r1++
+const f1 = v0[k1]
+if (!Array.isArray(f1)) return false
+wU8(1)
+wU32(f1.length)
+for (let i2 = 0; i2 < f1.length; i2++) {
+const v2 = f1[i2]
+if (typeof v2 !== 'number') return false
+wF64(v2)
+}
+break
+}
+case "metLocation": {
+wU8(9)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "eggLocation": {
+wU8(10)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "metLevel": {
+wU8(11)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "gender": {
+wU8(12)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'string') return false
+wStr(f1)
+break
+}
+case "shiny": {
+wU8(13)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'boolean') return false
+wU8(f1 ? 1 : 0)
+break
+}
+case "status": {
+wU8(14)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "level": {
+wU8(15)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "hp": {
+wU8(16)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "maxHp": {
+wU8(17)
+r1++
+const f1 = v0[k1]
+if (typeof f1 !== 'number') return false
+wF64(f1)
+break
+}
+case "form": {
+wU8(18)
+const f1 = v0[k1]
+if (f1 === undefined) {
+wU8(0)
+} else if (f1 === null) {
+return false
+wU8(2)
+} else {
+wU8(1)
+if (typeof f1 !== 'number') return false
+wF64(f1)
+}
+break
+}
+case "summary": {
+wU8(19)
+r1++
+const f1 = v0[k1]
+if (f1 === null || typeof f1 !== 'object' || Array.isArray(f1) || (Object.getPrototypeOf(f1) !== Object.prototype && Object.getPrototypeOf(f1) !== null)) return false
+{
+const at2 = at
+wU8(0)
+let n2 = 0, r2 = 0
+for (const k2 in f1) {
+switch (k2) {
+case "nature": {
+wU8(0)
+const f2 = f1[k2]
+if (f2 === undefined) {
+wU8(0)
+} else if (f2 === null) {
+return false
+wU8(2)
+} else {
+wU8(1)
+if (typeof f2 !== 'number') return false
+wF64(f2)
+}
+break
+}
+case "ivs": {
+wU8(1)
+r2++
+const f2 = f1[k2]
+if (!Array.isArray(f2)) return false
+wU8(1)
+wU32(f2.length)
+for (let i3 = 0; i3 < f2.length; i3++) {
+const v3 = f2[i3]
+if (typeof v3 !== 'number') return false
+wF64(v3)
+}
+break
+}
+case "evs": {
+wU8(2)
+r2++
+const f2 = f1[k2]
+if (!Array.isArray(f2)) return false
+wU8(1)
+wU32(f2.length)
+for (let i3 = 0; i3 < f2.length; i3++) {
+const v3 = f2[i3]
+if (typeof v3 !== 'number') return false
+wF64(v3)
+}
+break
+}
+case "ability": {
+wU8(3)
+const f2 = f1[k2]
+if (f2 === undefined) {
+wU8(0)
+} else if (f2 === null) {
+return false
+wU8(2)
+} else {
+wU8(1)
+if (typeof f2 !== 'number') return false
+wF64(f2)
+}
+break
+}
+default: return false
+}
+if (++n2 > 255) return false
+}
+if (r2 !== 2) return false
+iv.setUint8(at2, n2)
+}
+break
+}
+default: return false
+}
+if (++n1 > 255) return false
+}
+if (r1 !== 17) return false
+iv.setUint8(at1, n1)
+}
+}
+if (!wDyn(a1)) return false
+return true
+}
+const decode = () => {
+let t
+{
+const o0 = {}
+const n0 = rU8()
+for (let j0 = 0; j0 < n0; j0++) {
+switch (rU8()) {
+case 0: {
+let v0
+{
+const g1 = rU8()
+if (g1 === 0) v0 = undefined
+else if (g1 === 2) v0 = null
+else {
+if (rU8() === 0) v0 = null
+else {
+const n2 = rU32()
+const a2 = new Array(n2)
+for (let i2 = 0; i2 < n2; i2++) {
+let v2
+{
+const o3 = {}
+const n3 = rU8()
+for (let j3 = 0; j3 < n3; j3++) {
+switch (rU8()) {
+case 0: {
+let v3
+v3 = rStr()
+o3["key"] = v3
+break
+}
+case 1: {
+let v3
+v3 = rF64()
+o3["pid"] = v3
+break
+}
+case 2: {
+let v3
+v3 = rF64()
+o3["species"] = v3
+break
+}
+case 3: {
+let v3
+v3 = rStr()
+o3["nickname"] = v3
+break
+}
+case 4: {
+let v3
+v3 = rU8() === 1
+o3["isEgg"] = v3
+break
+}
+case 5: {
+let v3
+v3 = rF64()
+o3["item"] = v3
+break
+}
+case 6: {
+let v3
+{
+const g4 = rU8()
+if (g4 === 0) v3 = undefined
+else if (g4 === 2) v3 = null
+else {
+v3 = rU8() === 1
+}
+}
+o3["itemOwn"] = v3
+break
+}
+case 7: {
+let v3
+{
+const g4 = rU8()
+if (g4 === 0) v3 = undefined
+else if (g4 === 2) v3 = null
+else {
+v3 = rStr()
+}
+}
+o3["itemName"] = v3
+break
+}
+case 8: {
+let v3
+if (rU8() === 0) v3 = null
+else {
+const n4 = rU32()
+const a4 = new Array(n4)
+for (let i4 = 0; i4 < n4; i4++) {
+let v4
+v4 = rDyn()
+a4[i4] = v4
+}
+v3 = a4
+}
+o3["moves"] = v3
+break
+}
+case 9: {
+let v3
+v3 = rF64()
+o3["metLocation"] = v3
+break
+}
+case 10: {
+let v3
+v3 = rF64()
+o3["eggLocation"] = v3
+break
+}
+case 11: {
+let v3
+v3 = rF64()
+o3["metLevel"] = v3
+break
+}
+case 12: {
+let v3
+v3 = rStr()
+o3["gender"] = v3
+break
+}
+case 13: {
+let v3
+v3 = rU8() === 1
+o3["shiny"] = v3
+break
+}
+case 14: {
+let v3
+v3 = rF64()
+o3["status"] = v3
+break
+}
+case 15: {
+let v3
+v3 = rF64()
+o3["level"] = v3
+break
+}
+case 16: {
+let v3
+v3 = rF64()
+o3["hp"] = v3
+break
+}
+case 17: {
+let v3
+v3 = rF64()
+o3["maxHp"] = v3
+break
+}
+case 18: {
+let v3
+{
+const g4 = rU8()
+if (g4 === 0) v3 = undefined
+else if (g4 === 2) v3 = null
+else {
+v3 = rF64()
+}
+}
+o3["form"] = v3
+break
+}
+case 19: {
+let v3
+v3 = rDyn()
+o3["summary"] = v3
+break
+}
+default: {
+const k3 = rStr()
+put(o3, k3, rDyn())
+}
+}
+}
+v2 = o3
+}
+a2[i2] = v2
+}
+v0 = a2
+}
+}
+}
+o0["party"] = v0
+break
+}
+case 1: {
+let v0
+if (rU8() === 0) v0 = null
+else {
+const n1 = rU32()
+const o1 = {}
+for (let i1 = 0; i1 < n1; i1++) {
+const k1 = rStr()
+let v1
+if (rU8() === 0) v1 = null
+else {
+const n2 = rU32()
+const a2 = new Array(n2)
+for (let i2 = 0; i2 < n2; i2++) {
+let v2
+{
+const o3 = {}
+const n3 = rU8()
+for (let j3 = 0; j3 < n3; j3++) {
+switch (rU8()) {
+case 0: {
+let v3
+v3 = rDyn()
+o3["key"] = v3
+break
+}
+case 1: {
+let v3
+v3 = rDyn()
+o3["at"] = v3
+break
+}
+case 2: {
+let v3
+v3 = rDyn()
+o3["fp"] = v3
+break
+}
+default: {
+const k3 = rStr()
+put(o3, k3, rDyn())
+}
+}
+}
+v2 = o3
+}
+a2[i2] = v2
+}
+v1 = a2
+}
+put(o1, k1, v1)
+}
+v0 = o1
+}
+o0["clones"] = v0
+break
+}
+case 2: {
+let v0
+if (rU8() === 0) v0 = null
+else {
+const n1 = rU32()
+const o1 = {}
+for (let i1 = 0; i1 < n1; i1++) {
+const k1 = rStr()
+let v1
+v1 = rF64()
+put(o1, k1, v1)
+}
+v0 = o1
+}
+o0["clonesPending"] = v0
+break
+}
+default: {
+const k0 = rStr()
+put(o0, k0, rDyn())
+}
+}
+}
+t = o0
+}
+return t
+}
+module.exports.keyClones = { ["keyClones"]: function (a0, a1) {
+  try {
+    if (arguments.length <= 2 && !busy) {
+      busy = true
+      try {
+        if (encode(a0, a1) && wireCall(call)) return decode()
+      } finally {
+        busy = false
+      }
+    }
+    return json(...arguments)
+  } catch (e) {
+    throw jsError(e)
+  }
+} }["keyClones"]
 }
 
 // `readParty5`: binary wire; the JSON version handles inputs of other shapes.
@@ -1910,6 +2491,7 @@ const adapterChecks = require(require('node:path').join(__dirname, "../..", "rus
 const checked = {
   "gen5Status": false,
   "parseMon5": false,
+  "keyClones": false,
   "readParty5": false,
   "scanParty5": false,
   "ownedCopy5": false,

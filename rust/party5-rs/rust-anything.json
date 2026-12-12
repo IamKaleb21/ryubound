@@ -27,7 +27,7 @@
     {
       "name": "parseMon5",
       "file": "rust/adapter/party5.ts",
-      "line": 189,
+      "line": 227,
       "params": [
         {
           "name": "hex",
@@ -51,7 +51,7 @@
     {
       "name": "readParty5",
       "file": "rust/adapter/party5.ts",
-      "line": 211,
+      "line": 249,
       "params": [
         {
           "name": "ramHex",
@@ -75,7 +75,7 @@
     {
       "name": "scanParty5",
       "file": "rust/adapter/party5.ts",
-      "line": 217,
+      "line": 255,
       "params": [
         {
           "name": "ramHex",
@@ -105,7 +105,7 @@
     {
       "name": "ownedCopy5",
       "file": "rust/adapter/party5.ts",
-      "line": 234,
+      "line": 272,
       "params": [
         {
           "name": "ramHex",
@@ -127,9 +127,33 @@
       "uses_instanceof": false
     },
     {
+      "name": "keyClones",
+      "file": "rust/adapter/party5.ts",
+      "line": 308,
+      "params": [
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "CloneState | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "CloneResult",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
       "name": "playerParty5",
       "file": "rust/adapter/party5.ts",
-      "line": 255,
+      "line": 293,
       "params": [
         {
           "name": "party",
@@ -153,7 +177,7 @@
     {
       "name": "confirmFaints",
       "file": "rust/adapter/party5.ts",
-      "line": 268,
+      "line": 322,
       "params": [
         {
           "name": "party",

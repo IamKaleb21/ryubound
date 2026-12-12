@@ -22,9 +22,9 @@ const w32 = (b, o, v) => {
   b[o] = v & 0xff; b[o + 1] = (v >>> 8) & 0xff; b[o + 2] = (v >>> 16) & 0xff; b[o + 3] = v >>> 24;
 };
 
-// A decrypted Gen 5 party struct.
+// A decrypted Gen 5 party struct (`size` 136 for a stored/boxed one, 220 for a party one).
 function makePlain(o = {}) {
-  const b = new Uint8Array(220);
+  const b = new Uint8Array(o.size ?? 220);
   w32(b, 0, o.pid ?? rnd());
   w16(b, 8, o.num ?? 1 + (rnd() % 649));
   w16(b, 10, o.item ?? (rnd() % 4 ? 0 : 1 + (rnd() % 100)));
@@ -114,6 +114,15 @@ for (let i = 0; i < N; i++) {
     form: i % 3 === 2 ? 1 + (i % 6) : 0,
   });
   emit('parseMon5', [hex(mon), tables]);
+}
+
+// parseMon5: a real boxed (136-byte) and a full (236-byte) party struct: the battle-stats fields
+// past a boxed struct's end read as JS `undefined`/0 (level `undefined`, hp/maxHp 0, status 0).
+for (const size of [136, 236]) {
+  for (let i = 0; i < 4; i++) {
+    const plain = makePlain({ size, pid: 0x2a000000 + i * 13 + size, num: [25, 1, 650, 26][i], item: i, tid: 7, sid: 9 });
+    emit('parseMon5', [hex(encryptPK4(plain)), i === 2 ? HACK : null]);
+  }
 }
 
 // readParty5: whole PartyCore windows, duplicates, truncation and bad counts.
@@ -209,3 +218,78 @@ for (let i = 0; i < 8; i++) {
   const party = [monObj({ key, hp: i % 2 ? 0 : 4, maxHp: 40 })];
   emit('confirmFaints', [party, { hp: { [key]: [0, 4, 40][i % 3] }, zero: i % 3 === 2 ? [key] : [] }, i % 2 === 0]);
 }
+
+// keyClones: a cloning glitch is two Pokémon for good; a swap in the party menu looks the same for a
+// poll. Each call gets the state the poll before it leaves behind.
+const cloneBase = {
+  key: '0000002a-1-2', pid: 42, species: 25, metLocation: 10, metLevel: 5, eggLocation: 0,
+  isEgg: false, gender: 'M', shiny: false, ivs: [11, 12, 13, 14, 15, 16], nature: 3,
+  hp: 10, maxHp: 20, level: 8, status: 0, item: 0, moves: [1, 2, 3], nickname: 'A',
+};
+const cloneOf = (o = {}) => monObj({
+  key: cloneBase.key, pid: cloneBase.pid, species: o.species ?? cloneBase.species,
+  metLocation: cloneBase.metLocation, metLevel: cloneBase.metLevel, eggLocation: cloneBase.eggLocation,
+  isEgg: cloneBase.isEgg, gender: cloneBase.gender, shiny: cloneBase.shiny,
+  ivs: cloneBase.ivs, nature: cloneBase.nature, hp: o.hp ?? cloneBase.hp,
+  maxHp: o.maxHp ?? cloneBase.maxHp, level: o.level ?? cloneBase.level, status: o.status ?? cloneBase.status,
+  item: o.item ?? cloneBase.item, moves: o.moves ?? cloneBase.moves, nickname: o.nickname ?? cloneBase.nickname,
+});
+const fpOf = (m) => ({ hp: m.hp, maxHp: m.maxHp, level: m.level, status: m.status, item: m.item, moves: m.moves.join(','), nickname: m.nickname });
+const reading = (m, key, at) => ({ key, at, fp: fpOf(m) });
+const noClones = () => ({ clones: {}, clonesPending: {} });
+
+{
+  const k = cloneBase.key;
+  const one = cloneOf({ hp: 10 });
+  const two = cloneOf({ hp: 10 });
+  const dead = cloneOf({ hp: 0 });
+  const alive = { clones: { [k]: [reading(two, k, 0), reading(two, `${k}~2`, 1)] }, clonesPending: {} };
+  // A cloning glitch: the team read once, then the clone appears (a poll is held), then it is two.
+  emit('keyClones', [[one], noClones()]);
+  emit('keyClones', [[one, two], noClones()]);
+  emit('keyClones', [[one, two], { clones: {}, clonesPending: { [k]: 2 } }]);
+  // One clone faints: its own key keeps the 0 HP, the other stays alive.
+  emit('keyClones', [[dead, two], alive]);
+  emit('keyClones', [[two, dead], alive]);
+}
+{
+  const k = cloneBase.key;
+  const low = cloneOf({ hp: 5 });
+  const high = cloneOf({ hp: 10 });
+  const prior = { clones: { [k]: [reading(low, k, 0), reading(high, `${k}~2`, 1)] }, clonesPending: {} };
+  // The team is reordered: the keys follow the readings they match, not the slots.
+  emit('keyClones', [[high, low], prior]);
+  emit('keyClones', [[low, high], prior]);
+  // Three of them: the new one waits one poll, then gets `~3`.
+  const third = cloneOf({ hp: 10 });
+  const two = { clones: { [k]: [reading(low, k, 0), reading(high, `${k}~2`, 1)] }, clonesPending: {} };
+  emit('keyClones', [[low, high, third], two]);
+  emit('keyClones', [[low, high, third], { clones: two.clones, clonesPending: { [k]: 3 } }]);
+  // One of three left, and a prior reading with more keys than the party has now.
+  emit('keyClones', [[high], two]);
+  const three = { clones: { [k]: [reading(low, k, 0), reading(high, `${k}~2`, 1), reading(third, `${k}~3`, 2)] }, clonesPending: {} };
+  emit('keyClones', [[third, low], three]);
+  // Four at once (past the pending bound): keyed apart now.
+  const four = [0, 1, 2, 3].map(() => cloneOf({ hp: 10 }));
+  emit('keyClones', [four, { clones: {}, clonesPending: { [k]: 4 } }]);
+  // Clones that play differently: each keeps the key whose last reading it matches.
+  const a = cloneOf({ hp: 10, moves: [1, 2, 3], nickname: 'A' });
+  const b = cloneOf({ hp: 10, moves: [4, 5, 6], nickname: 'B' });
+  const played = { clones: { [k]: [reading(b, k, 0), reading(a, `${k}~2`, 1)] }, clonesPending: {} };
+  emit('keyClones', [[a, b], played]);
+  // A duplicate PID whose lasting fields differ is no clone: two keys of their own, nothing renamed.
+  const sibling = cloneOf({ hp: 10, species: 26 });
+  emit('keyClones', [[cloneOf({ hp: 10 }), sibling], noClones()]);
+  // Empty team, and the first poll (`null` state).
+  emit('keyClones', [[], null]);
+  emit('keyClones', [[cloneOf({})], null]);
+}
+
+// T8 probes: a falsy key, a falsy trainer, a non-object party member, fractional species.
+emit('confirmFaints', [[{ key: '', hp: 0, maxHp: 20 }], { hp: {}, zero: [] }, false]);
+emit('playerParty5', [[{ key: 'a', species: 25, level: 8 }], { lastKeys: null, trainer: '', demo: null }]);
+emit('playerParty5', [[null], { lastKeys: [], trainer: null, demo: null }]);
+const fractional = Array(27).fill(null);
+fractional[25] = 25.5;
+fractional[26] = 26.5;
+emit('readParty5', [hex(partyWindow([makeMon({ pid: 1, num: 25 }), makeMon({ pid: 1, num: 26 })])), { sp5: { max: 26, map: fractional } }]);

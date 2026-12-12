@@ -71,6 +71,14 @@ fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
 
+/// `b[o] | (b[o + 1] << 8)` as JS reads it: bytes past the end are `undefined`, which bitwise
+/// operators turn into 0 (a boxed, 136-byte struct has no battle-stats block to read).
+fn u16_at_js(b: &[u8], o: usize) -> u16 {
+    let lo = b.get(o).copied().unwrap_or(0);
+    let hi = b.get(o + 1).copied().unwrap_or(0);
+    u16::from(lo) | (u16::from(hi) << 8)
+}
+
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
@@ -343,13 +351,23 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
     );
     let ot_id = (u32::from(sid) << 16) | u32::from(tid);
     out.insert("shiny".to_string(), Value::Bool(is_shiny(pid, ot_id, odds)));
+    // (a boxed, 136-byte struct ends at 0x88: status reads as 0, level as `undefined`, HP as 0)
     out.insert(
         "status".to_string(),
-        crate::js::number(gen5_status(f64::from(d[0x88]))?),
+        match d.get(0x88) {
+            Some(s) => crate::js::number(gen5_status(f64::from(*s))?),
+            None => crate::js::number(0.0),
+        },
     );
-    out.insert("level".to_string(), Value::from(d[0x8c]));
-    out.insert("hp".to_string(), Value::from(u16_at(&d, 0x8e)));
-    out.insert("maxHp".to_string(), Value::from(u16_at(&d, 0x90)));
+    out.insert(
+        "level".to_string(),
+        match d.get(0x8c) {
+            Some(l) => Value::from(*l),
+            None => crate::js::undefined(),
+        },
+    );
+    out.insert("hp".to_string(), Value::from(u16_at_js(&d, 0x8e)));
+    out.insert("maxHp".to_string(), Value::from(u16_at_js(&d, 0x90)));
     let form = d[0x40] >> 3;
     if form != 0 {
         out.insert("form".to_string(), Value::from(form));
@@ -413,6 +431,54 @@ fn truthy_field(v: &Value, k: &str) -> bool {
     v.as_object().and_then(|o| o.get(k)).is_some_and(js_truthy)
 }
 
+/// JSON equality, as `JSON.stringify` sees it (the original compares `cloneId` strings).
+fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        _ => false,
+    }
+}
+
+/// JS `===` over two readings of a field (`undefined === undefined`).
+fn strict_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => json_eq(x, y),
+        _ => false,
+    }
+}
+
+fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.as_object().and_then(|o| o.get(k))
+}
+
+/// `(m.moves || []).join()`.
+fn moves_joined(m: &Value) -> String {
+    match get(m, "moves").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .map(crate::js::number_to_string)
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        None => String::new(),
+    }
+}
+
 /// `cloneId` (`parse.mjs:1525`): the fields two readings of one Pokémon have alike for good.
 fn clone_id(m: &Value) -> Vec<Value> {
     let form = int_of(&field(m, "form").unwrap_or(Value::from(0)))
@@ -433,9 +499,7 @@ fn clone_id(m: &Value) -> Vec<Value> {
         .unwrap_or(Value::Null);
     vec![
         or_null(field(m, "key")),
-        field(m, "species")
-            .and_then(|v| int_of(&v).map(Value::from))
-            .unwrap_or(Value::Null),
+        or_null(field(m, "species")),
         Value::from(form),
         or_null(field(m, "metLocation")),
         or_null(field(m, "metLevel")),
@@ -454,7 +518,212 @@ fn pid_of(m: &Value) -> Option<i64> {
 
 /// `sameClone` (`parse.mjs:1528`).
 fn same_clone(a: &Value, b: &Value) -> bool {
-    pid_of(a) == pid_of(b) && clone_id(a) == clone_id(b)
+    if pid_of(a) != pid_of(b) {
+        return false;
+    }
+    let (x, y) = (clone_id(a), clone_id(b));
+    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| json_eq(p, q))
+}
+
+/// `cloneFp` (`parse.mjs:1535`): what tells two readings of a clone apart once they play.
+fn clone_fp(m: &Value) -> Value {
+    let member = |k: &str| field(m, k).unwrap_or_else(crate::js::undefined);
+    let mut out = Map::new();
+    for k in ["hp", "maxHp", "level", "status", "item"] {
+        out.insert(k.to_string(), member(k));
+    }
+    out.insert("moves".to_string(), Value::String(moves_joined(m)));
+    out.insert("nickname".to_string(), member("nickname"));
+    Value::Object(out)
+}
+
+/// `cloneLikeness` (`parse.mjs:1530`): how alike this reading is to a clone's last one.
+fn clone_likeness(m: &Value, f: &Value) -> i64 {
+    let eq = |k: &str| i64::from(strict_eq(get(m, k), get(f, k)));
+    eq("hp")
+        + eq("maxHp")
+        + eq("level")
+        + eq("status")
+        + eq("item")
+        + i64::from(get(f, "moves").and_then(Value::as_str) == Some(moves_joined(m).as_str()))
+        + eq("nickname")
+}
+
+/// Gives each clone in `idx` its own key, best match over every assignment (`pick`, parse.mjs:1577).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a direct port of the original's recursive pick"
+)]
+fn assign_keys(
+    party: &[Value],
+    idx: &[usize],
+    names: &[String],
+    was: Option<&Vec<Value>>,
+    best: &mut Option<(i64, Vec<String>)>,
+    i: usize,
+    used: &mut Vec<String>,
+    chosen: &mut Vec<String>,
+    score: i64,
+) {
+    if i == idx.len() {
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            *best = Some((score, chosen.clone()));
+        }
+        return;
+    }
+    for k in names {
+        if used.contains(k) {
+            continue;
+        }
+        let w = was.and_then(|ws| {
+            ws.iter()
+                .find(|x| get(x, "key").and_then(Value::as_str) == Some(k.as_str()))
+        });
+        let add = match w {
+            Some(w) => {
+                let fp = get(w, "fp").cloned().unwrap_or(Value::Null);
+                clone_likeness(&party[idx[i]], &fp) * 2
+                    + i64::from(get(w, "at").and_then(Value::as_f64) == Some(idx[i] as f64))
+            }
+            None => 0,
+        };
+        used.push(k.clone());
+        chosen.push(k.clone());
+        assign_keys(
+            party,
+            idx,
+            names,
+            was,
+            best,
+            i + 1,
+            used,
+            chosen,
+            score + add,
+        );
+        chosen.pop();
+        used.pop();
+    }
+}
+
+/// Port of `keyClones` (`rust/adapter/party5.ts:283`): each clone gets its own key and the clone
+/// state (`clones` / `clonesPending`) comes back; `party` is null while a new clone waits a poll.
+pub fn key_clones(party: Vec<Value>, prev: Value) -> Result<Value, String> {
+    let prev_clones = prev
+        .get("clones")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let pending_before = prev
+        .get("clonesPending")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    // cloneId → the indexes it sits at, in first-seen order (`Map` keys keep insertion order).
+    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    for (i, m) in party.iter().enumerate() {
+        if !get(m, "key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.is_empty())
+        {
+            continue;
+        }
+        let id = clone_id(m);
+        match groups
+            .iter_mut()
+            .find(|(g, _)| g.len() == id.len() && g.iter().zip(&id).all(|(x, y)| json_eq(x, y)))
+        {
+            Some((_, idx)) => idx.push(i),
+            None => groups.push((id, vec![i])),
+        }
+    }
+    let mut next = Map::new();
+    let mut pending = Map::new();
+    let mut wait = false;
+    let mut out = party.clone();
+    for (_, idx) in groups {
+        let base = get(&party[idx[0]], "key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let was: Option<Vec<Value>> = prev_clones.get(&base).and_then(Value::as_array).cloned();
+        if idx.len() < 2 && was.is_none() {
+            continue;
+        }
+        let was_len = was
+            .as_ref()
+            .map_or(1, |w| if w.is_empty() { 1 } else { w.len() });
+        if idx.len() > was_len
+            && pending_before.get(&base).and_then(Value::as_f64) != Some(idx.len() as f64)
+        {
+            pending.insert(base, Value::from(idx.len()));
+            wait = true;
+            continue;
+        }
+        let mut names: Vec<String> = was
+            .as_ref()
+            .map(|w| {
+                w.iter()
+                    .filter_map(|x| get(x, "key").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut n = 1usize;
+        while names.len() < idx.len() {
+            let k = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}~{n}")
+            };
+            if !names.contains(&k) {
+                names.push(k);
+            }
+            n += 1;
+        }
+        let mut best = None;
+        assign_keys(
+            &party,
+            &idx,
+            &names,
+            was.as_ref(),
+            &mut best,
+            0,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            0,
+        );
+        let (_, chosen) = best.ok_or("keyClones: no key assignment")?;
+        let mut entries = Vec::with_capacity(idx.len());
+        for (j, &pi) in idx.iter().enumerate() {
+            if get(&party[pi], "key").and_then(Value::as_str) != Some(chosen[j].as_str())
+                && let Value::Object(o) = &party[pi]
+            {
+                let mut copy = o.clone();
+                copy.insert("key".to_string(), Value::String(chosen[j].clone()));
+                out[pi] = Value::Object(copy);
+            }
+            let mut entry = Map::new();
+            entry.insert("key".to_string(), Value::String(chosen[j].clone()));
+            entry.insert("at".to_string(), Value::from(pi));
+            entry.insert("fp".to_string(), clone_fp(&party[pi]));
+            entries.push(Value::Object(entry));
+        }
+        next.insert(base, Value::Array(entries));
+    }
+    let mut result = Map::new();
+    result.insert(
+        "party".to_string(),
+        if wait { Value::Null } else { Value::Array(out) },
+    );
+    result.insert(
+        "clones".to_string(),
+        if wait {
+            prev_clones
+        } else {
+            Value::Object(next)
+        },
+    );
+    result.insert("clonesPending".to_string(), Value::Object(pending));
+    Ok(Value::Object(result))
 }
 
 /// Port of `readParty5` (`rust/adapter/party5.ts:211`).
@@ -564,7 +833,10 @@ pub fn player_party5(party: Vec<Value>, opts: Value) -> Result<bool, String> {
     {
         return Ok(true);
     }
-    let trainer = opts.get("trainer").and_then(Value::as_str);
+    let trainer = opts
+        .get("trainer")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty());
     let demo = opts.get("demo");
     if party.len() == 1 && demo_mon(demo, &party[0], trainer) {
         return Ok(false);
@@ -628,7 +900,10 @@ pub fn confirm_faints(party: Vec<Value>, prev: Value, held: bool) -> Result<Valu
     let mut next_zero: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::with_capacity(party.len());
     for m in &party {
-        let Some(id) = field(m, "key").and_then(|k| k.as_str().map(str::to_string)) else {
+        let Some(id) = field(m, "key")
+            .and_then(|k| k.as_str().map(str::to_string))
+            .filter(|k| !k.is_empty())
+        else {
             out.push(m.clone());
             continue;
         };
@@ -802,6 +1077,55 @@ mod tests {
         ram[12..12 + PK5].copy_from_slice(&encrypt(&sample(3, 27)));
         let hits = scan_party5(to_hex(&ram), None, 8.0).unwrap();
         assert_eq!(hits, vec![f64::from(0x0200_0004u32)]);
+    }
+
+    #[test]
+    fn parse_mon5_reads_a_boxed_struct_past_its_end_as_js_does() {
+        // A 136-byte struct has no battle-stats block: level is `undefined`, HP and status are 0.
+        let mut plain = sample(21, 25);
+        plain.truncate(136);
+        let enc = encrypt(&plain);
+        assert!(decrypt_bytes(&enc).1, "the builder makes a valid checksum");
+        let out = parse_mon5(to_hex(&enc), None).unwrap().unwrap();
+        assert_eq!(out["species"], 25);
+        assert_eq!(out["level"], crate::js::undefined());
+        assert_eq!(out["hp"], 0);
+        assert_eq!(out["maxHp"], 0);
+        assert_eq!(out["status"], 0);
+    }
+
+    #[test]
+    fn key_clones_waits_one_poll_then_gives_each_clone_its_key() {
+        let one = json!({"key": "k", "pid": 1, "species": 25, "hp": 10, "maxHp": 20, "level": 8, "moves": [1]});
+        let two = json!({"key": "k", "pid": 1, "species": 25, "hp": 10, "maxHp": 20, "level": 8, "moves": [1]});
+        let party = vec![one, two];
+        let first = key_clones(party.clone(), json!({"clones": {}, "clonesPending": {}})).unwrap();
+        assert!(first["party"].is_null(), "a new clone waits one read");
+        assert_eq!(first["clonesPending"], json!({"k": 2}));
+        let second = key_clones(
+            party,
+            json!({"clones": first["clones"], "clonesPending": first["clonesPending"]}),
+        )
+        .unwrap();
+        assert_eq!(second["party"][1]["key"], "k~2");
+        assert_eq!(second["clones"]["k"][1]["at"], 1);
+        assert_eq!(second["clonesPending"], json!({}));
+    }
+
+    #[test]
+    fn confirm_faints_leaves_a_member_without_a_key_alone() {
+        let party = vec![json!({"key": "", "hp": 0, "maxHp": 20})];
+        let out = confirm_faints(party, json!({"hp": {}, "zero": []}), false).unwrap();
+        assert_eq!(out["party"][0]["hp"], 0);
+        assert_eq!(out["hp"], json!({}));
+        assert_eq!(out["zero"], json!([]));
+    }
+
+    #[test]
+    fn player_party5_reads_an_empty_trainer_as_no_trainer() {
+        let party = vec![json!({"key": "00000001-1-1", "species": 25})];
+        let opts = json!({"lastKeys": null, "trainer": "", "demo": null});
+        assert!(player_party5(party, opts).unwrap());
     }
 
     #[test]

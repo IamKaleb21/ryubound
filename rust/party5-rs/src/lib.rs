@@ -56,6 +56,17 @@ pub fn parse_mon5(hex: String, tables: String) -> napi::Result<String> {
     })
 }
 
+/// `keyClones`.
+#[napi(js_name = "keyClones")]
+pub fn key_clones(party: String, prev: String) -> napi::Result<String> {
+    crate::run(move || {
+        let party = crate::js::from_json(&party)?;
+        let prev = crate::js::from_json(&prev)?;
+        let out = port::key_clones(party, prev)?;
+        crate::js::to_json(&out)
+    })
+}
+
 /// `readParty5`.
 #[napi(js_name = "readParty5")]
 pub fn read_party5(ram_hex: String, tables: String) -> napi::Result<String> {
@@ -269,6 +280,87 @@ pub fn parse_mon5_wire() -> napi::Result<f64> {
             }
             None => w.tag(2),
         }
+        Ok(())
+    })
+}
+
+static S_KEY_CLONES_0: wire::Schema = wire::Schema::List(&wire::Schema::Obj(&[
+    ("key", wire::Schema::Str16),
+    ("pid", wire::Schema::Num),
+    ("species", wire::Schema::Num),
+    ("nickname", wire::Schema::Str16),
+    ("isEgg", wire::Schema::Bool),
+    ("item", wire::Schema::Num),
+    ("itemOwn", wire::Schema::OptJs(&wire::Schema::Bool)),
+    ("itemName", wire::Schema::OptJs(&wire::Schema::Str16)),
+    ("moves", wire::Schema::List(&wire::Schema::Num)),
+    ("metLocation", wire::Schema::Num),
+    ("eggLocation", wire::Schema::Num),
+    ("metLevel", wire::Schema::Num),
+    ("gender", wire::Schema::Str16),
+    ("shiny", wire::Schema::Bool),
+    ("status", wire::Schema::Num),
+    ("level", wire::Schema::Num),
+    ("hp", wire::Schema::Num),
+    ("maxHp", wire::Schema::Num),
+    ("form", wire::Schema::OptJs(&wire::Schema::Num)),
+    (
+        "summary",
+        wire::Schema::Obj(&[
+            ("nature", wire::Schema::OptJs(&wire::Schema::Num)),
+            ("ivs", wire::Schema::List(&wire::Schema::Num)),
+            ("evs", wire::Schema::List(&wire::Schema::Num)),
+            ("ability", wire::Schema::OptJs(&wire::Schema::Num)),
+        ]),
+    ),
+]));
+static S_KEY_CLONES_1: wire::Schema = wire::Schema::Dyn;
+static S_KEY_CLONES_OUT: wire::Schema = wire::Schema::Obj(&[
+    (
+        "party",
+        wire::Schema::OptJs(&wire::Schema::List(&wire::Schema::Obj(&[
+            ("key", wire::Schema::Str16),
+            ("pid", wire::Schema::Num),
+            ("species", wire::Schema::Num),
+            ("nickname", wire::Schema::Str16),
+            ("isEgg", wire::Schema::Bool),
+            ("item", wire::Schema::Num),
+            ("itemOwn", wire::Schema::OptJs(&wire::Schema::Bool)),
+            ("itemName", wire::Schema::OptJs(&wire::Schema::Str16)),
+            ("moves", wire::Schema::List(&wire::Schema::Dyn)),
+            ("metLocation", wire::Schema::Num),
+            ("eggLocation", wire::Schema::Num),
+            ("metLevel", wire::Schema::Num),
+            ("gender", wire::Schema::Str16),
+            ("shiny", wire::Schema::Bool),
+            ("status", wire::Schema::Num),
+            ("level", wire::Schema::Num),
+            ("hp", wire::Schema::Num),
+            ("maxHp", wire::Schema::Num),
+            ("form", wire::Schema::OptJs(&wire::Schema::Num)),
+            ("summary", wire::Schema::Dyn),
+        ]))),
+    ),
+    (
+        "clones",
+        wire::Schema::Map16(&wire::Schema::List(&wire::Schema::Obj(&[
+            ("key", wire::Schema::Dyn),
+            ("at", wire::Schema::Dyn),
+            ("fp", wire::Schema::Dyn),
+        ]))),
+    ),
+    ("clonesPending", wire::Schema::Map16(&wire::Schema::Num)),
+]);
+
+/// `keyClones` over the binary wire.
+#[napi(js_name = "keyClonesWire")]
+pub fn key_clones_wire() -> napi::Result<f64> {
+    wire_io(|r, w| {
+        let party: Vec<serde_json::Value> =
+            r.list(|r| wire::read_value(r, S_KEY_CLONES_0.inner()))?;
+        let prev: serde_json::Value = wire::read_value(r, &S_KEY_CLONES_1)?;
+        let out = &port::key_clones(party, prev)?;
+        wire::write_value(w, out, &S_KEY_CLONES_OUT)?;
         Ok(())
     })
 }

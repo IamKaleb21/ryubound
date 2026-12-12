@@ -8,7 +8,7 @@
 // parse.mjs). `gen5Status` is called rather than copied so the recording pins the real table.
 import { decryptPK4 } from '../../shared/gen4save.mjs';
 import { summaryPk45 } from '../../shared/monstats.mjs';
-import { gen5Status as souldewGen5Status } from '../../shared/live/parse.mjs';
+import { gen5Status as souldewGen5Status, keyClones as souldewKeyClones } from '../../shared/live/parse.mjs';
 import * as guard from './party5.guard.ts';
 
 /** `gen5Status` (parse.mjs:928): the Gen 5 status number → the Gen 3/4 bits the app reads. */
@@ -102,6 +102,44 @@ export interface FaintResult {
   party: Mon5[];
   hp: Record<string, number>;
   zero: string[];
+}
+
+/** What tells two readings of one clone apart once they play (`cloneFp`, parse.mjs:1535). */
+export interface CloneFp {
+  hp?: number;
+  maxHp?: number;
+  level?: number;
+  status?: number;
+  item?: number;
+  /** `(m.moves || []).join()`. */
+  moves?: string;
+  nickname?: string;
+}
+
+/** One clone's last reading, as `keyClones` keeps it (parse.mjs:1597). */
+export interface CloneReading {
+  /** The key this reading was handed. */
+  key: string;
+  /** The party index it sat at. */
+  at: number;
+  /** What it looked like. */
+  fp: CloneFp;
+}
+
+/** The clone memory `keyClones` keeps in the reader state (`state.clones` / `state.clonesPending`). */
+export interface CloneState {
+  /** The clones' last readings, by the base key (`null`/missing on the first poll). */
+  clones?: Record<string, CloneReading[]>;
+  /** A clone that appeared this poll, remembered until the next one shows it too. */
+  clonesPending?: Record<string, number>;
+}
+
+export interface CloneResult {
+  /** The party with each clone's own key, or `null` while a new clone waits for the next read. */
+  party: Mon5[] | null;
+  /** The state after this poll, to pass back as `prev` next time. */
+  clones: Record<string, CloneReading[]>;
+  clonesPending: Record<string, number>;
 }
 
 const FAKEMON = 20000;
@@ -259,6 +297,22 @@ export function playerParty5(party: Mon5[], opts: PlayerOpts): boolean {
   if (party.length === 1 && demoMon(opts.demo, party[0], opts.trainer)) return false;
   const tr = opts.trainer;
   return !tr || party.some((m) => m.key?.endsWith(`-${tr}`));
+}
+
+/**
+ * `keyClones` (`parse.mjs:1545`) called as it is: a clone in the team is two Pokémon for the tracker,
+ * each with its own key (`<key>`, `<key>~2` …), and `state.clones`/`state.clonesPending` cross as plain
+ * data. `party` is `null` while a clone new in the team waits one read: a swap in the party menu looks
+ * the same for a poll.
+ */
+export function keyClones(party: Mon5[], prev: CloneState | null): CloneResult {
+  guard.keyClones(party, prev);
+  const state = {
+    clones: prev?.clones ?? {},
+    clonesPending: prev?.clonesPending ?? {},
+  };
+  const out = souldewKeyClones(party, state) as Mon5[] | null;
+  return { party: out, clones: state.clones, clonesPending: state.clonesPending };
 }
 
 /**
