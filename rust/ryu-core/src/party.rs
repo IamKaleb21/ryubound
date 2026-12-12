@@ -66,7 +66,7 @@ impl PartyTracker {
     /// one only retail numbers (1..=649) read as Pokémon, so a hack's team would read as no team.
     pub fn new(species: Option<Value>) -> Self {
         Self {
-            tables: species.map(|sp5| json!({ "sp5": sp5 })),
+            tables: species.map(|sp5| json!({ "sp5": items_by_number(sp5) })),
             clones: json!({ "clones": {}, "clonesPending": {} }),
             settled: json!({ "stats": null, "pending": null }),
             faints: json!({ "hp": {}, "zero": [] }),
@@ -126,6 +126,22 @@ impl PartyTracker {
     pub fn dead(&self) -> &BTreeSet<String> {
         &self.dead
     }
+}
+
+/// `names::species_table` lists item names (souldew's shape, `items[n]`); the party port looks them
+/// up as an object keyed by number (`items["n"]`), which is the same lookup in JS. Turn the list
+/// into that object so held items get their names.
+fn items_by_number(mut sp5: Value) -> Value {
+    if let Some(list) = sp5["items"].as_array() {
+        let by_number: serde_json::Map<String, Value> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.as_str().is_some_and(|n| !n.is_empty()))
+            .map(|(n, name)| (n.to_string(), name.clone()))
+            .collect();
+        sp5["items"] = Value::Object(by_number);
+    }
+    sp5
 }
 
 /// The JSON the relay forwards for one team (`party[]` as the page reads it).
@@ -296,6 +312,19 @@ mod tests {
         assert!(!team[0].dead && !team[0].is_egg);
         assert_eq!(team[0].item.as_deref(), Some("Poké Ball"));
         assert_eq!(team[1].item, None, "no held item");
+    }
+
+    #[test]
+    fn items_as_the_rom_table_lists_them_name_the_held_item() {
+        // names::species_table gives `items` as a list (souldew's shape), indexed by item number.
+        let mut map: Vec<Value> = (0..2).map(|n| json!(n)).collect();
+        map[0] = Value::Null;
+        let items = json!(["None", "Master Ball", "Ultra Ball", "Great Ball", "Poké Ball"]);
+        let mut t = PartyTracker::new(Some(json!({ "map": map, "max": 1, "items": items })));
+        let mut held = bulba(33);
+        held[0x0A] = 4;
+        let team = t.update(&core(&[held])).expect("read").expect("team");
+        assert_eq!(team[0].item.as_deref(), Some("Poké Ball"));
     }
 
     #[test]
