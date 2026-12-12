@@ -169,6 +169,12 @@ async fn a_viewer_receives_snapshots_from_the_room() {
 
     let mut viewer = connect(&relay, "?room=room-1").await;
     send(&mut viewer, r#"{"type":"hello","room":"room-1"}"#).await;
+    let presence = next_kind(&mut viewer, "presence").await;
+    assert_eq!(
+        presence["online"],
+        json!(["ana"]),
+        "a page opened later sees who is online"
+    );
     let snapshot = next_kind(&mut viewer, "snapshot").await;
     assert_eq!(snapshot["players"], json!({}));
 
@@ -233,6 +239,12 @@ async fn a_disconnected_player_stays_in_the_snapshot_as_offline() {
 
     let mut viewer = connect(&relay, "").await;
     send(&mut viewer, r#"{"type":"hello","room":"room-1"}"#).await;
+    let presence = next_kind(&mut viewer, "presence").await;
+    assert_eq!(
+        presence["online"],
+        json!(["beto"]),
+        "ana left, beto is still connected"
+    );
     let snapshot = next_kind(&mut viewer, "snapshot").await;
     assert_eq!(
         snapshot["players"],

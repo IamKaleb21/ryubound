@@ -53,7 +53,8 @@ The relay answers every change with a snapshot to every client of the room, and 
 ```
 
 `players` holds the last state of every player that ever sent one, connected or not, so a disconnected player stays on
-the page. Online state travels separately, broadcast on join and on leave:
+the page. Online state travels separately, broadcast on join and on leave, and sent to a page (or any client) that joins
+without changing it, so a page opened later still sees who is online:
 
 ```json
 {"type": "presence", "room": "main", "online": ["ana"]}

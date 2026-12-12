@@ -141,6 +141,9 @@ impl Hub {
                 room: room.to_string(),
                 text: self.presence_text(room),
             });
+        } else {
+            // A page (or a second window of a player) opened later still has to learn who is online.
+            replies.push(Reply::ToSender(self.presence_text(room)));
         }
         replies.push(Reply::ToSender(self.snapshot_text(room)));
         replies
@@ -478,12 +481,40 @@ mod tests {
         );
 
         let parts = render(&replies);
-        assert_eq!(parts.len(), 1, "no presence broadcast without a player");
-        assert_eq!(parts[0].1["type"], "snapshot");
+        assert_eq!(
+            parts.len(),
+            2,
+            "the viewer alone gets who is online, then the snapshot"
+        );
+        assert!(
+            matches!(replies[0], Reply::ToSender(_)),
+            "no room broadcast without a player"
+        );
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "presence", "room": "r", "online": []})
+        );
+        assert_eq!(parts[1].1["type"], "snapshot");
 
         let replies = hub.handle(&mut viewer, r#"{"type":"state","zone":"x"}"#);
         assert!(error_message(&replies).contains("viewer"));
         assert_eq!(hub.last_state("r", "viewer"), None);
+    }
+
+    #[test]
+    fn a_page_opened_after_the_players_joined_sees_them_online() {
+        let mut hub = Hub::new();
+        let _ana = join(&mut hub, "r", "ana");
+        let mut viewer = hub.connect();
+        let replies = hub.handle(
+            &mut viewer,
+            &json!({"type": "hello", "room": "r"}).to_string(),
+        );
+        let parts = render(&replies);
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "presence", "room": "r", "online": ["ana"]})
+        );
     }
 
     #[test]
