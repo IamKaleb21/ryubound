@@ -4,14 +4,18 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Host the relay on `0.0.0.0:port`.
+/// Host the relay on `0.0.0.0:port` (`0` lets the system pick one) and return the bound port.
 ///
 /// The port is bound before this returns, so a busy port is reported while the
 /// launcher window is still open instead of failing once it is gone.
-pub fn start(port: u16) -> Result<(), String> {
+pub fn start(port: u16) -> Result<u16, String> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|err| {
         format!("Port {port} is busy ({err}). Stop whatever is using it and try again.")
     })?;
+    let bound = listener
+        .local_addr()
+        .map_err(|err| format!("Cannot use port {port}: {err}"))?
+        .port();
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("Cannot use port {port}: {err}"))?;
@@ -47,7 +51,7 @@ pub fn start(port: u16) -> Result<(), String> {
         .map_err(|err| format!("Cannot start the relay thread: {err}"))?;
 
     match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => Ok(bound),
         Ok(Err(err)) => Err(err),
         Err(_) => Err("The relay did not start in time.".to_string()),
     }
@@ -58,16 +62,11 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    /// An unused port, as picked by the kernel.
-    fn free_port() -> u16 {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe port");
-        probe.local_addr().expect("addr").port()
-    }
-
     #[test]
     fn hosting_starts_the_relay_and_serves_the_page() {
-        let port = free_port();
-        start(port).expect("the relay starts");
+        // Port 0: the kernel picks one and `start` keeps it bound, so no other test can take it.
+        let port = start(0).expect("the relay starts");
+        assert_ne!(port, 0, "start reports the port it bound");
 
         let mut stream =
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to the relay");
