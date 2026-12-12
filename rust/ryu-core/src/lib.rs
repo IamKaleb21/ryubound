@@ -1,0 +1,9 @@
+//! Game-state reading for ryu: what the frontend sends to the relay, read from DS main RAM and the ROM.
+//!
+//! - [`party`]: the player's team and confirmed faints (wraps the gated `party5-rs` port).
+//! - [`progress`]: badges and current zone.
+//! - [`names`]: species names read from the ROM's own text archives.
+
+pub mod names;
+pub mod party;
+pub mod progress;

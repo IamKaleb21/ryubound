@@ -1,0 +1,11 @@
+[package]
+name = "ryu-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Game-state reading for ryu: Gen 5 party, faints and progress from DS main RAM."
+
+[dependencies]
+party5-rs = { path = "../party5-rs" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
