@@ -1,4 +1,4 @@
-//! Species names read from the ROM, and the species table a Gen 5 hack needs.
+//! Species and item names read from the ROM, and the species table a Gen 5 hack needs.
 //!
 //! Gen 5 keeps the National Dex number in the Pokémon's data (1–649). A hack that added the later
 //! Pokémon – Boundless Black 2: 1,025 of them, 710–1085 in an order of its own – numbers those its
@@ -7,9 +7,9 @@
 //!
 //! Ported from souldew's `shared/nds.mjs` (`listNdsFiles`, `parseNarc`) and `shared/live/romloc.mjs`
 //! (`gen5Messages`), plus `shared/live/romspecies.mjs` (`gen5Species`, `gen3SpeciesMap`'s name
-//! matching) and `LiveTables.withSpecies` (`shared/live/parse.mjs`, the `sp5` table). The JS stays
-//! the oracle; the `sp5` and [`species_names`] shapes follow it, and the `#[ignore]` test compares
-//! the whole table read from a real ROM against souldew's own output.
+//! matching, `gen5ItemNames`) and `LiveTables.withSpecies` (`shared/live/parse.mjs`, the `sp5`
+//! table). The JS stays the oracle; the `sp5` and [`species_names`] shapes follow it, and the
+//! `#[ignore]` test compares the whole table read from a real ROM against souldew's own output.
 //!
 //! Deliberate differences from the JS, all in what it *refuses*:
 //!
@@ -21,8 +21,8 @@
 //! - The dex-wide `abbreviated` and `formWord` matching uses those keys, not the original spellings:
 //!   the comparison only ever looks at [`name_key`], which folds both sides the same way.
 //! - Overlay files get no `overlay9/<n>` name: only named files are looked up here.
-//! - `sp5.items` is `null`: the hack's item names (`gen5ItemNames`) are a separate port and the party
-//!   read only uses them to label an item.
+//! - A damaged `a/0/0/2` is an error from [`item_names`], where `gen5ItemNames`' `try`/`catch` returns
+//!   `null`; a valid archive with no item bank is `None` in both.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -316,6 +316,13 @@ pub fn species_names(rom: &[u8]) -> Result<Vec<String>, String> {
 /// [`species_names`] reading only the header, the FNT, the FAT and `a/0/0/2` out of a ROM file –
 /// a Gen 5 ROM is 512 MB, the names a few MB.
 pub fn species_names_from_file(path: &Path) -> Result<Vec<String>, String> {
+    let archive = nds_file_from_path(path, SPECIES_NARC)?;
+    names_of(&archive)
+}
+
+/// The bytes of one file of the ROM's file system at `path`, by its path (`ndsFile`, e.g.
+/// `"a/0/0/2"`), reading only the header, the FNT, the FAT and that file.
+pub(crate) fn nds_file_from_path(path: &Path, name: &str) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file
         .metadata()
@@ -331,12 +338,12 @@ pub fn species_names_from_file(path: &Path) -> Result<Vec<String>, String> {
     }
     let fnt = read_at(&mut file, header.fnt.0, header.fnt.1)?;
     let fat = read_at(&mut file, header.fat.0, header.fat.1)?;
-    let id = find_path(&fnt, SPECIES_NARC)?.ok_or_else(|| format!("no {SPECIES_NARC} in the ROM"))?;
-    let (start, end) = fat_entry(&fat, id).ok_or_else(|| format!("{SPECIES_NARC} is not in the FAT"))?;
+    let id = find_path(&fnt, name)?.ok_or_else(|| format!("no {name} in the ROM"))?;
+    let (start, end) = fat_entry(&fat, id).ok_or_else(|| format!("{name} is not in the FAT"))?;
     if end <= start || end > len {
-        return Err(format!("{SPECIES_NARC} runs past the ROM"));
+        return Err(format!("{name} runs past the ROM"));
     }
-    names_of(&read_at(&mut file, start, end - start)?)
+    read_at(&mut file, start, end - start)
 }
 
 /// Reads `len` bytes of a file at `at`.
@@ -405,16 +412,34 @@ fn is_species_bank(names: &[String]) -> bool {
 
 /// The table `party5-rs` needs to read a hack's team (souldew's `sp5`, `LiveTables.withSpecies`):
 /// `{"map": [game number → National Dex, 0 for a slot with no Pokémon], "fake": {"<number>": "<name>"}
-/// | null, "max": <highest species number>, "items": null}`.
+/// | null, "max": <highest species number>, "items": [item number → name] | null}`.
 ///
 /// `map[0]` is 0 and `map` runs to `max`; a number the National Dex has no name for is 0 there and
-/// its own name in `fake` (`null` when there are none).
+/// its own name in `fake` (`null` when there are none). `items` is `null` for a retail ROM, whose
+/// item numbers are the app's own; a hack that renumbered its items has the names of its text.
 pub fn species_table(rom_path: &Path) -> Result<Value, String> {
-    species_table_from_names(&species_names_from_file(rom_path)?)
+    let (names, items) = species_and_items_from_file(rom_path)?;
+    species_table_from_names_and_items(&names, items.as_deref())
+}
+
+/// The species names and the item names of a Gen 5 ROM out of one read of `a/0/0/2`, the archive
+/// both lists live in (a few MB, against the ROM's 512 MB).
+pub fn species_and_items_from_file(path: &Path) -> Result<(Vec<String>, Option<Vec<String>>), String> {
+    let archive = nds_file_from_path(path, SPECIES_NARC)?;
+    Ok((names_of(&archive)?, item_names_of(&archive)?))
 }
 
 /// [`species_table`] over an already decoded name bank.
 pub fn species_table_from_names(names: &[String]) -> Result<Value, String> {
+    species_table_from_names_and_items(names, None)
+}
+
+/// [`species_table_from_names`] with the hack's own item names (`sp5.items`): `None` for a retail
+/// ROM, whose numbers are the app's own.
+pub fn species_table_from_names_and_items(
+    names: &[String],
+    items: Option<&[String]>,
+) -> Result<Value, String> {
     if names.len() < 2 {
         return Err("no species names to map".into());
     }
@@ -447,7 +472,58 @@ pub fn species_table_from_names(names: &[String]) -> Result<Value, String> {
     } else {
         Value::Object(fake)
     };
-    Ok(json!({ "map": map, "fake": fake, "max": names.len() - 1, "items": Value::Null }))
+    let items = items.map_or(Value::Null, |items| json!(items));
+    Ok(json!({ "map": map, "fake": fake, "max": names.len() - 1, "items": items }))
+}
+
+/// The item names of a Gen 5 hack, index = item number (souldew's `gen5ItemNames`), or `None` when
+/// the ROM keeps the retail items (639 of them: the app's own numbers already).
+pub fn item_names(rom: &[u8]) -> Result<Option<Vec<String>>, String> {
+    let archive =
+        nds_file(rom, SPECIES_NARC)?.ok_or_else(|| format!("no {SPECIES_NARC} in the ROM"))?;
+    item_names_of(archive)
+}
+
+/// The smallest bank taken as an item list: the retail games' 639 items are the app's own numbers.
+const MIN_ITEM_BANK: usize = 640;
+
+/// The first four items of a Gen 5 item list, in the games' order (Master, Ultra, Great and Poké
+/// Ball), in every language the games came out in – a translated hack writes "Ultraball".
+const ITEM_ANCHORS: &[&[&str]] = &[
+    &["MASTERBALL", "MEISTERBALL"],
+    &["ULTRABALL", "HYPERBALL"],
+    &["GREATBALL", "SUPERBALL", "MEGABALL"],
+    &["POKEBALL"],
+];
+
+/// Is this bank the hack's item names? Its items 1–4 are the balls and it has more entries than a
+/// retail game's 639 (souldew's `gen5ItemNames`, fail closed: a species or message list names no
+/// balls, and a bank that renumbered the balls is no item list to trust either).
+fn is_item_bank(names: &[String]) -> bool {
+    names.len() >= MIN_ITEM_BANK
+        && ITEM_ANCHORS.iter().enumerate().all(|(i, spellings)| {
+            names.get(i + 1).is_some_and(|name| {
+                let key = name_key(name);
+                spellings.contains(&key.as_str())
+            })
+        })
+}
+
+/// The first bank of `a/0/0/2` that is the item names, with its trailing blanks dropped – as
+/// souldew's `gen5ItemNames`, which also takes a bank only when it stays above 639 entries (a
+/// damaged archive is an error here, where the JS returns `null`).
+fn item_names_of(archive: &[u8]) -> Result<Option<Vec<String>>, String> {
+    for bank in narc_files(archive)? {
+        let mut names = decode_gen5_text(bank);
+        if !is_item_bank(&names) {
+            continue;
+        }
+        while names.last().is_some_and(String::is_empty) {
+            names.pop();
+        }
+        return Ok((names.len() >= MIN_ITEM_BANK).then_some(names));
+    }
+    Ok(None)
 }
 
 /// The National Dex name keys the table looks a hack's names up in.
@@ -3784,6 +3860,19 @@ mod tests {
     #[test]
     fn species_names_from_file_reads_the_same_names() {
         let rom = rom_with(&bank(651, &[]));
+        let (from_file, table) = with_rom_file(&rom, |path| {
+            (
+                species_names_from_file(path),
+                species_table(path),
+            )
+        });
+        let names = species_names(&rom).expect("names");
+        assert_eq!(from_file.expect("names from the file"), names);
+        assert_eq!(table.expect("table"), species_table_from_names(&names).expect("table"));
+    }
+
+    /// `f` with a temporary file holding `rom`, removed afterwards.
+    fn with_rom_file<T>(rom: &[u8], f: impl FnOnce(&Path) -> T) -> T {
         let path = std::env::temp_dir().join(format!(
             "ryu-names-{}-{}.nds",
             std::process::id(),
@@ -3792,13 +3881,10 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::write(&path, &rom).expect("write the test ROM");
-        let from_file = species_names_from_file(&path);
-        let table = species_table(&path);
+        std::fs::write(&path, rom).expect("write the test ROM");
+        let out = f(&path);
         std::fs::remove_file(&path).expect("remove the test ROM");
-        let names = species_names(&rom).expect("names");
-        assert_eq!(from_file.expect("names from the file"), names);
-        assert_eq!(table.expect("table"), species_table_from_names(&names).expect("table"));
+        out
     }
 
     // ---------------------------------------------------------------- the species table
@@ -3878,6 +3964,106 @@ mod tests {
         assert!(matches!(read, Ok(None)), "the party port takes the table: {read:?}");
     }
 
+    #[test]
+    fn species_table_takes_the_item_names_of_the_hack() {
+        let items = item_bank(700, &["Master Ball", "Ultra Ball", "Great Ball", "Poké Ball"]);
+        let table = species_table_from_names_and_items(&retail_names(), Some(&items))
+            .expect("table");
+        let list = table["items"].as_array().expect("the items are a list");
+        assert_eq!(list.len(), 700);
+        assert_eq!(list[0], json!("Ninguno"));
+        assert_eq!(list[1], json!("Master Ball"));
+        // Without item names (a retail ROM) the field stays null, as it was.
+        assert_eq!(
+            species_table_from_names(&retail_names()).expect("table")["items"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn species_table_fills_the_item_names_read_from_the_rom() {
+        let mut items = item_bank(1179, &["Master Ball", "Ultraball", "Superball", "Poké Ball"]);
+        items[1100] = "Booster Energy".into();
+        let rom = nds_rom(&narc(&[
+            &bank_buffer(&bank(1086, &[])),
+            &bank_buffer(&items),
+        ]));
+        let (names, read) = with_rom_file(&rom, |path| {
+            (
+                species_names_from_file(path).expect("names"),
+                species_table(path).expect("table"),
+            )
+        });
+        assert_eq!(read["max"], json!(names.len() - 1));
+        let list = read["items"].as_array().expect("the hack's items");
+        assert_eq!(list.len(), 1179);
+        assert_eq!(list[1100], json!("Booster Energy"));
+        assert_eq!(read, species_table_from_names_and_items(&names, Some(&items)).expect("table"));
+    }
+
+    // ---------------------------------------------------------------- item names
+
+    /// An item bank of `count` entries whose first four items are `balls`.
+    fn item_bank(count: usize, balls: &[&str]) -> Vec<String> {
+        let mut names: Vec<String> = (0..count).map(|i| format!("ITEM{i}")).collect();
+        names[0] = "Ninguno".into();
+        for (i, ball) in balls.iter().enumerate() {
+            names[i + 1] = (*ball).to_string();
+        }
+        names
+    }
+
+    #[test]
+    fn item_names_reads_the_item_bank_and_drops_the_padding() {
+        let mut items = item_bank(640, &["Master Ball", "Ultra Ball", "Great Ball", "Poké Ball"]);
+        items.resize(660, String::new());
+        let rom = nds_rom(&narc(&[&bank_buffer(&retail_names()), &bank_buffer(&items)]));
+        let names = item_names(&rom).expect("item names").expect("the bank");
+        assert_eq!(names.len(), 640);
+        assert_eq!(names[0], "Ninguno");
+        assert_eq!(names[1], "Master Ball");
+        assert_eq!(names[4], "Poké Ball");
+        assert_eq!(names[639], "ITEM639");
+    }
+
+    #[test]
+    fn item_names_accepts_every_languages_balls() {
+        let lists = [
+            // Spanish, French and German: a translated hack writes its own spellings.
+            ["Master Ball", "Ultraball", "Superball", "Poké Ball"],
+            ["Master Ball", "Hyper Ball", "Super Ball", "Poké Ball"],
+            ["Meisterball", "Hyperball", "Superball", "Pokéball"],
+        ];
+        for balls in lists {
+            let rom = nds_rom(&narc(&[&bank_buffer(&item_bank(640, &balls))]));
+            let names = item_names(&rom).expect("item names").expect("the bank");
+            assert_eq!(names[2], balls[1], "{balls:?}");
+        }
+    }
+
+    #[test]
+    fn item_names_returns_none_for_the_retail_items() {
+        // The retail games' 639 items are the app's own numbers already.
+        let balls = ["Master Ball", "Ultra Ball", "Great Ball", "Poké Ball"];
+        let rom = nds_rom(&narc(&[&bank_buffer(&item_bank(639, &balls))]));
+        assert_eq!(item_names(&rom).expect("item names"), None);
+        // A larger bank whose first items are no balls is not the item list.
+        let rom = nds_rom(&narc(&[&bank_buffer(&item_bank(
+            700,
+            &["Potion", "Super Potion", "Revive", "Antidote"],
+        ))]));
+        assert_eq!(item_names(&rom).expect("item names"), None);
+    }
+
+    #[test]
+    fn item_names_needs_the_name_archive() {
+        let rom = vec![0u8; 0x400];
+        assert!(item_names(&rom).is_err());
+        // A ROM whose a/0/0/2 is not a NARC.
+        let rom = nds_rom(b"not a narc");
+        assert!(item_names(&rom).is_err());
+    }
+
     // ---------------------------------------------------------------- name folding
 
     #[test]
@@ -3902,7 +4088,7 @@ mod tests {
     }
 
     /// The oracle: `node oracle.mjs <rom>` in souldew printed these (see the task's scratch dir) —
-    /// `gen5Species` + `LiveTables.withSpecies` for the real ROM.
+    /// `gen5Species` + `gen5ItemNames` through `LiveTables.withSpecies` for the real ROM.
     #[test]
     #[ignore = "needs the ROM: RYU_ROM=<path to a Gen 5 .nds> cargo test names -- --ignored"]
     fn reads_the_real_rom_like_souldew() {
@@ -3930,13 +4116,20 @@ mod tests {
             0xd916_27c9_cc6f_ed8b,
             "names"
         );
-        // The whole table, byte for byte, as souldew's `sp5` would be.
+        // The whole table, byte for byte, as souldew's `sp5` would be (its items included).
         assert_eq!(
             fnv1a64(table.to_string().as_bytes()),
-            0x9d4e_0a34_ecbb_7263,
+            0x2fa5_8f97_e655_3cd9,
             "table: {}",
             table
         );
+        // The hack's own item names (Boundless Black 2: 1,179, numbered its own way).
+        let items = table["items"].as_array().expect("the items are a list");
+        assert_eq!(items.len(), 1179);
+        assert_eq!(items[0], json!("Ninguno"), "the games' empty item");
+        assert_eq!(items[1], json!("Master Ball"));
+        assert_eq!(items[4], json!("Poké Ball"));
+        assert_eq!(items[1100], json!("???"));
         assert_eq!(table["max"], json!(1085));
         assert_eq!(table["map"][1], json!(1));
         assert_eq!(table["map"][713], json!(661));

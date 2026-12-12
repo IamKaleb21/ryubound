@@ -3,7 +3,9 @@
 //! - [`party`]: the player's team and confirmed faints (wraps the gated `party5-rs` port).
 //! - [`progress`]: badges and current zone.
 //! - [`names`]: species names read from the ROM's own text archives.
+//! - [`places`]: zone (place) names read from the ROM's own zone and text tables.
 
 pub mod names;
 pub mod party;
+pub mod places;
 pub mod progress;
