@@ -1,0 +1,124 @@
+# ryu-frontend
+
+A minimal libretro frontend for **Boundless Black 2** (a Black 2 / B2W2 hack).
+It is the first spike of `ryu`: it proves that an unmodified melonDS DS core can
+be driven from Rust, that the keyboard/touch input mapping works, and that the
+B2W2 party block can be read out of the emulator's RAM without any game-specific
+hooks in the core.
+
+Rust: `retro-rs` (libretro host) + `sdl3` (window, audio, input).
+
+## Build
+
+```sh
+cargo build --release
+```
+
+System SDL3 (≥ 3.2) must be installed; the crate links it dynamically.
+`rust/ryu-frontend/target/` is gitignored.
+
+## Run
+
+```sh
+./target/release/ryu-frontend <core.so> <rom.nds>
+```
+
+Example with the local core and a ROM kept outside the repo:
+
+```sh
+./target/release/ryu-frontend \
+  ../../tools/native/linux-x64/melondsds_libretro.so \
+  "$HOME/Downloads/Boundless Black 2.nds"
+```
+
+Headless (no window, no audio; useful in CI or over SSH):
+
+```sh
+./target/release/ryu-frontend <core.so> <rom.nds> --headless 600
+```
+
+If the window cannot be created the binary prints the SDL error and falls back
+to 300 headless frames, so the RAM dump still gets exercised.
+
+### Options
+
+| Option | Effect |
+| --- | --- |
+| `--sav <file>` | Load this battery save into the core before the first frame and write it back on exit (like RetroArch's `.srm`). A missing file starts without a save. |
+| `--headless <frames>` | Run that many frames with no window or audio. |
+| `--tap <button>:<frames>` | Headless only: press `a`, `b`, `x`, `y`, `l`, `r`, `start`, `select`, `up`, `down`, `left` or `right` for 6 frames every N frames, to get past the title screen and menus. |
+| `--shot <file.ppm>` | Write the last frame as a binary PPM at the end. |
+| `--dump-ram <file>` | Write DS main RAM (4 MB from `0x02000000`) at the end. |
+
+Smoke test against a real save (use a copy: the save is written back on exit):
+
+```sh
+cp "my game.sav" /tmp/test.sav
+./target/release/ryu-frontend <core.so> <rom.nds> --sav /tmp/test.sav \
+  --headless 3000 --tap a:90 --shot /tmp/last.ppm
+```
+
+The build is a debug build by default; melonDS DS runs much slower unoptimized,
+so use `--release` for playable speed.
+
+## Key map
+
+| DS button | Key          |
+| --------- | ------------ |
+| D-pad     | Arrow keys   |
+| A         | `X`          |
+| B         | `Z`          |
+| X         | `S`          |
+| Y         | `A`          |
+| L         | `Q`          |
+| R         | `W`          |
+| Start     | `Enter`      |
+| Select    | `Right Shift`|
+
+`Escape` quits. Holding the left mouse button over the **bottom screen** sends a
+touch at that position (libretro pointer coordinates, `-0x7fff..0x7fff`).
+
+Both DS screens are shown as the core lays them out (256×384, top over bottom),
+scaled 2× into the window. Audio is streamed from the core's samples through a
+bounded queue, so a slow audio device never throttles emulation.
+
+## RAM dump
+
+Every ~2 seconds the frontend prints, on stdout:
+
+```text
+[ram f240] src=memory_map ptr=0x02239CC4 count=0
+[ram f240] slot0=<440 hex chars>
+... one line per slot, six slots
+```
+
+* `ptr` is the `u32` at `0x02000024` (the B2W2 save-block pointer).
+* `count` is the `u32` at `ptr + 0x19724` (party count).
+* `slotN` is the raw 220-byte party record at `ptr + 0x19728 + N * 220`,
+  lowercase hex with no separators.
+* Boundless Black 2 (ROM game code `IMWE`, read from the `.nds` header) keeps
+  the party block 0xD0 bytes later: count at `ptr + 0x197F4`, slots at
+  `ptr + 0x197F8`. The game code and the chosen offset are printed on stderr at
+  start. Found by scanning a live RAM dump for checksummed party blocks.
+
+The block is read through the core's libretro memory map (`memory_ref`), and the
+printed `src=` says which path was used: `memory_map`, or `system_ram` when the
+core does not expose DS main RAM in its map (index 0 of `system_ram_ref()` is
+then treated as `0x02000000`).
+
+A pointer outside `0x02000000..0x02400000`, or one whose whole party block does
+not fit in main RAM, is printed and skipped instead of read.
+
+## Layout
+
+| File            | Contents                                                     |
+| --------------- | ------------------------------------------------------------ |
+| `src/main.rs`   | CLI, window/audio/input loop, framebuffer conversion          |
+| `src/input.rs`  | keyboard → joypad map, mouse → pointer map (unit-tested)      |
+| `src/ram.rs`    | DS address math, pointer validation, party dump (unit-tested) |
+
+```sh
+cargo test
+```
+
+License: GPL-3.0-or-later.

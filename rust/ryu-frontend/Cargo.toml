@@ -1,0 +1,10 @@
+[package]
+name = "ryu-frontend"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Minimal libretro frontend for Boundless Black 2 (ryu)"
+
+[dependencies]
+retro-rs = { version = "0.7.1", default-features = false }
+sdl3 = "0.23"
