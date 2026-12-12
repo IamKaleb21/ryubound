@@ -2,11 +2,11 @@
 
 A minimal libretro frontend for **Boundless Black 2** (a Black 2 / B2W2 hack).
 It is the first spike of `ryu`: it proves that an unmodified melonDS DS core can
-be driven from Rust, that the keyboard/touch input mapping works, and that the
-B2W2 party block can be read out of the emulator's RAM without any game-specific
+be driven from Rust, that the keyboard/touch/gamepad input mapping works, and that
+the B2W2 party block can be read out of the emulator's RAM without any game-specific
 hooks in the core.
 
-Rust: `retro-rs` (libretro host) + `sdl3` (window, audio, input).
+Rust: `retro-rs` (libretro host) + `sdl3` (window, audio, input, gamepads).
 
 ## Build
 
@@ -103,13 +103,63 @@ so use `--release` for playable speed.
 | R         | `W`          |
 | Start     | `Enter`      |
 | Select    | `Right Shift`|
+| Turbo     | `T`          |
+| Pause     | `P`          |
 
-`Escape` quits. Holding the left mouse button over the **bottom screen** sends a
+`Escape` quits. `T` and `P` are hotkeys, not DS buttons: `T` steps the
+fast-forward speed 1× → 2× → 3× → 4× → 1×, and `P` stops and resumes emulation
+(see [Controllers](#controllers) for why those two).
+
+Holding the left mouse button over the **bottom screen** sends a
 touch at that position (libretro pointer coordinates, `-0x7fff..0x7fff`).
 
 Both DS screens are shown as the core lays them out (256×384, top over bottom),
 scaled 2× into the window. Audio is streamed from the core's samples through a
 bounded queue, so a slow audio device never throttles emulation.
+
+## Controllers
+
+Plug a pad in and play: SDL gamepads are picked up at start and hot-plugged
+while the game runs, and the first suitable one plays. A device that is not a
+controller — a USB microphone with buttons, a headset — never takes the game
+over (`pad::pick`, ported from souldew's `pickPad`).
+
+Buttons are mapped **by position**, never by the letter printed on them, so a
+Switch pad, an Xbox pad and a generic pad all put DS `A` under the right thumb.
+This is souldew's default `nintendo` preset (`web/lib/controls.mjs`,
+`PAD_PRESETS`): "where the buttons sit on a Game Boy Advance / DS: A right,
+B bottom, X top, Y left".
+
+| DS     | Pad button (SDL position)     | Printed as                |
+| ------ | ----------------------------- | ------------------------- |
+| A      | East (right face button)      | A (Xbox) / ○ / A (Switch) |
+| B      | South (bottom face button)    | A (Xbox) / ✕ / B (Switch) |
+| X      | North (top face button)       | Y (Xbox) / △ / X (Switch) |
+| Y      | West (left face button)       | X (Xbox) / □ / Y (Switch) |
+| L / R  | Left / right shoulder         | LB / RB, L1 / R1, L / R   |
+| Start  | Start                         | Menu / Options / +        |
+| Select | Back                          | View / Create / −         |
+| D-pad  | D-pad, and the **left stick** |                           |
+
+The left stick drives the d-pad past half its travel — the deadzone souldew
+uses (`lx < -0.5` / `lx > 0.5`) — so both directions work and a diagonal holds
+two of them.
+
+Hotkeys, on the same defaults as souldew (`PAD_HOTKEY_DEFAULTS`):
+
+| Action | Pad                     | Keyboard |
+| ------ | ----------------------- | -------- |
+| Turbo  | Right trigger (ZR / RT) | `T`      |
+| Pause  | Left trigger (ZL / LT)  | `P`      |
+| Pause  | Guide / Home — always   |          |
+
+`turbo` is souldew's `turbo` action, not "fast-forward while held": each press
+steps the speed 1× → 2× → 3× → 4× → 1× (`play.mjs`: "the next step up, after
+the highest back to 1×"), and the emulator runs that many frames per displayed
+one. Sound is muted while paused and while fast-forwarding, as RetroArch's
+fast-forward is. Pause stops stepping frames while the window keeps drawing and
+answering; `P` or the left trigger resumes. Both states show in the window
+title. There is no rebinding UI: these are only the defaults souldew ships.
 
 ## Team read-out
 
@@ -155,6 +205,7 @@ not fit in main RAM, is printed and skipped instead of read.
 | `src/main.rs`   | thin CLI: parse args, call `ryu_frontend::run`                 |
 | `src/sram.rs`   | battery save: backups, atomic periodic/exit writes (unit-tested) |
 | `src/input.rs`  | keyboard → joypad map, mouse → pointer map (unit-tested)      |
+| `src/pad.rs`    | gamepad → joypad map, left stick → d-pad, hotkeys, device choice (unit-tested) |
 | `src/ram.rs`    | DS address math, pointer validation, party dump (unit-tested) |
 
 ```sh

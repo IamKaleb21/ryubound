@@ -144,6 +144,32 @@ mod tests {
         assert_eq!(joypad_id(Keycode::Escape), None);
     }
 
+    /// The documented keyboard map, complete: adding gamepad support must not move a key,
+    /// and the new turbo / pause hotkeys (`T`, `P`) must not be DS buttons.
+    #[test]
+    fn keyboard_map_is_unchanged_and_the_hotkeys_are_not_buttons() {
+        let documented = [
+            (Keycode::Up, "up", 4u32),
+            (Keycode::Down, "down", 5),
+            (Keycode::Left, "left", 6),
+            (Keycode::Right, "right", 7),
+            (Keycode::X, "A", 8),
+            (Keycode::Z, "B", 0),
+            (Keycode::S, "X", 9),
+            (Keycode::A, "Y", 1),
+            (Keycode::Q, "L", 10),
+            (Keycode::W, "R", 11),
+            (Keycode::Return, "Start", 3),
+            (Keycode::RShift, "Select", 2),
+        ];
+        for (code, name, id) in documented {
+            assert_eq!(joypad_id(code), Some(id), "{name} on {code:?}");
+        }
+        assert_eq!(joypad_id(Keycode::T), None, "T is the turbo hotkey");
+        assert_eq!(joypad_id(Keycode::P), None, "P is the pause hotkey");
+        assert_eq!(button_mask([Keycode::T, Keycode::P]), 0);
+    }
+
     #[test]
     fn mask_sets_only_pressed_buttons() {
         let mask = button_mask([Keycode::X, Keycode::Left]);

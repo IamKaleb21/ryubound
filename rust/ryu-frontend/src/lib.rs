@@ -1,15 +1,16 @@
 //! Minimal libretro frontend for Boundless Black 2.
 //!
 //! `ryu-frontend <core.so> <rom.nds>` opens a window running the ROM with sound,
-//! maps the keyboard to the DS buttons and the mouse (on the bottom screen) to
-//! the touch screen, and every ~2 seconds dumps the B2W2 party block read out of
-//! the core's memory map.
+//! maps the keyboard and any SDL gamepad to the DS buttons and the mouse (on the
+//! bottom screen) to the touch screen, and every ~2 seconds dumps the B2W2 party
+//! block read out of the core's memory map.
 //!
 //! `ryu-frontend <core.so> <rom.nds> --headless <frames>` skips SDL entirely and
 //! only proves the core loads and the RAM dump works.
 
 mod input;
 pub mod net;
+mod pad;
 mod ram;
 mod script;
 mod species;
@@ -25,7 +26,10 @@ use retro_rs::input::{Input, Pointer};
 use retro_rs::libretro::retro_pixel_format::{
     self, RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565, RETRO_PIXEL_FORMAT_XRGB8888,
 };
+use sdl3::GamepadSubsystem;
 use sdl3::event::{Event, WindowEvent};
+use sdl3::gamepad::{Axis, Button, Gamepad};
+use sdl3::joystick::JoystickId;
 use sdl3::keyboard::Keycode;
 use sdl3::mouse::MouseButton;
 use sdl3::pixels::PixelFormat;
@@ -35,6 +39,49 @@ const FALLBACK_HEADLESS_FRAMES: u64 = 300;
 
 /// Window scaling applied to the core's framebuffer.
 const WINDOW_SCALE: u32 = 2;
+
+/// The window title with the playback state appended.
+const TITLE: &str = "ryu — Boundless Black 2";
+
+/// Every pad button the DS has (read once per frame, mapped by `pad::joypad_id`).
+const PAD_BUTTONS: [Button; 12] = [
+    Button::South,
+    Button::East,
+    Button::North,
+    Button::West,
+    Button::LeftShoulder,
+    Button::RightShoulder,
+    Button::Back,
+    Button::Start,
+    Button::DPadUp,
+    Button::DPadDown,
+    Button::DPadLeft,
+    Button::DPadRight,
+];
+
+/// The buttons counted when judging how much a device looks like a controller
+/// (`pad::score`: ten or more earn a point).
+const SCORED_BUTTONS: [Button; 16] = [
+    Button::South,
+    Button::East,
+    Button::North,
+    Button::West,
+    Button::Back,
+    Button::Guide,
+    Button::Start,
+    Button::LeftStick,
+    Button::RightStick,
+    Button::LeftShoulder,
+    Button::RightShoulder,
+    Button::DPadUp,
+    Button::DPadDown,
+    Button::DPadLeft,
+    Button::DPadRight,
+    Button::Touchpad,
+];
+
+/// Stick axes, counted the same way (two or more earn a point).
+const SCORED_AXES: [Axis; 4] = [Axis::LeftX, Axis::LeftY, Axis::RightX, Axis::RightY];
 
 /// Run the emulator with these options until the window closes (or the headless frames run out).
 pub fn run(args: Args) -> Result<(), String> {
@@ -525,7 +572,7 @@ fn run_windowed(
     let video = sdl.video().map_err(|e| format!("SDL video: {e}"))?;
     let window = video
         .window(
-            "ryu — Boundless Black 2",
+            TITLE,
             fb_w as u32 * WINDOW_SCALE,
             fb_h as u32 * WINDOW_SCALE,
         )
@@ -553,6 +600,7 @@ fn run_windowed(
     let max_queued = (sample_rate * 2.0 * 0.5) as usize;
 
     let mut event_pump = sdl.event_pump().map_err(|e| format!("SDL events: {e}"))?;
+    let mut pads = Pads::new(&sdl);
     let mut held: HashSet<Keycode> = HashSet::new();
     let mut mouse = (0.0f32, 0.0f32);
     let mut mouse_down = false;
@@ -560,6 +608,7 @@ fn run_windowed(
     let frame_time = Duration::from_secs_f64(1.0 / fps);
     let mut next_frame = Instant::now();
     let mut frame: u64 = 0;
+    let mut title = String::new();
 
     loop {
         for event in event_pump.poll_iter() {
@@ -570,6 +619,17 @@ fn run_windowed(
                     repeat: false,
                     ..
                 } => return Ok(()),
+                // The two hotkeys, as souldew's `turbo` and `pause` actions (see README).
+                Event::KeyDown {
+                    keycode: Some(Keycode::T),
+                    repeat: false,
+                    ..
+                } => pads.apply(pad::Hotkey::Turbo),
+                Event::KeyDown {
+                    keycode: Some(Keycode::P),
+                    repeat: false,
+                    ..
+                } => pads.apply(pad::Hotkey::Pause),
                 Event::KeyDown {
                     keycode: Some(code),
                     repeat: false,
@@ -592,6 +652,8 @@ fn run_windowed(
                     mouse_btn: MouseButton::Left,
                     ..
                 } => mouse_down = false,
+                // Hot-plug: the best connected device plays, as `pad::pick` decides.
+                Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pads.refresh(),
                 Event::Window {
                     win_event: WindowEvent::FocusLost,
                     ..
@@ -602,8 +664,17 @@ fn run_windowed(
                 _ => {}
             }
         }
+        for hotkey in pads.hotkeys() {
+            pads.apply(hotkey);
+        }
+        let wanted = pads.title(TITLE);
+        if wanted != title {
+            let _ = canvas.window_mut().set_title(&wanted);
+            title = wanted;
+        }
 
-        let buttons = input::buttons_from_mask(input::button_mask(held.iter().copied()));
+        let buttons =
+            input::buttons_from_mask(input::button_mask(held.iter().copied()) | pads.mask());
         let pointer = if mouse_down {
             let (win_w, win_h) = canvas.window().size();
             let scale_x = fb_w as f32 / win_w as f32;
@@ -619,7 +690,16 @@ fn run_windowed(
             pointer,
             ..Input::default()
         }];
-        emu.run(&inputs);
+        // Paused: no frame runs, but the window keeps drawing and answering. At N× the
+        // emulator runs N frames per displayed one (souldew's turbo steps 2/3/4).
+        for _ in 0..pads.frames_per_tick() {
+            emu.run(&inputs);
+            frame += 1;
+            dump.tick(emu, frame);
+            if let Some(saver) = saver.as_mut() {
+                saver.tick(emu, frame)?;
+            }
+        }
 
         let converted = emu.peek_framebuffer(|src| {
             convert(
@@ -637,15 +717,14 @@ fn run_windowed(
             canvas.present();
         }
 
+        // Drained either way (the core's buffer must not grow), played only at 1×.
         let samples = emu.peek_audio_sample(<[i16]>::to_vec);
         if let Some(audio) = audio_output.as_ref() {
-            audio.push(&samples, max_queued);
-        }
-
-        frame += 1;
-        dump.tick(emu, frame);
-        if let Some(saver) = saver.as_mut() {
-            saver.tick(emu, frame)?;
+            if pads.silent() {
+                audio.clear();
+            } else {
+                audio.push(&samples, max_queued);
+            }
         }
 
         next_frame += frame_time;
@@ -654,6 +733,197 @@ fn run_windowed(
             std::thread::sleep(next_frame - now);
         } else {
             next_frame = now;
+        }
+    }
+}
+
+/// The pad that plays, plus the frontend-wide switches its hotkeys flip.
+///
+/// The mapping, the stick deadzone, the hotkeys and the choice of device live in
+/// [`pad`] (unit-tested without hardware); this only opens SDL gamepads, polls them
+/// and keeps the last state for press edges.
+struct Pads {
+    subsystem: Option<GamepadSubsystem>,
+    current: Option<(JoystickId, Gamepad)>,
+    /// Emulator frames per displayed frame: 1×, 2×, 3× or 4×.
+    turbo: u8,
+    paused: bool,
+    /// Last poll's hotkey state, to act on the press only.
+    prev_guide: bool,
+    prev_left_trigger: bool,
+    prev_right_trigger: bool,
+}
+
+impl Pads {
+    fn new(sdl: &sdl3::Sdl) -> Pads {
+        let subsystem = match sdl.gamepad() {
+            Ok(subsystem) => Some(subsystem),
+            Err(err) => {
+                eprintln!("gamepads disabled: {err}");
+                None
+            }
+        };
+        let mut pads = Pads {
+            subsystem,
+            current: None,
+            turbo: 1,
+            paused: false,
+            prev_guide: false,
+            prev_left_trigger: false,
+            prev_right_trigger: false,
+        };
+        pads.refresh();
+        pads
+    }
+
+    /// Pick the pad that plays — the most controller-like connected device, the first
+    /// of equals ([`pad::pick`]) — and drop the others. Runs at start and on hot-plug.
+    fn refresh(&mut self) {
+        self.current = None;
+        self.prev_guide = false;
+        self.prev_left_trigger = false;
+        self.prev_right_trigger = false;
+        let Some(subsystem) = &self.subsystem else {
+            return;
+        };
+        let Ok(ids) = subsystem.gamepads() else {
+            return;
+        };
+        let mut opened: Vec<(JoystickId, Gamepad)> = Vec::new();
+        for id in ids {
+            match subsystem.open(id) {
+                Ok(gamepad) => opened.push((id, gamepad)),
+                Err(err) => eprintln!("gamepad {id:?}: cannot open ({err})"),
+            }
+        }
+        let names: Vec<String> = opened
+            .iter()
+            .map(|(_, gamepad)| gamepad.name().unwrap_or_default())
+            .collect();
+        let candidates: Vec<pad::Candidate<'_>> = opened
+            .iter()
+            .zip(&names)
+            .map(|((id, gamepad), name)| pad::Candidate {
+                name,
+                vendor: gamepad.vendor_id(),
+                standard: subsystem.mapping_for_id(*id).is_some(),
+                buttons: SCORED_BUTTONS
+                    .iter()
+                    .filter(|button| gamepad.has_button(**button))
+                    .count(),
+                axes: SCORED_AXES
+                    .iter()
+                    .filter(|axis| gamepad.has_axis(**axis))
+                    .count(),
+            })
+            .collect();
+        let Some(index) = pad::pick(&candidates) else {
+            if !opened.is_empty() {
+                eprintln!(
+                    "gamepad: {} device(s) connected but none looks like a controller",
+                    opened.len()
+                );
+            }
+            return;
+        };
+        let name = names[index].clone();
+        let (buttons, axes) = (candidates[index].buttons, candidates[index].axes);
+        let (id, gamepad) = opened.swap_remove(index);
+        eprintln!(
+            "gamepad: {name} connected ({buttons} buttons, {axes} axes; buttons by position, A on the right)"
+        );
+        self.current = Some((id, gamepad));
+    }
+
+    /// The buttons held right now, as a libretro joypad mask (d-pad included).
+    fn mask(&self) -> u16 {
+        let Some((_, gamepad)) = &self.current else {
+            return 0;
+        };
+        let mut mask = 0u16;
+        for button in PAD_BUTTONS {
+            if gamepad.button(button)
+                && let Some(id) = pad::joypad_id(button)
+            {
+                mask |= 1 << id;
+            }
+        }
+        mask | pad::stick_mask(gamepad.axis(Axis::LeftX), gamepad.axis(Axis::LeftY))
+    }
+
+    /// Hotkeys pressed since the last poll (a press, not a hold).
+    fn hotkeys(&mut self) -> Vec<pad::Hotkey> {
+        let (guide, left_trigger, right_trigger) = match &self.current {
+            Some((_, gamepad)) => (
+                gamepad.button(Button::Guide),
+                gamepad.axis(Axis::TriggerLeft),
+                gamepad.axis(Axis::TriggerRight),
+            ),
+            None => (false, 0, 0),
+        };
+        let left = pad::axis_hotkey(Axis::TriggerLeft, left_trigger);
+        let right = pad::axis_hotkey(Axis::TriggerRight, right_trigger);
+        let mut pressed = Vec::new();
+        if guide
+            && !self.prev_guide
+            && let Some(hotkey) = pad::button_hotkey(Button::Guide)
+        {
+            pressed.push(hotkey);
+        }
+        if left.is_some()
+            && !self.prev_left_trigger
+            && let Some(hotkey) = left
+        {
+            pressed.push(hotkey);
+        }
+        if right.is_some()
+            && !self.prev_right_trigger
+            && let Some(hotkey) = right
+        {
+            pressed.push(hotkey);
+        }
+        self.prev_guide = guide;
+        self.prev_left_trigger = left.is_some();
+        self.prev_right_trigger = right.is_some();
+        pressed
+    }
+
+    /// Pause toggles stepping, turbo steps the speed: souldew's `pause` (a toggle) and
+    /// `turbo` (1× → 2× → 3× → 4× → 1×, `play.mjs`).
+    fn apply(&mut self, hotkey: pad::Hotkey) {
+        match hotkey {
+            pad::Hotkey::Pause => {
+                self.paused = !self.paused;
+                eprintln!("pause: {}", if self.paused { "paused" } else { "running" });
+            }
+            pad::Hotkey::Turbo => {
+                self.turbo = pad::turbo_after_step(self.turbo);
+                eprintln!("turbo: {}x", self.turbo);
+            }
+        }
+    }
+
+    /// Emulator frames to run per displayed frame: none while paused.
+    fn frames_per_tick(&self) -> u64 {
+        if self.paused {
+            0
+        } else {
+            u64::from(self.turbo)
+        }
+    }
+
+    /// Audio stays silent while paused and while fast-forwarding (the core's samples
+    /// would run at the turbo speed, as RetroArch's fast-forward mutes too).
+    fn silent(&self) -> bool {
+        self.paused || self.turbo > 1
+    }
+
+    /// The window title with the playback state, so pause and turbo are visible.
+    fn title(&self, base: &str) -> String {
+        match (self.paused, self.turbo) {
+            (true, _) => format!("{base} — paused"),
+            (false, 1) => base.to_string(),
+            (false, turbo) => format!("{base} — ▶▶ {turbo}×"),
         }
     }
 }
@@ -697,6 +967,13 @@ impl AudioOutput {
             while queue.len() > max_queued {
                 queue.pop_front();
             }
+        }
+    }
+
+    /// Drop what is queued, so pause and fast-forward fall silent at once.
+    fn clear(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
         }
     }
 }
