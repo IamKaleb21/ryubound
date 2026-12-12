@@ -24,15 +24,28 @@ pub fn hello(cfg: &RelayConfig) -> String {
     json!({ "type": "hello", "room": cfg.room, "player": cfg.player }).to_string()
 }
 
-/// One `state` message: the team (`party[]`), zone id, place name and badges (`null` while unknown).
-pub fn state_message(
-    party: Value,
-    zone: Option<u16>,
-    place: Option<&str>,
-    badges: Option<u8>,
-) -> String {
-    json!({ "type": "state", "party": party, "zone": zone, "place": place, "badges": badges })
-        .to_string()
+/// What one player sends; `None` fields go out as `null` (unknown).
+#[derive(Debug, Default)]
+pub struct State<'a> {
+    /// `party[]` as `ryu_core::party::party_json` builds it.
+    pub party: Value,
+    pub zone: Option<u16>,
+    pub place: Option<&'a str>,
+    pub badges: Option<u8>,
+    pub battle: Option<bool>,
+}
+
+/// One `state` message.
+pub fn state_message(state: &State<'_>) -> String {
+    json!({
+        "type": "state",
+        "party": state.party,
+        "zone": state.zone,
+        "place": state.place,
+        "badges": state.badges,
+        "battle": state.battle,
+    })
+    .to_string()
 }
 
 /// Reconnect delay after `failures` failed attempts in a row: 1 s doubling up to 30 s.
@@ -151,17 +164,19 @@ mod tests {
     }
 
     #[test]
-    fn state_carries_party_zone_and_badges() {
-        let msg = state_message(
-            json!([{ "species": 1 }]),
-            Some(443),
-            Some("Pueblo Ocre"),
-            None,
-        );
+    fn state_carries_party_zone_place_badges_and_battle() {
+        let msg = state_message(&State {
+            party: json!([{ "species": 1 }]),
+            zone: Some(443),
+            place: Some("Pueblo Ocre"),
+            badges: None,
+            battle: Some(true),
+        });
         let v: Value = serde_json::from_str(&msg).expect("json");
         assert_eq!(
             v,
-            json!({ "type": "state", "party": [{ "species": 1 }], "zone": 443, "place": "Pueblo Ocre", "badges": null })
+            json!({ "type": "state", "party": [{ "species": 1 }], "zone": 443, "place": "Pueblo Ocre",
+                    "badges": null, "battle": true })
         );
     }
 

@@ -39,11 +39,11 @@ Viewer joining the same room (the page does this — no `player`, so it receives
 
 The player's state. The payload is opaque: the relay stores the whole object, exactly as sent, and never interprets
 `party`, `zone` or `badges` (that is the page's and the frontend's business). The page shows `name` (falling back to
-`#species`) under the nickname and `place` (falling back to the `zone` id); `ryu-frontend` reads both names from the ROM.
+`#species`) under the nickname `place` (falling back to the `zone` id), the held `item`, and "In battle" when `battle` is `true`; `ryu-frontend` reads the names from the ROM.
 
 ```json
-{"type": "state", "zone": 443, "place": "Pueblo Ocre", "badges": 3,
- "party": [{"species": 25, "name": "Pikachu", "nickname": "Sparky", "level": 12, "hp": 30, "maxHp": 35, "dead": false}]}
+{"type": "state", "zone": 443, "place": "Pueblo Ocre", "badges": 3, "battle": false,
+ "party": [{"species": 25, "name": "Pikachu", "nickname": "Sparky", "level": 12, "hp": 30, "maxHp": 35, "item": "Oran Berry", "dead": false}]}
 ```
 
 The relay answers every change with a snapshot to every client of the room, and one to a client right after it joins:

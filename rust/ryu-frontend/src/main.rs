@@ -111,6 +111,7 @@ fn run() -> Result<(), String> {
         tracker: ryu_core::party::PartyTracker::new(table),
         names,
         places,
+        battle: battle_flag(&args.rom),
         game_code: code.clone(),
         relay: args.relay.clone().map(net::Relay::spawn),
         hex: args.hex,
@@ -198,6 +199,8 @@ struct Reporter {
     /// Reported species number → name.
     names: std::collections::HashMap<u32, String>,
     places: Option<ryu_core::places::Places>,
+    /// Where the game keeps its in-battle flag, found in the ROM's overlays.
+    battle: Option<ryu_core::battle::BattleFlag>,
     game_code: Vec<u8>,
     relay: Option<net::Relay>,
     hex: bool,
@@ -224,17 +227,26 @@ impl Reporter {
         match self.tracker.update(core) {
             Ok(Some(team)) => {
                 let badges = ryu_core::progress::badges(view.data, &self.game_code);
+                let battle = self
+                    .battle
+                    .as_ref()
+                    .and_then(|flag| ryu_core::battle::in_battle(view.data, flag));
                 let (zone, place) = checked_zone(
                     ryu_core::progress::zone(view.data, &self.game_code),
                     self.places.as_ref(),
                 );
                 println!(
-                    "[team f{frame}] zone {} badges {} | {}",
+                    "[team f{frame}] zone {} badges {}{} | {}",
                     zone.map_or("?".into(), |z| match place {
                         Some(p) => format!("{z} ({p})"),
                         None => z.to_string(),
                     }),
                     badges.map_or("?".into(), |b| b.to_string()),
+                    if battle == Some(true) {
+                        " [battle]"
+                    } else {
+                        ""
+                    },
                     team_summary(&team)
                 );
                 if let Some(relay) = &mut self.relay {
@@ -244,13 +256,35 @@ impl Reporter {
                             member["name"] = serde_json::Value::from(name.as_str());
                         }
                     }
-                    relay.send(net::state_message(party, zone, place, badges));
+                    relay.send(net::state_message(&net::State {
+                        party,
+                        zone,
+                        place,
+                        badges,
+                        battle,
+                    }));
                 }
             }
             Ok(None) => println!("[team f{frame}] no team"),
             Err(err) => eprintln!("[team f{frame}] cannot read the team: {err}"),
         }
     }
+}
+
+/// The in-battle flag of this ROM. The ROM is memory-mapped, so only the header, the overlay
+/// table and the overlays are read from disk, not the whole cartridge.
+fn battle_flag(rom: &std::path::Path) -> Option<ryu_core::battle::BattleFlag> {
+    let file = std::fs::File::open(rom).ok()?;
+    // SAFETY: the mapping is read-only and dropped before this function returns; ryu never writes
+    // the ROM, and a file changed by another program meanwhile can only make the search fail,
+    // which `from_rom` reports as `None`.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let flag = ryu_core::battle::BattleFlag::from_rom(&map);
+    match &flag {
+        Some(_) => eprintln!("battle: in-battle flag found in the ROM's overlays"),
+        None => eprintln!("battle: no in-battle flag in this ROM; battle state unknown"),
+    }
+    flag
 }
 
 /// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
@@ -839,6 +873,7 @@ mod tests {
             hp,
             max_hp: 22,
             is_egg: false,
+            item: None,
             dead,
         };
         assert_eq!(
