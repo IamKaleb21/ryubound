@@ -4,11 +4,24 @@
 //! through a channel. The thread connects, says `hello`, sends the latest state, and reconnects
 //! with a growing delay when the relay goes away.
 
+use std::io;
+use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tungstenite::Message;
+use tungstenite::stream::MaybeTlsStream;
+
+/// How long one socket read waits before the loop looks at the outgoing queue again.
+const READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How long one socket write may take before the connection is judged dead.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often an idle connection is pinged, so a connection the relay dropped is noticed.
+const PING_EVERY: Duration = Duration::from_secs(15);
 
 /// Where and as whom to connect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,17 +48,31 @@ pub struct State<'a> {
     pub battle: Option<bool>,
 }
 
-/// One `state` message.
-pub fn state_message(state: &State<'_>) -> String {
+/// One state message of `kind` (`state` to the relay, `me` to the page): the same fields either way.
+fn state_json(kind: &str, state: &State<'_>) -> Value {
     json!({
-        "type": "state",
+        "type": kind,
         "party": state.party,
         "zone": state.zone,
         "place": state.place,
         "badges": state.badges,
         "battle": state.battle,
     })
-    .to_string()
+}
+
+/// One `state` message: what this player sends to the relay.
+pub fn state_message(state: &State<'_>) -> String {
+    state_json("state", state).to_string()
+}
+
+/// One `me` message: this player's own state for the page's panel.
+pub fn me_message(state: &State<'_>) -> String {
+    state_json("me", state).to_string()
+}
+
+/// One `status` message: the playback switches and the pad that plays, for the page.
+pub fn status_message(paused: bool, speed: u8, pad: Option<&str>) -> String {
+    json!({ "type": "status", "paused": paused, "speed": speed, "pad": pad }).to_string()
 }
 
 /// Reconnect delay after `failures` failed attempts in a row: 1 s doubling up to 30 s.
@@ -73,13 +100,20 @@ pub struct Relay {
 impl Relay {
     /// Start the background thread. It keeps trying to connect for the life of the program.
     pub fn spawn(cfg: RelayConfig) -> Relay {
+        Self::spawn_inbox(cfg).0
+    }
+
+    /// Start the background thread and also return what the room sends back: the relay's
+    /// `snapshot` and `presence` messages, unchanged.
+    pub fn spawn_inbox(cfg: RelayConfig) -> (Relay, Receiver<String>) {
         ensure_tls();
         let (tx, rx) = mpsc::channel();
+        let (inbox, incoming) = mpsc::channel();
         thread::Builder::new()
             .name("ryu-relay-client".into())
-            .spawn(move || run(cfg, rx))
+            .spawn(move || run(cfg, rx, inbox))
             .expect("spawn the relay client thread");
-        Relay { tx, last: None }
+        (Relay { tx, last: None }, incoming)
     }
 
     /// Queue a state message; identical consecutive states are not sent again.
@@ -92,12 +126,12 @@ impl Relay {
     }
 }
 
-fn run(cfg: RelayConfig, rx: Receiver<String>) {
+fn run(cfg: RelayConfig, rx: Receiver<String>, inbox: Sender<String>) {
     let mut latest: Option<String> = None;
     let mut failures = 0u32;
     loop {
-        match tungstenite::connect(cfg.url.as_str()) {
-            Ok((mut ws, _)) => {
+        match connect(&cfg.url) {
+            Ok(mut ws) => {
                 eprintln!(
                     "relay: connected to {} as {} in room {}",
                     cfg.url, cfg.player, cfg.room
@@ -107,17 +141,27 @@ fn run(cfg: RelayConfig, rx: Receiver<String>) {
                 if let (true, Some(msg)) = (ok, &latest) {
                     ok = ws.send(msg.clone().into()).is_ok();
                 }
+                let mut last_ping = Instant::now();
                 while ok {
-                    match rx.recv_timeout(Duration::from_secs(15)) {
+                    // Read what the room broadcasts before sending: the relay answers a hello with
+                    // the room's snapshot and presence, and keeps both coming as players change.
+                    ok = pump(&mut ws, &inbox);
+                    if !ok {
+                        break;
+                    }
+                    match rx.recv_timeout(READ_TIMEOUT) {
                         Ok(msg) => {
                             ok = ws.send(msg.clone().into()).is_ok();
                             latest = Some(msg);
                         }
                         // Keep the connection alive while the team does not change.
                         Err(RecvTimeoutError::Timeout) => {
-                            ok = ws
-                                .send(tungstenite::Message::Ping(Vec::new().into()))
-                                .is_ok()
+                            if last_ping.elapsed() >= PING_EVERY {
+                                last_ping = Instant::now();
+                                ok = ws
+                                    .send(Message::Ping(Vec::new().into()))
+                                    .is_ok();
+                            }
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -141,6 +185,59 @@ fn run(cfg: RelayConfig, rx: Receiver<String>) {
         thread::sleep(backoff(failures));
     }
 }
+
+/// Connect and put a read and a write timeout on the socket, so the loop never blocks on a silent
+/// connection and a write to a dead one fails instead of hanging.
+fn connect(
+    url: &str,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    let (mut ws, _) = tungstenite::connect(url)?;
+    set_timeouts(ws.get_mut());
+    Ok(ws)
+}
+
+/// Set the socket's timeouts, plain or behind TLS.
+fn set_timeouts(stream: &mut MaybeTlsStream<TcpStream>) {
+    let tcp = match stream {
+        MaybeTlsStream::Plain(tcp) => tcp,
+        MaybeTlsStream::Rustls(tls) => &mut tls.sock,
+        _ => return,
+    };
+    let _ = tcp.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
+}
+
+/// Forward every text message that arrived since the last call. `false` once the connection is gone.
+fn pump<T: std::io::Read + std::io::Write>(
+    ws: &mut tungstenite::WebSocket<T>,
+    inbox: &Sender<String>,
+) -> bool {
+    loop {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                // The page gets the relay's own envelope (`snapshot`, `presence`) unchanged.
+                let _ = inbox.send(text.to_string());
+            }
+            Ok(Message::Close(_)) => return false,
+            // Ping, Pong, Binary and Frame: nothing the page shows. Tungstenite queues the pong a
+            // ping asks for; the flush writes it.
+            Ok(_) => {
+                if ws.flush().is_err() {
+                    return false;
+                }
+            }
+            Err(tungstenite::Error::Io(err))
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                // The read timeout: no message this time, the connection is fine.
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -178,6 +275,97 @@ mod tests {
             json!({ "type": "state", "party": [{ "species": 1 }], "zone": 443, "place": "Pueblo Ocre",
                     "badges": null, "battle": true })
         );
+    }
+
+    #[test]
+    fn me_carries_the_same_fields_under_its_own_type() {
+        let msg = me_message(&State {
+            party: json!([{ "key": "k", "species": 1, "name": "BULBASAUR", "nickname": "BULBA",
+                           "level": 11, "hp": 33, "maxHp": 33, "item": null, "isEgg": false,
+                           "dead": false }]),
+            zone: Some(443),
+            place: Some("Pueblo Ocre"),
+            badges: Some(2),
+            battle: Some(false),
+        });
+        let v: Value = serde_json::from_str(&msg).expect("json");
+        assert_eq!(
+            v,
+            json!({ "type": "me",
+                    "party": [{ "key": "k", "species": 1, "name": "BULBASAUR", "nickname": "BULBA",
+                                "level": 11, "hp": 33, "maxHp": 33, "item": null, "isEgg": false,
+                                "dead": false }],
+                    "zone": 443, "place": "Pueblo Ocre", "badges": 2, "battle": false })
+        );
+        // Nothing known yet: every optional field is present and null, never missing.
+        let empty: Value =
+            serde_json::from_str(&me_message(&State::default())).expect("json");
+        assert_eq!(
+            empty,
+            json!({ "type": "me", "party": null, "zone": null, "place": null, "badges": null,
+                    "battle": null })
+        );
+    }
+
+    #[test]
+    fn status_names_pause_speed_and_pad() {
+        let v: Value = serde_json::from_str(&status_message(true, 3, Some("Pro Controller")))
+            .expect("json");
+        assert_eq!(
+            v,
+            json!({ "type": "status", "paused": true, "speed": 3, "pad": "Pro Controller" })
+        );
+        let keyboard: Value =
+            serde_json::from_str(&status_message(false, 1, None)).expect("json");
+        assert_eq!(
+            keyboard,
+            json!({ "type": "status", "paused": false, "speed": 1, "pad": null })
+        );
+    }
+
+    #[test]
+    fn the_relay_forwards_what_the_room_sends_back() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a client");
+            let mut ws = tungstenite::accept(stream).expect("handshake");
+            let hello = ws.read().expect("hello").into_text().expect("text");
+            assert!(hello.contains(r#""type":"hello""#), "the client said hello: {hello}");
+            ws.send(Message::Text(
+                r#"{"type":"presence","room":"boundless","online":["ana"]}"#.into(),
+            ))
+            .expect("presence");
+            ws.send(Message::Text(
+                r#"{"type":"snapshot","room":"boundless","players":{}}"#.into(),
+            ))
+            .expect("snapshot");
+            // Hold the connection until the client goes away.
+            let _ = ws.read();
+        });
+
+        let (relay, inbox) = Relay::spawn_inbox(RelayConfig {
+            url: format!("ws://127.0.0.1:{port}/ws"),
+            room: "boundless".into(),
+            player: "ana".into(),
+        });
+        let presence = inbox
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the presence message reached the page side");
+        let snapshot = inbox
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the snapshot message reached the page side");
+        assert_eq!(
+            serde_json::from_str::<Value>(&presence).expect("json"),
+            json!({ "type": "presence", "room": "boundless", "online": ["ana"] }),
+            "passed through unchanged"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&snapshot).expect("json"),
+            json!({ "type": "snapshot", "room": "boundless", "players": {} })
+        );
+        drop(relay);
+        let _ = server.join();
     }
 
     #[test]

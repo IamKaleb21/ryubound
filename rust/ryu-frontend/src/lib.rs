@@ -8,13 +8,17 @@
 //! `ryu-frontend <core.so> <rom.nds> --headless <frames>` skips SDL entirely and
 //! only proves the core loads and the RAM dump works.
 
+pub mod clock;
 pub mod input;
 pub mod net;
-mod pad;
+pub mod pad;
 mod ram;
+pub mod report;
 mod script;
 mod species;
 pub mod sram;
+
+use report::Reporter;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -40,6 +44,10 @@ const FALLBACK_HEADLESS_FRAMES: u64 = 300;
 
 /// Window scaling applied to the core's framebuffer.
 const WINDOW_SCALE: u32 = 2;
+
+/// Seconds of sound the audio clock aims to keep queued: half of the half-second buffer, so a late
+/// frame has room above it and a burst has room below it without changing the latency much.
+const AUDIO_TARGET_SECS: f64 = 0.25;
 
 /// The window title with the playback state appended.
 const TITLE: &str = "ryu — Boundless Black 2";
@@ -129,53 +137,19 @@ pub fn run(args: Args) -> Result<(), String> {
         )?,
         None => Vec::new(),
     };
-    let code = game_code(&args.rom)?;
-    // The hack's species table and names, read from the ROM; without them only retail numbers
-    // (1..=649) read as a team.
-    let (table, names) = match (
-        ryu_core::names::species_table(&args.rom),
-        ryu_core::names::species_names_from_file(&args.rom),
-    ) {
-        (Ok(table), Ok(names)) => {
-            eprintln!("species: {} names from the ROM", names.len());
-            (Some(table), names)
-        }
-        (Err(err), _) | (_, Err(err)) => {
-            eprintln!("species: cannot read the ROM's species ({err}); retail numbers only");
-            (None, Vec::new())
-        }
-    };
-    let names = species::by_species(table.as_ref().unwrap_or(&serde_json::Value::Null), &names);
-    // Zone ids → the names the town signs show; also what tells a real zone from boot-time noise.
-    let places = match ryu_core::places::Places::from_file(&args.rom) {
-        Ok(places) => {
-            eprintln!("places: {} zones from the ROM", places.zones());
-            Some(places)
-        }
-        Err(err) => {
-            eprintln!("places: cannot read the ROM's zones ({err}); zone ids only");
-            None
-        }
-    };
-    let mut dump = Reporter {
-        every: ((fps * 2.0).round() as u64).max(1),
-        layout: ram::layout_for_game_code(&code),
-        tracker: ryu_core::party::PartyTracker::new(table),
-        names,
-        places,
-        battle: battle_flag(&args.rom),
-        game_code: code.clone(),
-        relay: args.relay.clone().map(net::Relay::spawn),
-        hex: args.hex,
-    };
-    eprintln!(
-        "game code {:?}: party at ptr + 0x{:X}",
-        String::from_utf8_lossy(&code),
-        dump.layout.slots_offset
-    );
+    let mut dump = Reporter::new(&args.rom, fps, args.hex)?;
+    let mut relay = args.relay.clone().map(net::Relay::spawn);
 
     if let Some(frames) = args.headless {
-        run_headless(&mut emu, frames, &mut dump, args.tap, &steps, saver.as_mut());
+        run_headless(
+            &mut emu,
+            frames,
+            &mut dump,
+            &mut relay,
+            args.tap,
+            &steps,
+            saver.as_mut(),
+        );
     } else if let Err(err) = run_windowed(
         &mut emu,
         fps,
@@ -184,6 +158,7 @@ pub fn run(args: Args) -> Result<(), String> {
         fb_h,
         format,
         &mut dump,
+        &mut relay,
         saver.as_mut(),
     ) {
         eprintln!(
@@ -193,6 +168,7 @@ pub fn run(args: Args) -> Result<(), String> {
             &mut emu,
             FALLBACK_HEADLESS_FRAMES,
             &mut dump,
+            &mut relay,
             args.tap,
             &steps,
             saver.as_mut(),
@@ -258,102 +234,6 @@ pub struct Args {
     pub script: Option<PathBuf>,
 }
 
-/// Reads the team every `every` frames, prints it and sends it to the relay.
-struct Reporter {
-    every: u64,
-    layout: ram::PartyLayout,
-    tracker: ryu_core::party::PartyTracker,
-    /// Reported species number → name.
-    names: std::collections::HashMap<u32, String>,
-    places: Option<ryu_core::places::Places>,
-    /// Where the game keeps its in-battle flag, found in the ROM's overlays.
-    battle: Option<ryu_core::battle::BattleFlag>,
-    game_code: Vec<u8>,
-    relay: Option<net::Relay>,
-    hex: bool,
-}
-
-impl Reporter {
-    fn tick(&mut self, emu: &Emulator, frame: u64) {
-        if !frame.is_multiple_of(self.every) {
-            return;
-        }
-        let view = ram_view(emu);
-        if self.hex {
-            for line in ram::render_dump(&view, self.layout, &format!("[ram f{frame}]")) {
-                println!("{line}");
-            }
-        }
-        let core = view
-            .party_ptr()
-            .and_then(|ptr| ryu_core::party::core_window(view.data, ptr, self.layout.slots_offset));
-        let Some(core) = core else {
-            println!("[team f{frame}] party pointer not readable");
-            return;
-        };
-        match self.tracker.update(core) {
-            Ok(Some(team)) => {
-                let badges = ryu_core::progress::badges(view.data, &self.game_code);
-                let battle = self
-                    .battle
-                    .as_ref()
-                    .and_then(|flag| ryu_core::battle::in_battle(view.data, flag));
-                let (zone, place) = checked_zone(
-                    ryu_core::progress::zone(view.data, &self.game_code),
-                    self.places.as_ref(),
-                );
-                println!(
-                    "[team f{frame}] zone {} badges {}{} | {}",
-                    zone.map_or("?".into(), |z| match place {
-                        Some(p) => format!("{z} ({p})"),
-                        None => z.to_string(),
-                    }),
-                    badges.map_or("?".into(), |b| b.to_string()),
-                    if battle == Some(true) {
-                        " [battle]"
-                    } else {
-                        ""
-                    },
-                    team_summary(&team)
-                );
-                if let Some(relay) = &mut self.relay {
-                    let mut party = ryu_core::party::party_json(&team);
-                    for (member, mon) in party.as_array_mut().into_iter().flatten().zip(&team) {
-                        if let Some(name) = self.names.get(&u32::from(mon.species)) {
-                            member["name"] = serde_json::Value::from(name.as_str());
-                        }
-                    }
-                    relay.send(net::state_message(&net::State {
-                        party,
-                        zone,
-                        place,
-                        badges,
-                        battle,
-                    }));
-                }
-            }
-            Ok(None) => println!("[team f{frame}] no team"),
-            Err(err) => eprintln!("[team f{frame}] cannot read the team: {err}"),
-        }
-    }
-}
-
-/// The in-battle flag of this ROM. The ROM is memory-mapped, so only the header, the overlay
-/// table and the overlays are read from disk, not the whole cartridge.
-fn battle_flag(rom: &std::path::Path) -> Option<ryu_core::battle::BattleFlag> {
-    let file = std::fs::File::open(rom).ok()?;
-    // SAFETY: the mapping is read-only and dropped before this function returns; ryu never writes
-    // the ROM, and a file changed by another program meanwhile can only make the search fail,
-    // which `from_rom` reports as `None`.
-    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-    let flag = ryu_core::battle::BattleFlag::from_rom(&map);
-    match &flag {
-        Some(_) => eprintln!("battle: in-battle flag found in the ROM's overlays"),
-        None => eprintln!("battle: no in-battle flag in this ROM; battle state unknown"),
-    }
-    flag
-}
-
 /// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
 /// it, ids the table does not name (boot-time noise, zones with no sign) are dropped.
 fn checked_zone(
@@ -386,16 +266,6 @@ fn team_summary(team: &[ryu_core::party::Mon]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// The 4-byte game code from the `.nds` header (offset 0x0C).
-fn game_code(rom: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut header = [0u8; 0x10];
-    std::fs::File::open(rom)
-        .and_then(|mut f| f.read_exact(&mut header))
-        .map_err(|err| format!("cannot read the header of {}: {err}", rom.display()))?;
-    Ok(header[0x0C..0x10].to_vec())
 }
 
 /// A button tapped periodically in headless runs.
@@ -567,6 +437,7 @@ fn run_windowed(
     fb_h: usize,
     format: retro_pixel_format,
     dump: &mut Reporter,
+    relay: &mut Option<net::Relay>,
     mut saver: Option<&mut sram::Saver>,
 ) -> Result<(), String> {
     let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
@@ -599,6 +470,10 @@ fn run_windowed(
         });
     // Half a second of stereo samples; enough to absorb jitter, small enough to stay in sync.
     let max_queued = (sample_rate * 2.0 * 0.5) as usize;
+    // The audio clock steers the queue's fill toward half of that buffer, correcting the rate by a
+    // hair so the queue neither starves nor grows as the core's own rate drifts.
+    let mut clock = clock::Clock::new(sample_rate, AUDIO_TARGET_SECS);
+    let mut resampled: Vec<i16> = Vec::new();
 
     let mut event_pump = sdl.event_pump().map_err(|e| format!("SDL events: {e}"))?;
     let mut pads = Pads::new(&sdl);
@@ -696,7 +571,11 @@ fn run_windowed(
         for _ in 0..pads.frames_per_tick() {
             emu.run(&inputs);
             frame += 1;
-            dump.tick(emu, frame);
+            if let Some(state) = dump.poll(emu, frame)
+                && let Some(relay) = relay.as_mut()
+            {
+                relay.send(net::state_message(&state));
+            }
             if let Some(saver) = saver.as_mut() {
                 saver.tick(emu, frame)?;
             }
@@ -724,7 +603,12 @@ fn run_windowed(
             if pads.silent() {
                 audio.clear();
             } else {
-                audio.push(&samples, max_queued);
+                // The queue's fill (in stereo frames) sets the correction; the block is resampled
+                // by that hair and pushed under the same bound as before.
+                #[allow(clippy::cast_precision_loss)]
+                let queued = audio.queued() as f64 / 2.0;
+                clock.process(queued, &samples, &mut resampled);
+                audio.push(&resampled, max_queued);
             }
         }
 
@@ -958,13 +842,15 @@ fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOut
 type SampleQueue = Arc<Mutex<VecDeque<i16>>>;
 
 /// Counters that judge the sound without listening: a callback that ran out of samples
-/// (a crackle), how many samples it filled with silence, and how many a push threw away
-/// because the queue was full.
+/// (a crackle), how many samples it filled with silence, how many a push threw away
+/// because the queue was full, and how full the queue is right now.
 #[derive(Debug, Default)]
 pub struct AudioStats {
     underruns: AtomicU64,
     silent_samples: AtomicU64,
     dropped_samples: AtomicU64,
+    /// Samples waiting in the queue: what the audio clock steers by.
+    queued_samples: AtomicU64,
 }
 
 /// A snapshot of [`AudioStats`], for a host that reports numbers once a second.
@@ -976,6 +862,8 @@ pub struct AudioCounters {
     pub silent_samples: u64,
     /// Samples a push dropped because the queue was at `max_queued`.
     pub dropped_samples: u64,
+    /// Samples in the queue at the moment of the snapshot.
+    pub queued_samples: u64,
 }
 
 impl AudioStats {
@@ -984,6 +872,7 @@ impl AudioStats {
             underruns: self.underruns.load(Ordering::Relaxed),
             silent_samples: self.silent_samples.load(Ordering::Relaxed),
             dropped_samples: self.dropped_samples.load(Ordering::Relaxed),
+            queued_samples: self.queued_samples.load(Ordering::Relaxed),
         }
     }
 }
@@ -1001,11 +890,17 @@ impl AudioOutput {
         push_into(&self.queue, &self.stats, samples, max_queued);
     }
 
+    /// How many samples wait to be played.
+    fn queued(&self) -> usize {
+        self.queue.lock().map_or(0, |queue| queue.len())
+    }
+
     /// Drop what is queued, so pause and fast-forward fall silent at once.
     fn clear(&self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.clear();
         }
+        self.stats.queued_samples.store(0, Ordering::Relaxed);
     }
 
     /// The writing end, for a host that runs the emulator on another thread.
@@ -1032,6 +927,9 @@ fn push_into(queue: &SampleQueue, stats: &AudioStats, samples: &[i16], max_queue
             Ordering::Relaxed,
         );
     }
+    stats
+        .queued_samples
+        .store(u64::try_from(queue.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
 /// The writing end of one [`AudioOutput`]: cloning it hands the queue to another thread.
@@ -1048,11 +946,18 @@ impl Pusher {
         push_into(&self.queue, &self.stats, samples, self.max_queued);
     }
 
+    /// Samples waiting in the queue: how full the playback side is right now.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.queue.lock().map_or(0, |queue| queue.len())
+    }
+
     /// Drop what is queued (a pause or a fast-forward falls silent at once).
     pub fn clear(&self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.clear();
         }
+        self.stats.queued_samples.store(0, Ordering::Relaxed);
     }
 
     /// The underruns and drops seen so far.
@@ -1109,6 +1014,9 @@ impl sdl3::audio::AudioCallback<i16> for RingAudio {
                     }
                     out.push(sample);
                 }
+                self.stats
+                    .queued_samples
+                    .store(u64::try_from(queue.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
                 if out.len() < wanted {
                     let missing = wanted - out.len();
                     self.stats.underruns.fetch_add(1, Ordering::Relaxed);
@@ -1131,6 +1039,7 @@ fn run_headless(
     emu: &mut Emulator,
     frames: u64,
     dump: &mut Reporter,
+    relay: &mut Option<net::Relay>,
     tap: Option<Tap>,
     steps: &[script::Step],
     mut saver: Option<&mut sram::Saver>,
@@ -1149,7 +1058,11 @@ fn run_headless(
                 ..Input::default()
             }]);
         }
-        dump.tick(emu, frame);
+        if let Some(state) = dump.poll(emu, frame)
+            && let Some(relay) = relay.as_mut()
+        {
+            relay.send(net::state_message(&state));
+        }
         if let Some(saver) = saver.as_mut()
             && let Err(err) = saver.tick(emu, frame)
         {
@@ -1246,6 +1159,21 @@ fn as_bytes(pixels: &[u32]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_keeps_the_queue_under_its_bound_and_counts_what_it_drops() {
+        let queue: SampleQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let stats = Arc::new(AudioStats::default());
+        push_into(&queue, &stats, &[1, 2, 3, 4], 4);
+        assert_eq!(stats.snapshot().queued_samples, 4);
+        assert_eq!(stats.snapshot().dropped_samples, 0);
+        // The queue was full: the oldest samples go, the newest stay, and the drop is counted.
+        push_into(&queue, &stats, &[5, 6, 7, 8], 4);
+        let kept: Vec<i16> = queue.lock().expect("queue").iter().copied().collect();
+        assert_eq!(kept, vec![5, 6, 7, 8]);
+        assert_eq!(stats.snapshot().dropped_samples, 4);
+        assert_eq!(stats.snapshot().queued_samples, 4, "the fill follows the queue");
+    }
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|s| (*s).to_string()))

@@ -115,7 +115,10 @@ touch at that position (libretro pointer coordinates, `-0x7fff..0x7fff`).
 
 Both DS screens are shown as the core lays them out (256×384, top over bottom),
 scaled 2× into the window. Audio is streamed from the core's samples through a
-bounded queue, so a slow audio device never throttles emulation.
+bounded queue, and an audio clock (`clock::Clock`) steers the queue's fill to a
+target by resampling the stream ±0.5%: the core's rate drifts a little from the
+device's, and a queue left to drift either starves (a hole) or grows (a click).
+A slow audio device never throttles emulation.
 
 ## Controllers
 
@@ -201,11 +204,14 @@ not fit in main RAM, is printed and skipped instead of read.
 
 | File            | Contents                                                     |
 | --------------- | ------------------------------------------------------------ |
-| `src/lib.rs`    | `run(Args)`: window/audio/input loops, team read-out, args     |
+| `src/lib.rs`    | `run(Args)`: window/audio/input loops, args                     |
 | `src/main.rs`   | thin CLI: parse args, call `ryu_frontend::run`                 |
+| `src/clock.rs`  | audio clock: queue-fill resampler (±0.5%) (unit-tested)        |
+| `src/report.rs` | `Reporter`: team/zone/badges/battle read out of the game      |
 | `src/sram.rs`   | battery save: backups, atomic periodic/exit writes (unit-tested) |
 | `src/input.rs`  | keyboard → joypad map, mouse → pointer map (unit-tested)      |
 | `src/pad.rs`    | gamepad → joypad map, left stick → d-pad, hotkeys, device choice (unit-tested) |
+| `src/net.rs`    | relay client: sends the team, forwards the room's snapshot/presence (unit-tested) |
 | `src/ram.rs`    | DS address math, pointer validation, party dump (unit-tested) |
 
 ```sh
