@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- ryu app icon: two linked rings (playing together) on a rounded tile. Original artwork. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2a3a"/>
+      <stop offset="1" stop-color="#0d141c"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)"/>
+  <circle cx="50" cy="64" r="26" fill="none" stroke="#5cc8ff" stroke-width="10"/>
+  <circle cx="78" cy="64" r="26" fill="none" stroke="#3ddc97" stroke-width="10"/>
+  <path d="M 64 42.2 A 26 26 0 0 1 76 64" fill="none" stroke="#5cc8ff" stroke-width="10" stroke-linecap="butt"/>
+</svg>

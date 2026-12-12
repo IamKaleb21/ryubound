@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ryu
+GenericName=Boundless Black 2 with friends
+Comment=Play Boundless Black 2 and see your friends' teams live
+Exec=ryu
+Icon=ryu
+Terminal=false
+Categories=Game;Emulator;
+Keywords=pokemon;boundless;nds;nuzlocke;
+StartupWMClass=ryu
