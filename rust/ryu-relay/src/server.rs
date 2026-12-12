@@ -58,6 +58,34 @@ pub fn app(state: Arc<Shared>) -> Router {
         .with_state(state)
 }
 
+/// Serve the relay on `addr` until Ctrl-C, announcing the page and WebSocket URLs.
+///
+/// The CLI's entry point; `serve_listener` is the part the app reuses after it
+/// binds the port itself.
+pub async fn serve(addr: std::net::SocketAddr) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let port = listener.local_addr()?.port();
+    println!("ryu-relay: page      http://localhost:{port}/?room=main");
+    println!("ryu-relay: websocket ws://localhost:{port}/ws");
+    println!("ryu-relay: listening on {addr}");
+    axum::serve(listener, app(Arc::new(Shared::new())))
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    println!("ryu-relay: stopped");
+    Ok(())
+}
+
+/// Serve a listener the caller already bound, until the process exits.
+///
+/// The app binds first so a busy port is reported inside the launcher.
+pub async fn serve_listener(listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    axum::serve(listener, app(Arc::new(Shared::new()))).await
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn page() -> impl IntoResponse {
     Html(PAGE)
 }

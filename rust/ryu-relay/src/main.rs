@@ -1,8 +1,8 @@
 //! `ryu-relay [--bind 0.0.0.0:7878]`: serve the live team page and the WebSocket.
 
-use std::sync::Arc;
+use std::net::SocketAddr;
 
-use ryu_relay::server::{self, Shared};
+use ryu_relay::server;
 
 const DEFAULT_BIND: &str = "0.0.0.0:7878";
 const USAGE: &str = "\
@@ -27,30 +27,27 @@ async fn main() {
         }
     };
 
-    if let Err(err) = serve(&bind).await {
+    let addr = match resolve(&bind) {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("ryu-relay: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(err) = server::serve(addr).await {
         eprintln!("ryu-relay: {err}");
         std::process::exit(1);
     }
 }
 
-async fn serve(bind: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
-    let port = addr.port();
-
-    println!("ryu-relay: page      http://localhost:{port}/?room=main");
-    println!("ryu-relay: websocket ws://localhost:{port}/ws");
-    println!("ryu-relay: listening on {bind}");
-
-    axum::serve(listener, server::app(Arc::new(Shared::new())))
-        .with_graceful_shutdown(shutdown())
-        .await?;
-    println!("ryu-relay: stopped");
-    Ok(())
-}
-
-async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+/// `bind` as a socket address; a host name is resolved the usual way.
+fn resolve(bind: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    bind.to_socket_addrs()
+        .map_err(|err| format!("{bind}: {err}"))?
+        .next()
+        .ok_or_else(|| format!("{bind}: no address"))
 }
 
 /// `Ok(None)` means the caller asked for help.
