@@ -1,3 +1,4 @@
+/* global URL, console */
 // Builds the small synthetic NDS images the battle5-rs recording points at: each one is a header, an
 // ARM9 overlay table and the overlay files it names, so `gen5BattleCode` walks the same code it would
 // over a real ROM (a 512 MB ROM has no place in a recorded case). Deterministic; run from the crate

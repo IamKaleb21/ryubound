@@ -1,3 +1,4 @@
+/* global URL, process */
 // Inputs for the battle5-rs recording (rust-anything `domain.generator`): every fixture ROM as lowercase
 // hex, in name order. A recorded case holds the ROM itself, so the recording replays anywhere.
 import { readdirSync, readFileSync } from 'node:fs';
