@@ -3881,10 +3881,16 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
+        /// Removes the file even when the test panics inside `f`.
+        struct Remove<'a>(&'a Path);
+        impl Drop for Remove<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
         std::fs::write(&path, rom).expect("write the test ROM");
-        let out = f(&path);
-        std::fs::remove_file(&path).expect("remove the test ROM");
-        out
+        let _remove = Remove(&path);
+        f(&path)
     }
 
     // ---------------------------------------------------------------- the species table
