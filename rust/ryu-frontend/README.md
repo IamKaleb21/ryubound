@@ -49,7 +49,7 @@ to 300 headless frames, so the RAM dump still gets exercised.
 | `--tap <button>:<frames>` | Headless only: press `a`, `b`, `x`, `y`, `l`, `r`, `start`, `select`, `up`, `down`, `left` or `right` for 6 frames every N frames, to get past the title screen and menus. |
 | `--shot <file.ppm>` | Write the last frame as a binary PPM at the end. |
 | `--dump-ram <file>` | Write DS main RAM (4 MB from `0x02000000`) at the end. |
-| `--relay <ws-url>` | Send the team, zone and badges to a `ryu-relay` (`ws://host:7878/ws`) from a background thread; reconnects on its own. |
+| `--relay <url>` | Send the team, zone and badges to a `ryu-relay` (`ws://host:7878/ws`, or `wss://` behind a TLS proxy such as a Cloudflare tunnel) from a background thread; reconnects on its own. |
 | `--room <id>` | Room on the relay (default `boundless`). |
 | `--player <name>` | Name shown on the page (default `$USER`). |
 | `--hex` | Also print the raw 220-byte party slots in hex. |

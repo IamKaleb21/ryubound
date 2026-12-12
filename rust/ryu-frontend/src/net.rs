@@ -35,6 +35,16 @@ pub fn backoff(failures: u32) -> Duration {
     Duration::from_secs(secs.min(30))
 }
 
+/// Install the TLS crypto provider `wss://` needs (rustls with ring). Safe to call more than once.
+#[expect(
+    deprecated,
+    reason = "ring keeps the Windows build free of aws-lc-rs's CMake/NASM toolchain; post-quantum key exchange is not needed for a game relay"
+)]
+pub fn ensure_tls() {
+    // Err only means a provider is already installed, which is what we want.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Handle to the background sender.
 pub struct Relay {
     tx: Sender<String>,
@@ -44,6 +54,7 @@ pub struct Relay {
 impl Relay {
     /// Start the background thread. It keeps trying to connect for the life of the program.
     pub fn spawn(cfg: RelayConfig) -> Relay {
+        ensure_tls();
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("ryu-relay-client".into())
@@ -142,6 +153,13 @@ mod tests {
             v,
             json!({ "type": "state", "party": [{ "species": 1 }], "zone": 42, "badges": null })
         );
+    }
+
+    #[test]
+    fn tls_provider_installs_once() {
+        ensure_tls();
+        ensure_tls();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]
