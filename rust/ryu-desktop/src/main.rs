@@ -111,6 +111,7 @@ fn main() -> Result<(), String> {
 
     let bench = args.bench;
     let setup_state = Arc::clone(&app);
+    let exit_state = Arc::clone(&app);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -128,6 +129,7 @@ fn main() -> Result<(), String> {
         ])
         .setup(move |tauri_app| {
             tauri_app.manage(Arc::clone(&setup_state));
+            quit_on_signals(tauri_app.handle().clone())?;
             if let Some(seconds) = bench {
                 let handle = tauri_app.handle().clone();
                 let state = Arc::clone(&setup_state);
@@ -147,18 +149,15 @@ fn main() -> Result<(), String> {
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .map_err(|err| format!("tauri: {err}"))?;
-
-    // Closing the window stops the game the same way "Launcher" does: the save is flushed first.
-    if let Some(session) = app
-        .session
-        .lock()
-        .ok()
-        .and_then(|mut current| current.take())
-    {
-        session.stop();
-    }
+        .build(tauri::generate_context!())
+        .map_err(|err| format!("tauri: {err}"))?
+        // `run` never returns (the event loop ends the process), so the save is written on
+        // `Exit`: closing the window, the bench's `exit` and a SIGTERM/SIGINT/SIGHUP all get here.
+        .run(move |_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                exit_state.stop_session();
+            }
+        });
     Ok(())
 }
 
@@ -617,6 +616,22 @@ async fn stop_game(state: State<'_, Arc<App>>) -> Result<(), String> {
     .map_err(|err| format!("stop: {err}"))?
 }
 
+/// Quit like a closed window on SIGTERM, SIGINT and SIGHUP (logout, `kill`, Ctrl+C), so the
+/// game's save is written first (see `RunEvent::Exit` in `main`).
+fn quit_on_signals(handle: tauri::AppHandle) -> std::io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    std::thread::Builder::new()
+        .name("ryu-signals".into())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                eprintln!("ryu: signal {signal}, quitting");
+                handle.exit(0);
+            }
+        })?;
+    Ok(())
+}
+
 /// Print a line a second, keep the last summary line, and end the bench.
 fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
     let mut last_ticks = proc_ticks().unwrap_or(0);
@@ -691,16 +706,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
                 .unwrap_or_default()
                 .format();
             println!("{line}");
-            // Stop the core and let it write the save before the process goes: `exit` does not run
-            // the cleanup after `run` returns.
-            let session = state
-                .session
-                .lock()
-                .ok()
-                .and_then(|mut current| current.take());
-            if let Some(session) = session {
-                session.stop();
-            }
+            // `exit` raises `RunEvent::Exit`, which stops the core and writes the save.
             handle.exit(0);
             return;
         }
@@ -708,6 +714,18 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
 }
 
 impl App {
+    /// Stop the running game, if any, and wait for its save to be written.
+    fn stop_session(&self) {
+        let session = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|mut current| current.take());
+        if let Some(session) = session {
+            session.stop();
+        }
+    }
+
     /// The running session's parts the reporter reads.
     fn session_parts(&self) -> Option<(Arc<Hub>, Arc<AtomicBool>, Arc<Controls>)> {
         self.session.lock().ok().and_then(|session| {

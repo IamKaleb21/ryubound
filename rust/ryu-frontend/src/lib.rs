@@ -979,6 +979,9 @@ pub struct AudioPlayer {
 impl AudioPlayer {
     /// Open the default output device at `sample_rate` (stereo, signed 16-bit).
     pub fn open(sample_rate: f64) -> Result<AudioPlayer, String> {
+        // SDL would turn SIGTERM/SIGINT into a quit event in its own queue, which an audio-only
+        // user never reads: the signal would be lost. The host program handles signals itself.
+        sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
         let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
         let audio = sdl.audio().map_err(|e| format!("SDL audio: {e}"))?;
         let output = open_audio(&audio, sample_rate)?;
