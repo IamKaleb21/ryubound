@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The spike page talks to the app's own commands only; the core defaults cover events.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

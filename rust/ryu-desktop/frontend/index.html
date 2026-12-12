@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ryu — spike</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- Everything the app shows is this page: the game on a WebGL2 canvas, the numbers beside it.
+     No framework, no bundler — the same page is what a full ryu window would restyle. -->
+<main>
+  <canvas id="screen" width="256" height="384"></canvas>
+  <aside id="hud">
+    <h1>ryu spike</h1>
+    <dl id="numbers"></dl>
+    <p id="hint">arrows move · X = A · Z = B · Enter = Start · click the bottom screen = touch</p>
+  </aside>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[package]
+name = "ryu-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Tauri 2 spike: Boundless Black 2 on a WebGL2 canvas fed by the Rust backend (ryu)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+retro-rs = { version = "0.7.1", default-features = false }
+ryu-frontend = { version = "0.1.0", path = "../ryu-frontend" }
+sdl3 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tungstenite = "0.30.0"

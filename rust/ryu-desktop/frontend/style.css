@@ -1,0 +1,72 @@
+/* The spike's whole look: one column of game, one column of numbers, both restylable. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0f14;
+  --panel: #121a22;
+  --text: #dbe6f0;
+  --dim: #7f93a6;
+  --accent: #8fd3ff;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+main {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+  padding: 18px;
+}
+
+#screen {
+  width: min(46vw, 512px);
+  aspect-ratio: 256 / 384;
+  height: auto;
+  image-rendering: pixelated;
+  background: #000;
+  border-radius: 6px;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+#hud {
+  width: 240px;
+  padding: 14px 16px;
+  background: var(--panel);
+  border-radius: 8px;
+}
+
+h1 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 10px;
+}
+
+dt { color: var(--dim); }
+dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+
+#hint {
+  margin: 14px 0 0;
+  color: var(--dim);
+  font-size: 11px;
+}
+
+/* a bench run hides the panel: the window is a picture and the numbers go to the terminal */
+body.bench #hud { display: none; }
