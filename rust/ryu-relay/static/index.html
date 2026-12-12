@@ -156,7 +156,7 @@ function monRow(mon, index) {
   var name = document.createElement("div");
   name.className = "name";
   var nickname = mon && mon.nickname ? String(mon.nickname) : "";
-  var species = mon && mon.species ? String(mon.species) : "";
+  var species = mon && mon.name ? String(mon.name) : mon && mon.species ? "#" + String(mon.species) : "";
   name.textContent = nickname || species || DASH;
   if (nickname && species) {
     var small = document.createElement("small");

@@ -7,4 +7,7 @@ description = "Minimal libretro frontend for Boundless Black 2 (ryu)"
 
 [dependencies]
 retro-rs = { version = "0.7.1", default-features = false }
+ryu-core = { version = "0.1.0", path = "../ryu-core" }
 sdl3 = "0.23"
+serde_json = "1.0.157"
+tungstenite = "0.30.0"

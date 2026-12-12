@@ -9,7 +9,9 @@
 //! only proves the core loads and the RAM dump works.
 
 mod input;
+mod net;
 mod ram;
+mod species;
 mod sram;
 
 use std::collections::{HashSet, VecDeque};
@@ -68,9 +70,30 @@ fn run() -> Result<(), String> {
     }
 
     let code = game_code(&args.rom)?;
-    let dump = Dump {
+    // The hack's species table and names, read from the ROM; without them only retail numbers
+    // (1..=649) read as a team.
+    let (table, names) = match (
+        ryu_core::names::species_table(&args.rom),
+        ryu_core::names::species_names_from_file(&args.rom),
+    ) {
+        (Ok(table), Ok(names)) => {
+            eprintln!("species: {} names from the ROM", names.len());
+            (Some(table), names)
+        }
+        (Err(err), _) | (_, Err(err)) => {
+            eprintln!("species: cannot read the ROM's species ({err}); retail numbers only");
+            (None, Vec::new())
+        }
+    };
+    let names = species::by_species(table.as_ref().unwrap_or(&serde_json::Value::Null), &names);
+    let mut dump = Reporter {
         every: ((fps * 2.0).round() as u64).max(1),
         layout: ram::layout_for_game_code(&code),
+        tracker: ryu_core::party::PartyTracker::new(table),
+        names,
+        game_code: code.clone(),
+        relay: args.relay.clone().map(net::Relay::spawn),
+        hex: args.hex,
     };
     eprintln!(
         "game code {:?}: party at ptr + 0x{:X}",
@@ -79,12 +102,13 @@ fn run() -> Result<(), String> {
     );
 
     if let Some(frames) = args.headless {
-        run_headless(&mut emu, frames, dump, args.tap);
-    } else if let Err(err) = run_windowed(&mut emu, fps, sample_rate, fb_w, fb_h, format, dump) {
+        run_headless(&mut emu, frames, &mut dump, args.tap);
+    } else if let Err(err) = run_windowed(&mut emu, fps, sample_rate, fb_w, fb_h, format, &mut dump)
+    {
         eprintln!(
             "window unavailable ({err}); falling back to {FALLBACK_HEADLESS_FRAMES} headless frames"
         );
-        run_headless(&mut emu, FALLBACK_HEADLESS_FRAMES, dump, args.tap);
+        run_headless(&mut emu, FALLBACK_HEADLESS_FRAMES, &mut dump, args.tap);
     }
 
     if let Some(shot) = &args.shot {
@@ -132,13 +156,85 @@ struct Args {
     shot: Option<PathBuf>,
     /// Write the DS main RAM (from 0x02000000) to this file at the end.
     dump_ram: Option<PathBuf>,
+    /// Send the team to this relay (`--relay`, `--room`, `--player`).
+    relay: Option<net::RelayConfig>,
+    /// Also print the raw party slots in hex.
+    hex: bool,
 }
 
-/// When and where the periodic party dump reads.
-#[derive(Debug, Clone, Copy)]
-struct Dump {
+/// Reads the team every `every` frames, prints it and sends it to the relay.
+struct Reporter {
     every: u64,
     layout: ram::PartyLayout,
+    tracker: ryu_core::party::PartyTracker,
+    /// Reported species number → name.
+    names: std::collections::HashMap<u32, String>,
+    game_code: Vec<u8>,
+    relay: Option<net::Relay>,
+    hex: bool,
+}
+
+impl Reporter {
+    fn tick(&mut self, emu: &Emulator, frame: u64) {
+        if !frame.is_multiple_of(self.every) {
+            return;
+        }
+        let view = ram_view(emu);
+        if self.hex {
+            for line in ram::render_dump(&view, self.layout, &format!("[ram f{frame}]")) {
+                println!("{line}");
+            }
+        }
+        let core = view
+            .party_ptr()
+            .and_then(|ptr| ryu_core::party::core_window(view.data, ptr, self.layout.slots_offset));
+        let Some(core) = core else {
+            println!("[team f{frame}] party pointer not readable");
+            return;
+        };
+        match self.tracker.update(core) {
+            Ok(Some(team)) => {
+                let badges = ryu_core::progress::badges(view.data, &self.game_code);
+                let zone = ryu_core::progress::zone(view.data, &self.game_code);
+                println!(
+                    "[team f{frame}] zone {} badges {} | {}",
+                    zone.map_or("?".into(), |z| z.to_string()),
+                    badges.map_or("?".into(), |b| b.to_string()),
+                    team_summary(&team)
+                );
+                if let Some(relay) = &mut self.relay {
+                    let mut party = ryu_core::party::party_json(&team);
+                    for (member, mon) in party.as_array_mut().into_iter().flatten().zip(&team) {
+                        if let Some(name) = self.names.get(&u32::from(mon.species)) {
+                            member["name"] = serde_json::Value::from(name.as_str());
+                        }
+                    }
+                    relay.send(net::state_message(party, zone, badges));
+                }
+            }
+            Ok(None) => println!("[team f{frame}] no team"),
+            Err(err) => eprintln!("[team f{frame}] cannot read the team: {err}"),
+        }
+    }
+}
+
+/// One line per read: `#1 BULBA Lv11 33/33, ...`, with `(dead)` on the fallen.
+fn team_summary(team: &[ryu_core::party::Mon]) -> String {
+    team.iter()
+        .map(|m| {
+            let name = if m.nickname.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", m.nickname)
+            };
+            let dead = if m.dead { " (dead)" } else { "" };
+            format!(
+                "#{}{name} Lv{} {}/{}{dead}",
+                m.species, m.level, m.hp, m.max_hp
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The 4-byte game code from the `.nds` header (offset 0x0C).
@@ -203,6 +299,10 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut tap = None;
     let mut shot = None;
     let mut dump_ram = None;
+    let mut relay_url = None;
+    let mut room = None;
+    let mut player = None;
+    let mut hex = false;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--sav" => {
@@ -210,6 +310,15 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                     argv.next()
                         .ok_or_else(|| "--sav needs a path".to_string())?,
                 ));
+            }
+            "--hex" => hex = true,
+            "--relay" | "--room" | "--player" => {
+                let value = argv.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                match arg.as_str() {
+                    "--relay" => relay_url = Some(value),
+                    "--room" => room = Some(value),
+                    _ => player = Some(value),
+                }
             }
             "--dump-ram" => {
                 dump_ram = Some(PathBuf::from(
@@ -258,6 +367,14 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         tap,
         shot,
         dump_ram,
+        relay: relay_url.map(|url| net::RelayConfig {
+            url,
+            room: room.unwrap_or_else(|| "boundless".into()),
+            player: player
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_else(|| "player".into()),
+        }),
+        hex,
     })
 }
 
@@ -277,7 +394,7 @@ fn run_windowed(
     fb_w: usize,
     fb_h: usize,
     format: retro_pixel_format,
-    dump: Dump,
+    dump: &mut Reporter,
 ) -> Result<(), String> {
     let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
     let video = sdl.video().map_err(|e| format!("SDL video: {e}"))?;
@@ -401,9 +518,7 @@ fn run_windowed(
         }
 
         frame += 1;
-        if frame.is_multiple_of(dump.every) {
-            print_dump(emu, frame, dump.layout);
-        }
+        dump.tick(emu, frame);
 
         next_frame += frame_time;
         let now = Instant::now();
@@ -478,7 +593,7 @@ impl sdl3::audio::AudioCallback<i16> for RingAudio {
     }
 }
 
-fn run_headless(emu: &mut Emulator, frames: u64, dump: Dump, tap: Option<Tap>) {
+fn run_headless(emu: &mut Emulator, frames: u64, dump: &mut Reporter, tap: Option<Tap>) {
     eprintln!("headless: running {frames} frames");
     for frame in 1..=frames {
         match tap.filter(|t| t.pressed(frame)) {
@@ -488,16 +603,7 @@ fn run_headless(emu: &mut Emulator, frames: u64, dump: Dump, tap: Option<Tap>) {
             }]),
             None => emu.run(&[]),
         }
-        if frame.is_multiple_of(dump.every) {
-            print_dump(emu, frame, dump.layout);
-        }
-    }
-}
-
-fn print_dump(emu: &Emulator, frame: u64, layout: ram::PartyLayout) {
-    let view = ram_view(emu);
-    for line in ram::render_dump(&view, layout, &format!("[ram f{frame}]")) {
-        println!("{line}");
+        dump.tick(emu, frame);
     }
 }
 
@@ -605,6 +711,52 @@ mod tests {
         );
         let parsed = args(&["c.so", "r.nds", "--dump-ram", "ram.bin"]).expect("args");
         assert_eq!(parsed.dump_ram, Some(PathBuf::from("ram.bin")));
+    }
+
+    #[test]
+    fn parses_the_relay_options() {
+        let parsed = args(&[
+            "c.so",
+            "r.nds",
+            "--relay",
+            "ws://h:7878/ws",
+            "--room",
+            "r1",
+            "--player",
+            "ana",
+        ])
+        .expect("args");
+        assert_eq!(
+            parsed.relay,
+            Some(net::RelayConfig {
+                url: "ws://h:7878/ws".into(),
+                room: "r1".into(),
+                player: "ana".into()
+            })
+        );
+        let default_room = args(&["c.so", "r.nds", "--relay", "ws://h/ws"]).expect("args");
+        assert_eq!(default_room.relay.expect("relay").room, "boundless");
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").relay, None);
+        assert!(args(&["c.so", "r.nds", "--room"]).is_err(), "missing value");
+        assert!(args(&["c.so", "r.nds", "--hex"]).expect("args").hex);
+    }
+
+    #[test]
+    fn team_summary_marks_the_dead() {
+        let mon = |species, nickname: &str, hp, dead| ryu_core::party::Mon {
+            key: String::new(),
+            species,
+            nickname: nickname.into(),
+            level: 7,
+            hp,
+            max_hp: 22,
+            is_egg: false,
+            dead,
+        };
+        assert_eq!(
+            team_summary(&[mon(1, "BULBA", 22, false), mon(887, "", 0, true)]),
+            "#1 BULBA Lv7 22/22, #887 Lv7 0/22 (dead)"
+        );
     }
 
     #[test]

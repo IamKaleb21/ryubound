@@ -49,6 +49,14 @@ to 300 headless frames, so the RAM dump still gets exercised.
 | `--tap <button>:<frames>` | Headless only: press `a`, `b`, `x`, `y`, `l`, `r`, `start`, `select`, `up`, `down`, `left` or `right` for 6 frames every N frames, to get past the title screen and menus. |
 | `--shot <file.ppm>` | Write the last frame as a binary PPM at the end. |
 | `--dump-ram <file>` | Write DS main RAM (4 MB from `0x02000000`) at the end. |
+| `--relay <ws-url>` | Send the team, zone and badges to a `ryu-relay` (`ws://host:7878/ws`) from a background thread; reconnects on its own. |
+| `--room <id>` | Room on the relay (default `boundless`). |
+| `--player <name>` | Name shown on the page (default `$USER`). |
+| `--hex` | Also print the raw 220-byte party slots in hex. |
+
+Play together: one player runs `ryu-relay`, everyone starts the frontend with
+`--relay ws://<that host>:7878/ws --player <name>`, and the page at
+`http://<that host>:7878/?room=boundless` shows every team live.
 
 Smoke test against a real save (use a copy: the save is written back on exit):
 
@@ -82,12 +90,21 @@ Both DS screens are shown as the core lays them out (256×384, top over bottom),
 scaled 2× into the window. Audio is streamed from the core's samples through a
 bounded queue, so a slow audio device never throttles emulation.
 
-## RAM dump
+## Team read-out
 
-Every ~2 seconds the frontend prints, on stdout:
+At start the frontend reads the species table and names from the ROM
+(`ryu-core::names`), so a hack's own numbering decodes. Every ~2 seconds it
+reads the team through `ryu-core` (decryption, clones and confirmed faints
+ported from souldew; a confirmed faint stays dead after healing) and prints:
 
 ```text
-[ram f240] src=memory_map ptr=0x02239CC4 count=0
+[team f240] zone 443 badges 0 | #1 Luke Lv11 33/33, #824 webito Lv7 22/22
+```
+
+With `--hex` it also prints the raw block:
+
+```text
+[ram f240] src=memory_map ptr=0x02239CC4 count=3
 [ram f240] slot0=<440 hex chars>
 ... one line per slot, six slots
 ```
