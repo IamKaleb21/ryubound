@@ -99,7 +99,10 @@ pub fn run(args: Args) -> Result<(), String> {
     if let (Some(sav), Some(dir)) = (&args.sav, &args.backup_dir) {
         match sram::backup(dir, sav) {
             Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
-            Ok(None) => eprintln!("backup: {} does not exist yet; nothing to copy", sav.display()),
+            Ok(None) => eprintln!(
+                "backup: {} does not exist yet; nothing to copy",
+                sav.display()
+            ),
             Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
         }
     }
@@ -922,14 +925,14 @@ fn push_into(queue: &SampleQueue, stats: &AudioStats, samples: &[i16], max_queue
     let excess = queue.len().saturating_sub(max_queued.max(1));
     if excess > 0 {
         queue.drain(..excess);
-        stats.dropped_samples.fetch_add(
-            u64::try_from(excess).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        stats
+            .dropped_samples
+            .fetch_add(u64::try_from(excess).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
-    stats
-        .queued_samples
-        .store(u64::try_from(queue.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    stats.queued_samples.store(
+        u64::try_from(queue.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// The writing end of one [`AudioOutput`]: cloning it hands the queue to another thread.
@@ -1017,15 +1020,17 @@ impl sdl3::audio::AudioCallback<i16> for RingAudio {
                     }
                     out.push(sample);
                 }
-                self.stats
-                    .queued_samples
-                    .store(u64::try_from(queue.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                self.stats.queued_samples.store(
+                    u64::try_from(queue.len()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
                 if out.len() < wanted {
                     let missing = wanted - out.len();
                     self.stats.underruns.fetch_add(1, Ordering::Relaxed);
-                    self.stats
-                        .silent_samples
-                        .fetch_add(u64::try_from(missing).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    self.stats.silent_samples.fetch_add(
+                        u64::try_from(missing).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
                     out.resize(wanted, 0);
                 }
             }
@@ -1175,7 +1180,11 @@ mod tests {
         let kept: Vec<i16> = queue.lock().expect("queue").iter().copied().collect();
         assert_eq!(kept, vec![5, 6, 7, 8]);
         assert_eq!(stats.snapshot().dropped_samples, 4);
-        assert_eq!(stats.snapshot().queued_samples, 4, "the fill follows the queue");
+        assert_eq!(
+            stats.snapshot().queued_samples,
+            4,
+            "the fill follows the queue"
+        );
     }
 
     fn args(list: &[&str]) -> Result<Args, String> {
@@ -1300,8 +1309,7 @@ mod tests {
 
     #[test]
     fn parses_the_backup_dir() {
-        let parsed = args(&["c.so", "r.nds", "--sav", "r.sav", "--backup-dir", "b"])
-            .expect("args");
+        let parsed = args(&["c.so", "r.nds", "--sav", "r.sav", "--backup-dir", "b"]).expect("args");
         assert_eq!(parsed.backup_dir, Some(PathBuf::from("b")));
         assert_eq!(parsed.sav, Some(PathBuf::from("r.sav")));
         assert_eq!(args(&["c.so", "r.nds"]).expect("args").backup_dir, None);

@@ -46,6 +46,10 @@ pub struct State<'a> {
     pub place: Option<&'a str>,
     pub badges: Option<u8>,
     pub battle: Option<bool>,
+    /// Contract v2's `cap`: the run's next level cap, `{ boss, level }`, or `null`.
+    pub cap: Value,
+    /// Contract v2's `fight`: the battle on screen, or `null` outside one.
+    pub fight: Value,
 }
 
 /// One state message of `kind` (`state` to the relay, `me` to the page): the same fields either way.
@@ -57,6 +61,8 @@ fn state_json(kind: &str, state: &State<'_>) -> Value {
         "place": state.place,
         "badges": state.badges,
         "battle": state.battle,
+        "cap": state.cap,
+        "fight": state.fight,
     })
 }
 
@@ -158,9 +164,7 @@ fn run(cfg: RelayConfig, rx: Receiver<String>, inbox: Sender<String>) {
                         Err(RecvTimeoutError::Timeout) => {
                             if last_ping.elapsed() >= PING_EVERY {
                                 last_ping = Instant::now();
-                                ok = ws
-                                    .send(Message::Ping(Vec::new().into()))
-                                    .is_ok();
+                                ok = ws.send(Message::Ping(Vec::new().into())).is_ok();
                             }
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -238,7 +242,6 @@ fn pump<T: std::io::Read + std::io::Write>(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,19 +264,30 @@ mod tests {
     }
 
     #[test]
-    fn state_carries_party_zone_place_badges_and_battle() {
+    fn state_carries_party_zone_place_badges_battle_and_the_v2_state() {
         let msg = state_message(&State {
             party: json!([{ "species": 1 }]),
             zone: Some(443),
             place: Some("Pueblo Ocre"),
             badges: None,
             battle: Some(true),
+            cap: json!({ "boss": "Cheren", "level": 15 }),
+            fight: json!({ "kind": "wild", "active": [1], "foes": [], "catch": 40 }),
         });
         let v: Value = serde_json::from_str(&msg).expect("json");
         assert_eq!(
             v,
             json!({ "type": "state", "party": [{ "species": 1 }], "zone": 443, "place": "Pueblo Ocre",
-                    "badges": null, "battle": true })
+                    "badges": null, "battle": true,
+                    "cap": { "boss": "Cheren", "level": 15 },
+                    "fight": { "kind": "wild", "active": [1], "foes": [], "catch": 40 } })
+        );
+        // Nothing known: the v2 fields are present and null too, never missing.
+        let empty: Value = serde_json::from_str(&state_message(&State::default())).expect("json");
+        assert_eq!(
+            empty,
+            json!({ "type": "state", "party": null, "zone": null, "place": null, "badges": null,
+                    "battle": null, "cap": null, "fight": null })
         );
     }
 
@@ -287,6 +301,8 @@ mod tests {
             place: Some("Pueblo Ocre"),
             badges: Some(2),
             battle: Some(false),
+            cap: json!({ "boss": "Burgh", "level": 28 }),
+            fight: Value::Null,
         });
         let v: Value = serde_json::from_str(&msg).expect("json");
         assert_eq!(
@@ -295,28 +311,27 @@ mod tests {
                     "party": [{ "key": "k", "species": 1, "name": "BULBASAUR", "nickname": "BULBA",
                                 "level": 11, "hp": 33, "maxHp": 33, "item": null, "isEgg": false,
                                 "dead": false }],
-                    "zone": 443, "place": "Pueblo Ocre", "badges": 2, "battle": false })
+                    "zone": 443, "place": "Pueblo Ocre", "badges": 2, "battle": false,
+                    "cap": { "boss": "Burgh", "level": 28 }, "fight": null })
         );
         // Nothing known yet: every optional field is present and null, never missing.
-        let empty: Value =
-            serde_json::from_str(&me_message(&State::default())).expect("json");
+        let empty: Value = serde_json::from_str(&me_message(&State::default())).expect("json");
         assert_eq!(
             empty,
             json!({ "type": "me", "party": null, "zone": null, "place": null, "badges": null,
-                    "battle": null })
+                    "battle": null, "cap": null, "fight": null })
         );
     }
 
     #[test]
     fn status_names_pause_speed_and_pad() {
-        let v: Value = serde_json::from_str(&status_message(true, 3, Some("Pro Controller")))
-            .expect("json");
+        let v: Value =
+            serde_json::from_str(&status_message(true, 3, Some("Pro Controller"))).expect("json");
         assert_eq!(
             v,
             json!({ "type": "status", "paused": true, "speed": 3, "pad": "Pro Controller" })
         );
-        let keyboard: Value =
-            serde_json::from_str(&status_message(false, 1, None)).expect("json");
+        let keyboard: Value = serde_json::from_str(&status_message(false, 1, None)).expect("json");
         assert_eq!(
             keyboard,
             json!({ "type": "status", "paused": false, "speed": 1, "pad": null })
@@ -331,7 +346,10 @@ mod tests {
             let (stream, _) = listener.accept().expect("a client");
             let mut ws = tungstenite::accept(stream).expect("handshake");
             let hello = ws.read().expect("hello").into_text().expect("text");
-            assert!(hello.contains(r#""type":"hello""#), "the client said hello: {hello}");
+            assert!(
+                hello.contains(r#""type":"hello""#),
+                "the client said hello: {hello}"
+            );
             ws.send(Message::Text(
                 r#"{"type":"presence","room":"boundless","online":["ana"]}"#.into(),
             ))
