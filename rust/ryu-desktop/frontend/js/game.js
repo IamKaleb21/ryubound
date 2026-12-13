@@ -277,10 +277,11 @@ export function createGame({ canvas, stage, onMessage, onError }) {
 
   /** What the room panel shows right now, for the bench line. */
   function panelSummary() {
-    const players = document.querySelectorAll('article.player');
-    const online = document.querySelectorAll('article.player:not(.offline)');
-    const rows = document.querySelectorAll('article.player.you ul.party > li');
-    return `players=${players.length} online=${online.length} rows=${rows.length} errors=${globalThis.__ryuErrors || 0}`;
+    const count = (selector) => document.querySelectorAll(selector).length;
+    const me = document.getElementById('me-name')?.textContent.trim() ? 1 : 0;
+    const friends = count('#friends > *');
+    return `players=${me + friends} friends=${friends} rows=${count('#party > *')} ` +
+      `fight=${count('#duel > *') > 0 ? 1 : 0} moves=${count('#moves > *')} errors=${globalThis.__ryuErrors || 0}`;
   }
 
   // ---- the numbers the backend prints ----------------------------------------------------------
