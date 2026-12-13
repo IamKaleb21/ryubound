@@ -170,7 +170,7 @@ export function createLauncher({ onPlay }) {
     try {
       await navigator.clipboard.writeText(address);
       say('Address copied.', 'ok');
-    } catch (err) {
+    } catch {
       // A webview without clipboard permission still shows the address: select it instead.
       el.hostAddress.textContent = address;
       say('Copy failed — select the address and copy it by hand.', 'error');
