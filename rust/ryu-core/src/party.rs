@@ -3,10 +3,19 @@
 //! Decoding and faint confirmation come from the gated `party5-rs` port of souldew
 //! (`readPartyCore` and `confirmFaints`); this module only adds the Nuzlocke rule that a confirmed
 //! death stays a death, even after a Pokémon Center heals the Pokémon.
+//!
+//! A member carries the fields the relay's page shows (contract v2): what the port already decodes –
+//! gender, shininess, status condition, and the ability and nature numbers, named from the data
+//! souldew bundles – plus its four move numbers, and the species' types from the ROM's personal data
+//! once [`PartyTracker::with_types`] is given them. A field the game does not give is `None`: never
+//! guessed.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use serde_json::{Value, json};
+
+use crate::moves;
 
 /// Size of one encrypted Gen 5 party Pokémon.
 pub const PK5_LEN: usize = 220;
@@ -15,8 +24,68 @@ pub const CORE_LEN: usize = 8 + 6 * PK5_LEN;
 /// Bus address of the first byte of DS main RAM.
 pub const DS_RAM_START: u32 = 0x0200_0000;
 
+/// The member's gender, as the contract carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gender {
+    Male,
+    Female,
+}
+
+impl Gender {
+    /// `"M"` or `"F"`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Gender::Male => "M",
+            Gender::Female => "F",
+        }
+    }
+}
+
+/// A status condition, as the contract carries it. Gen 5 keeps a status *number* in the party, which
+/// the port turns into the Gen 3/4 bits this reads (souldew's `gen5Status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Psn,
+    Tox,
+    Par,
+    Slp,
+    Brn,
+    Frz,
+}
+
+impl Status {
+    /// `"PSN"`, `"TOX"`, `"PAR"`, `"SLP"`, `"BRN"` or `"FRZ"`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Psn => "PSN",
+            Status::Tox => "TOX",
+            Status::Par => "PAR",
+            Status::Slp => "SLP",
+            Status::Brn => "BRN",
+            Status::Frz => "FRZ",
+        }
+    }
+
+    /// The Gen 3/4 status bits as a condition: sleep in bits 0–2, `0x40` paralysis, `0x20` freeze,
+    /// `0x10` burn, `0x08` poison, and bad poison as poison with bit 7 (`0x88`).
+    fn from_bits(bits: i64) -> Option<Self> {
+        match bits {
+            0 => None,
+            1..=7 => Some(Status::Slp),
+            0x40 => Some(Status::Par),
+            0x20 => Some(Status::Frz),
+            0x10 => Some(Status::Brn),
+            0x08 => Some(Status::Psn),
+            0x88 => Some(Status::Tox),
+            _ => None,
+        }
+    }
+}
+
 /// One team member as the relay page shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mon {
     /// Stable identity across reads (PID and trainer), from the port.
     pub key: String,
@@ -30,6 +99,20 @@ pub struct Mon {
     pub item: Option<String>,
     /// Fainted for good (Nuzlocke): set once a faint is confirmed and never cleared.
     pub dead: bool,
+    /// `"M"`, `"F"`, or `None` for a Pokémon with no gender to show.
+    pub gender: Option<Gender>,
+    /// The PID and trainer IDs' XOR under the game's odds.
+    pub shiny: bool,
+    /// The status condition, or `None` when it has none.
+    pub status: Option<Status>,
+    /// The ability's name from the games' numbering, if the game's data names it.
+    pub ability: Option<&'static str>,
+    /// The nature's name from the games' numbering (0 Hardy … 24 Quirky).
+    pub nature: Option<&'static str>,
+    /// The four move numbers the party holds, in slot order.
+    pub moves: Vec<u16>,
+    /// The species' types from the ROM's personal data, in the game's order; empty when unknown.
+    pub types: Vec<&'static str>,
 }
 
 /// The PartyCore window behind the save-block pointer `ptr`, out of `ram` (which starts at
@@ -46,6 +129,8 @@ pub fn core_window(ram: &[u8], ptr: u32, slots_offset: u32) -> Option<&[u8]> {
 #[derive(Debug)]
 pub struct PartyTracker {
     tables: Option<Value>,
+    /// The ROM's species types, when the caller read them (`with_types`).
+    types: Option<crate::types::SpeciesTypes>,
     /// `keyClones`'s state (`clones` / `clonesPending`, souldew's reader state).
     clones: Value,
     /// `settled`'s state (`dsStats` / `dsPending`): the last level/max HP readings and a change waiting
@@ -67,11 +152,21 @@ impl PartyTracker {
     pub fn new(species: Option<Value>) -> Self {
         Self {
             tables: species.map(|sp5| json!({ "sp5": items_by_number(sp5) })),
+            types: None,
             clones: json!({ "clones": {}, "clonesPending": {} }),
             settled: json!({ "stats": null, "pending": null }),
             faints: json!({ "hp": {}, "zero": [] }),
             dead: BTreeSet::new(),
         }
+    }
+
+    /// Give the tracker the ROM's species types (`types::SpeciesTypes::from_rom`): every member's
+    /// `types` then comes from its National Dex number, in the game's order. Without them a member
+    /// has no types rather than a guessed pair.
+    #[must_use]
+    pub fn with_types(mut self, types: Option<crate::types::SpeciesTypes>) -> Self {
+        self.types = types;
+        self
     }
 
     /// Read the team out of a PartyCore window. `None` when the window holds no valid team, or while
@@ -116,6 +211,12 @@ impl PartyTracker {
                     self.dead.insert(m.key.clone());
                 }
                 m.dead = self.dead.contains(&m.key);
+                m.types = self
+                    .types
+                    .as_ref()
+                    .and_then(|types| types.types(m.species))
+                    .map(<[&'static str]>::to_vec)
+                    .unwrap_or_default();
                 m
             })
             .collect();
@@ -144,7 +245,13 @@ fn items_by_number(mut sp5: Value) -> Value {
     sp5
 }
 
-/// The JSON the relay forwards for one team (`party[]` as the page reads it).
+/// The JSON the relay forwards for one team (`party[]` as the page reads it, contract v2). A field
+/// the game did not give is `null`; the moves are `{ name, type, power, category }` from
+/// [`crate::moves`], four nulls for a number the data does not hold.
+///
+/// `name` – the species' name – is not in here: it needs the ROM's own name bank
+/// (`names::species_names`), which the party reader does not hold. The caller that has it sets
+/// `member["name"]` (`ryu-frontend`'s `report.rs` does exactly that).
 pub fn party_json(party: &[Mon]) -> Value {
     party
         .iter()
@@ -159,9 +266,65 @@ pub fn party_json(party: &[Mon]) -> Value {
                 "isEgg": m.is_egg,
                 "item": m.item,
                 "dead": m.dead,
+                "gender": m.gender.map(Gender::label),
+                "shiny": m.shiny,
+                "status": m.status.map(Status::label),
+                "types": (!m.types.is_empty()).then_some(&m.types),
+                "ability": m.ability,
+                "nature": m.nature,
+                "moves": m.moves.iter().map(|&id| moves::json(id)).collect::<Vec<_>>(),
             })
         })
         .collect()
+}
+
+/// The ability names of the games' numbering (`data/abilities.txt`, from souldew's `pokeapi.json`).
+const ABILITIES: &str = include_str!("../data/abilities.txt");
+/// The nature names of the games' numbering 0–24 (`data/natures.txt`).
+const NATURES: &str = include_str!("../data/natures.txt");
+
+/// One of the generated `id|name` tables, by number.
+fn parse_table(table: &'static str) -> Vec<Option<&'static str>> {
+    let mut rows: Vec<Option<&'static str>> = Vec::new();
+    for line in table.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let Some((id, name)) = line.split_once('|') else {
+            continue;
+        };
+        let Ok(id) = id.parse::<usize>() else {
+            continue;
+        };
+        if rows.len() <= id {
+            rows.resize(id + 1, None);
+        }
+        rows[id] = Some(name);
+    }
+    rows
+}
+
+/// An ability's name by the games' number (PK5's ability id, `summary.ability`), or `None` when the
+/// data does not name it – a hack's own past 298 has no name the app can show.
+#[must_use]
+pub fn ability_name(id: u16) -> Option<&'static str> {
+    static TABLE: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| parse_table(ABILITIES))
+        .get(usize::from(id))
+        .copied()
+        .flatten()
+}
+
+/// A nature's name by the games' number (0 Hardy … 24 Quirky), or `None` past the 25.
+#[must_use]
+pub fn nature_name(id: u16) -> Option<&'static str> {
+    static TABLE: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| parse_table(NATURES))
+        .get(usize::from(id))
+        .copied()
+        .flatten()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -171,6 +334,19 @@ fn hex(bytes: &[u8]) -> String {
 /// One `Mon5` object of the port, as plain fields. A number the game cannot hold is an error, not a
 /// silently truncated one.
 fn mon_from(v: &Value) -> Result<Mon, String> {
+    let ability = v["summary"]["ability"]
+        .as_u64()
+        .and_then(|id| u16::try_from(id).ok())
+        .and_then(ability_name);
+    let nature = v["summary"]["nature"]
+        .as_u64()
+        .and_then(|id| u16::try_from(id).ok())
+        .and_then(nature_name);
+    let mut moves = Vec::new();
+    for m in v["moves"].as_array().into_iter().flatten() {
+        let id = m.as_u64().ok_or("party member with a move that is no number")?;
+        moves.push(u16::try_from(id).map_err(|_| format!("party member move {id} too big"))?);
+    }
     Ok(Mon {
         key: v["key"].as_str().ok_or("party member without a key")?.to_string(),
         species: int_field(v, "species", 65535.0)? as u16,
@@ -182,6 +358,18 @@ fn mon_from(v: &Value) -> Result<Mon, String> {
         is_egg: v["isEgg"].as_bool().unwrap_or(false),
         item: v["itemName"].as_str().map(str::to_string),
         dead: false,
+        // ("-" is a Pokémon with no gender to show: the contract's null)
+        gender: match v["gender"].as_str() {
+            Some("M") => Some(Gender::Male),
+            Some("F") => Some(Gender::Female),
+            _ => None,
+        },
+        shiny: v["shiny"].as_bool().unwrap_or(false),
+        status: v["status"].as_i64().and_then(Status::from_bits),
+        ability,
+        nature,
+        moves,
+        types: Vec::new(),
     })
 }
 
@@ -390,11 +578,126 @@ mod tests {
             is_egg: false,
             item: Some("Oran Berry".into()),
             dead: true,
+            gender: Some(Gender::Male),
+            shiny: true,
+            status: Some(Status::Psn),
+            ability: Some("Overgrow"),
+            nature: Some("Modest"),
+            moves: vec![33, 45],
+            types: vec!["Grass", "Poison"],
         };
         assert_eq!(
             party_json(&[mon]),
             json!([{ "key": "k", "species": 1, "nickname": "BULBA", "level": 11, "hp": 0,
-                     "maxHp": 33, "isEgg": false, "item": "Oran Berry", "dead": true }])
+                     "maxHp": 33, "isEgg": false, "item": "Oran Berry", "dead": true,
+                     "gender": "M", "shiny": true, "status": "PSN",
+                     "types": ["Grass", "Poison"], "ability": "Overgrow", "nature": "Modest",
+                     "moves": [
+                         { "name": "Tackle", "type": "Normal", "power": 50, "category": "physical" },
+                         { "name": "Growl", "type": "Normal", "power": null, "category": "status" },
+                     ] }])
         );
+    }
+
+    #[test]
+    fn an_unknown_own_field_stays_null_never_guessed() {
+        let worst = Mon {
+            gender: None,
+            shiny: false,
+            status: None,
+            ability: None,
+            nature: None,
+            moves: Vec::new(),
+            types: Vec::new(),
+            ..Mon::default()
+        };
+        let out = party_json(&[worst]);
+        assert_eq!(
+            out,
+            json!([{ "key": "", "species": 0, "nickname": "", "level": 0, "hp": 0, "maxHp": 0,
+                     "isEgg": false, "item": null, "dead": false, "gender": null, "shiny": false,
+                     "status": null, "types": null, "ability": null, "nature": null,
+                     "moves": [] }])
+        );
+        // a move number the data does not hold is four nulls, not a made-up move
+        let unknown = Mon {
+            moves: vec![919],
+            ..Mon::default()
+        };
+        assert_eq!(
+            party_json(&[unknown])[0]["moves"],
+            json!([{ "name": null, "type": null, "power": null, "category": null }])
+        );
+    }
+
+    #[test]
+    fn the_team_carries_gender_shininess_status_ability_nature_and_moves() {
+        let mut m = bulba(33);
+        m[0x40] = 0; // gender male (bits 1–2 = 0), form 0
+        m[0x41] = 3; // nature 3, Adamant
+        m[0x15] = 65; // ability 65, Overgrow
+        m[0x88] = 1; // status 1: paralysed
+        m[0x28..0x2A].copy_from_slice(&33u16.to_le_bytes());
+        m[0x2A..0x2C].copy_from_slice(&45u16.to_le_bytes());
+        let team = PartyTracker::default().update(&core(&[m])).expect("read").expect("team");
+        assert_eq!(team[0].gender, Some(Gender::Male));
+        assert_eq!(team[0].status, Some(Status::Par));
+        assert_eq!(team[0].ability, Some("Overgrow"));
+        assert_eq!(team[0].nature, Some("Adamant"));
+        assert_eq!(team[0].moves, vec![33, 45]);
+        assert!(!team[0].shiny);
+
+        let mut f = bulba(33);
+        f[0x40] = 2; // gender female
+        f[0x88] = 5; // poison
+        let team = PartyTracker::default().update(&core(&[f])).expect("read").expect("team");
+        assert_eq!(team[0].gender, Some(Gender::Female));
+        assert_eq!(team[0].status, Some(Status::Psn));
+
+        // a shiny is the XOR of both ID halves under the odds (Gen 5: 8)
+        let shiny = plain_mon(0xE40B_0000, 1, 11, 33, 33, "BULBA");
+        let team = PartyTracker::default().update(&core(&[shiny])).expect("read").expect("team");
+        assert!(team[0].shiny, "PID ^ trainer below 8");
+    }
+
+    #[test]
+    fn an_unread_status_or_ability_is_unknown_not_a_guess() {
+        let mut m = bulba(33);
+        m[0x88] = 0;
+        m[0x40] = 6; // gender bits 3: no gender to show
+        let team = PartyTracker::default().update(&core(&[m])).expect("read").expect("team");
+        assert_eq!(team[0].status, None);
+        assert_eq!(team[0].gender, None);
+        // an ability number past the game's is no ability
+        let mut high = bulba(33);
+        high[0x15] = 0; // ability 0
+        let team = PartyTracker::default().update(&core(&[high])).expect("read").expect("team");
+        assert_eq!(team[0].ability, None);
+        assert_eq!(team[0].nature, Some("Hardy"), "nature 0 is Hardy, a real nature");
+    }
+
+    #[test]
+    fn the_species_types_come_from_the_roms_personal_data() {
+        // (the test-only stand-in for a ROM's a/0/1/6: entry n holds its two type ids and its rate)
+        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); 700];
+        let mut entry = vec![0u8; 0x4c];
+        entry[6] = 11; // Grass
+        entry[7] = 3; // Poison
+        entry[8] = 45;
+        parts[1] = entry;
+        let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let types = crate::types::SpeciesTypes::from_parts(&slices, &Value::Null).expect("types");
+
+        let mut without = PartyTracker::default();
+        let team = without.update(&core(&[bulba(33)])).expect("read").expect("team");
+        assert_eq!(
+            team[0].types,
+            Vec::<&str>::new(),
+            "without the table: no types, never a guess"
+        );
+
+        let mut with = PartyTracker::default().with_types(Some(types));
+        let team = with.update(&core(&[bulba(33)])).expect("read").expect("team");
+        assert_eq!(team[0].types, vec!["Grass", "Poison"]);
     }
 }

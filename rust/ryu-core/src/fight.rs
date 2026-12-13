@@ -462,7 +462,7 @@ mod tests {
             max_hp: 30,
             is_egg: false,
             item: None,
-            dead: false,
+            dead: false,            ..Default::default()
         }
     }
 
@@ -549,7 +549,7 @@ mod tests {
                                 max_hp: m["maxHp"].as_u64().unwrap_or(0) as u16,
                                 is_egg: m["isEgg"].as_bool().unwrap_or(false),
                                 item: None,
-                                dead: false,
+                                dead: false,                                ..Default::default()
                             })
                             .collect();
                         if !party.is_empty() {

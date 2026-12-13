@@ -1276,6 +1276,7 @@ mod tests {
             is_egg: false,
             item: None,
             dead,
+            ..Default::default()
         };
         assert_eq!(
             team_summary(&[mon(1, "BULBA", 22, false), mon(887, "", 0, true)]),
