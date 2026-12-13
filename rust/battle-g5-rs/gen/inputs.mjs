@@ -1,4 +1,4 @@
-/* global process */
+/* global process, Buffer */
 // Inputs for the battle-g5-rs recording (rust-anything `domain.generator`): real Gen 5 battle scenes
 // built in a synthetic main-RAM window — the battle's own structs with their `pp` pointers into the
 // party copies, the two battle-order pointer arrays, the copies' PIDs — plus decoded party copies and
