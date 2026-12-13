@@ -1,7 +1,7 @@
 # ryu
 
-Boundless Black 2 in one Tauri 2 window: the launcher, the game on a WebGL2 canvas and the room's
-teams beside it. No Electron, no Node, no bundler — `cargo build` compiles the backend and embeds
+Boundless Black 2 in one Tauri 2 window: the launcher, the game on a WebGL2 canvas and the binder
+beside it — your trainer card, your party as sleeves, the fight on screen and the room's pages. No Electron, no Node, no bundler — `cargo build` compiles the backend and embeds
 `frontend/` as the page, and that folder is the whole front end.
 
 ```
@@ -10,7 +10,7 @@ teams beside it. No Electron, no Node, no bundler — `cargo build` compiles the
  │  style.css   theme variables │ ─────▶ │ stop_game  → running=false, join (the save flushes)│
  │  js/main.js  screens         │ ◀───── │ ws.rs: frames + the room's text messages           │
  │  js/game.js  WebGL2 canvas   │  ws    │ hub.rs: a mailbox one frame deep                   │
- │  js/panel.js the room        │        │ launcher/: config, ROM check, address, relay, core │
+ │  js/panel.js the binder      │        │ launcher/: config, ROM check, address, relay, core │
  └──────────────────────────────┘        └────────────────────────────────────────────────────┘
 ```
 
@@ -73,14 +73,26 @@ when it hosts, so a session is the same code either way. The relay's own page (a
 The page is plain HTML, CSS and ES modules; nothing is compiled. Two ways to work on it:
 
 - **In a browser**: open `rust/ryu-desktop/frontend/index.html` directly. Without the app there is
-  no backend, so `?fixture=empty` draws the launcher as a first run looks and `?fixture=game` draws
-  the game screen with the panel full of sample messages (labelled *sample data*).
+  no backend, so `?fixture=empty` draws the launcher as a first run looks, `?fixture=world` draws
+  the binder in the overworld and `?fixture=battle` draws a wild encounter (`?fixture=game` still
+  opens the battle page). All three are labelled *sample data*.
+
+  A `file://` page needs `--allow-file-access-from-files` for its ES modules to load in Chromium,
+  which is how the layout screenshots are taken:
+
+  ```sh
+  chrome-headless-shell --headless --allow-file-access-from-files \
+    --window-size=1920,1080 --virtual-time-budget=6000 --screenshot=out.png \
+    "file://$PWD/rust/ryu-desktop/frontend/index.html?mode=game&fixture=battle"
+  ```
 - **In the app**: `cargo run --release`, then edit `frontend/` and restart. (`cargo run` embeds the
   folder at build time.)
 
-Everything visual is decided at the top of `frontend/style.css`: the palette, the type steps, the
-radii, the spacing, the widths, the shadow. No other rule holds a colour. Change `--accent`,
-`--bg-top`/`--bg-bottom`, `--panel-width` or `--font` there and the whole window follows.
+Everything visual is decided at the top of `frontend/style.css`: the palette (`--ground`, `--panel`,
+`--card`, `--line`, `--ink`, `--dim`, `--faint`, `--gold`), the eighteen `--type-*` colours, the
+three type stacks (`--ui`, `--disp`, `--mono`), the text steps, the radii, the spacing,
+`--panel-width` and the shadow. No other rule holds a colour. Change one there and the whole window
+follows.
 
 | file | what it holds |
 | --- | --- |
@@ -89,8 +101,10 @@ radii, the spacing, the widths, the shadow. No other rule holds a colour. Change
 | `js/main.js` | boot, the screen switch, the query switches (`?fixture=`, `?bench=`, `?png=`) |
 | `js/launcher.js` | the form, the native file dialog, Create room / Join, Play |
 | `js/game.js` | the WebGL2 canvas, both transports, keys and touch, the numbers |
-| `js/panel.js` | drawing the room: player cards, party rows, HP bars, chips |
-| `js/messages.js` | the room's messages turned into that view model — pure, and tested |
+| `js/panel.js` | drawing the binder: trainer card, sleeves, the battle spread, room pages |
+| `js/messages.js` | the messages turned into that view model — pure, and tested |
+| `js/types.js` | the Gen 6+ type chart, effectiveness and "?" for unknown types — pure, tested |
+| `js/sprites.js` | runtime sprites by dex number: icons, then HOME, cached, initials on failure |
 | `js/api.js` | the only place the page calls the backend |
 | `js/fixture.js` | the sample data those `?fixture=` screens use |
 
@@ -100,20 +114,37 @@ The panel's rules are tested without a window:
 cd rust/ryu-desktop/frontend && node --test
 ```
 
-## The messages the panel reads
+## The messages the binder reads
 
 The backend sends JSON text messages on the same local WebSocket that carries frames (`ws://`
-messages are binary; text is JSON):
+messages are binary; text is JSON). Contract v2 (odd/tasks/ryu-binder.md):
 
 ```jsonc
-{"type":"me","party":[{key,species,name,nickname,level,hp,maxHp,item,isEgg,dead}],"zone":12,"place":"Pueblo Ocre","badges":3,"battle":false}
-{"type":"snapshot","room":"boundless","players":{"Kesha":{…same fields…}}}
-{"type":"presence","room":"boundless","online":["Kesha","Willow"]}
+{"type":"me",
+ "party":[{key,species,name,nickname,level,hp,maxHp,item,isEgg,dead,
+           gender:"M"|"F"|null,shiny:false,status:"PSN"|null,
+           types:["Grass","Poison"],ability:"Overgrow",nature:"Modest",
+           moves:[{name,type,power,category:"physical"}]}],
+ "zone":443,"place":"Ruta 19","badges":0,"battle":true,
+ "cap":{"boss":"Cheren","level":13},
+ "fight":null|{kind:"wild"|"trainer","active":[1],
+   foes:[{species,name,level,gender,shiny,hp,maxHp,status,types,moves}],
+   "catch":39}}
+{"type":"snapshot","room":"boundless","players":{"nando":{…same fields…}}}
+{"type":"presence","room":"boundless","online":["imkaleb21","nando"]}
 {"type":"status","paused":false,"speed":2,"pad":"DualSense"}
 ```
 
 `status` is the whole status on every change; `snapshot` replaces the room's players, and
-`presence` says who is connected.
+`presence` says who is connected. A field the backend does not send is *unknown*: the page omits it
+or prints **?** / **—**, and never fills it in. v1 messages (no `cap`, no `fight`, no per-mon v2
+fields) still draw: the missing parts simply say nothing.
+
+Sprites are fetched at runtime by National Dex number from PokeAPI's public sprite tree
+(`raw.githubusercontent.com/PokeAPI/sprites`): generation-vii icons up to #807, then the HOME
+renders, one probe per sprite cached in memory, initials chips when nothing loads. Nothing is
+bundled. `tauri.conf.json` sets `security.csp: null`, so the webview allows that host already; a
+CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
 
 ## Layout
 

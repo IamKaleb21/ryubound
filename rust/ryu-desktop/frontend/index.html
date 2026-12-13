@@ -9,18 +9,22 @@
 <body>
 <!--
   THE DIRECTION CONTRACT (change style.css, not this comment)
-  THESIS      The game is the exhibit; the interface around it is a quiet instrument panel that
-              gets out of the way. It refuses the dashboard-of-equal-cards shell and the
-              spinner-and-toast chrome that category apps ship.
-  OWN-WORLD   The app icon's own colours: a blue-slate ground (#1b2a3a → #0d141c), one cyan accent
-              (#5cc8ff) and one live green (#3ddc97). Flat surfaces, a single 1px rule, one soft
-              shadow, tabular numerals; the only saturated fills are HP bars and the primary action.
-  STORY       Pick the ROM and the save, create or join a room, play — and see the room's teams
-              while you play.
+  THESIS      The run as a collection you keep: each Pokémon is a card in a sleeve, with room for a
+              friend's page beside yours. The game canvas is the exhibit; the binder is the book
+              around it — and it refuses both the dense table and the dashboard of equal cards.
+  OWN-WORLD   Deep violet-black with a warm paper ink and one gold; sprites sit on tinted plates
+              inside 12px sleeves with a fine inner frame; condensed display names, battery HP, type
+              pills. Theme values are the :root block at the top of style.css and nowhere else.
+  STORY       Pick the ROM and the save, create or join a room, play — and turn to the page of a
+              Pokémon, a friend, or a fight, and read the whole story of it at a glance.
   FIRST       Launcher: one centred card, ~520px, the wordmark above the form, Play at its foot.
-  VIEWPORT    Game: the 256×384 canvas integer-scaled into the left column, a 340px panel to its
-              right, both collapsing to one column under 900px. The window opens at 1180×840.
-  FORM        Operate mode; the palette is pinned by the brief (the app icon), so no concept roll.
+              Game: a 404px binder right of the canvas: the trainer card, the party as sleeves, then
+              the room's pages. In battle the spread opens with both combatants, the moves, the
+              throw odds and the switch row.
+  VIEWPORT    1920×1080 and 1280×800. The canvas is integer-scaled into the left column; the binder
+              is a fixed 404px (360px under 1180px) and scrolls rather than clipping. Under 900px
+              the two stack.
+  FORM        Operate mode; the world is proposal C ("The Binder", rust/ryu-desktop/proposals/c.html).
   FINISH      unreviewed and undocumented is unfinished; this build ends with the finish review,
               the verdict, and DESIGN.md
 -->
@@ -113,27 +117,79 @@
       </div>
     </div>
 
-    <aside class="panel" aria-label="Room and teams">
-      <div class="panel-head">
-        <div class="panel-title">
-          <span class="dot" id="panel-dot" aria-hidden="true"></span>
-          <h2 id="panel-name">ryu</h2>
+    <aside class="panel" id="panel" aria-label="The binder">
+      <div class="bar">
+        <span class="dot" id="panel-dot" aria-hidden="true"></span>
+        <span class="room" id="panel-room">room —</span>
+        <div class="chips">
+          <span class="chip" id="chip-battle" hidden>In battle</span>
+          <span class="chip" id="chip-paused" hidden>Paused</span>
+          <span class="chip" id="chip-speed" hidden></span>
+          <span class="chip" id="chip-pad" hidden></span>
+          <span class="chip fixture" id="chip-fixture" hidden>sample data</span>
         </div>
         <button type="button" class="button ghost small" id="leave">Launcher</button>
       </div>
-      <div class="panel-meta">
-        <span class="room" id="panel-room">room boundless</span>
-        <span class="chip" id="chip-paused" hidden>Paused</span>
-        <span class="chip" id="chip-speed" hidden></span>
-        <span class="chip" id="chip-pad" hidden></span>
-        <span class="chip fixture" id="chip-fixture" hidden>sample data</span>
+
+      <div class="body">
+        <section class="idcard">
+          <div class="in">
+            <div class="id-top">
+              <h2 id="me-name">you</h2>
+              <span class="on" id="me-online">online</span>
+            </div>
+            <div class="id-place">
+              <span class="lbl">Now at</span>
+              <span class="v" id="me-place">—</span>
+              <span class="lbl right">Room</span>
+              <span class="v" id="me-room">—</span>
+            </div>
+            <div class="id-rule"></div>
+            <div class="id-badges">
+              <span class="lbl">Badges</span>
+              <span class="slots" id="badge-slots"></span>
+              <span class="cnt" id="badge-count">— / 8</span>
+            </div>
+            <div class="id-cap">
+              <span class="k">Next cap</span>
+              <span id="cap-text">not read yet</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="world-only region">
+          <div class="t"><span>Your party</span><span class="r" id="party-count">nobody yet</span></div>
+          <div class="sleeves" id="party"></div>
+          <p class="empty-line" id="party-empty" hidden>No party reading yet.</p>
+        </div>
+
+        <div class="battle-only region">
+          <div class="t"><span id="fight-label">Battle</span><span class="r" id="fight-place"></span></div>
+          <div class="duel" id="duel"></div>
+          <div class="t"><span>Moves</span><span class="r">vs their typing</span></div>
+          <div class="moves" id="moves"></div>
+          <p class="empty-line" id="moves-empty" hidden>No moves read for the active slot yet.</p>
+          <div class="throw" id="throw-block" hidden>
+            <div class="t"><span>Throw</span><span class="r" id="throw-note"></span></div>
+            <div class="odds" id="odds"></div>
+          </div>
+          <div class="t"><span>Switch</span><span class="r" id="switch-note"></span></div>
+          <div class="strip" id="switch-row"></div>
+        </div>
+
+        <div class="t"><span>The room</span><span class="r" id="room-count"></span></div>
+        <div class="friends" id="friends"></div>
+        <p class="empty" id="empty" hidden>
+          Nobody else is here yet. Create a room in the launcher and share the address, or join a
+          friend's — their pages appear here as they play.
+        </p>
+        <p class="note">
+          Deaths are kept per player: a fainted Pokémon stays on its owner's page and is never
+          removed from the room.
+        </p>
+        <p class="panel-error" id="panel-error" hidden></p>
       </div>
-      <div class="cards" id="cards"></div>
-      <p class="empty" id="empty" hidden>
-        Nobody else is here yet. Create a room in the launcher and share the address, or join a
-        friend's — their teams appear here as they play.
-      </p>
-      <p class="panel-error" id="panel-error" hidden></p>
+
       <footer class="keys">
         <p><b>Arrows</b> move · <b>X</b> A · <b>Z</b> B · <b>S</b> X · <b>A</b> Y · <b>Q</b> L ·
            <b>W</b> R · <b>Enter</b> start · <b>Right Shift</b> select</p>

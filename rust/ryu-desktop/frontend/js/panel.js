@@ -1,164 +1,566 @@
-// The panel beside the game: the room's cards, drawn from the model in messages.js.
-// Nothing here decides what the data means — it only puts it on screen.
+// The binder beside the game: the trainer card, the party as sleeves, the battle spread, the room.
+// Nothing here decides what the data means — messages.js answers that; this only draws it.
+//
+// The page skeleton lives in index.html (the hooks are the ids); a state of `battle` on <html>
+// closes the world sections and opens the fight, exactly as the proposal does.
 
-import { cards, statusChips, DASH } from './messages.js';
+import { binder, statusChips } from './messages.js';
+import { sprite } from './sprites.js';
+import { chartable } from './types.js';
 
-/**
- * @param {object} elements the panel's nodes
- * @param {object} elements.cards   #cards
- * @param {object} elements.empty   #empty
- * @param {object} elements.error   #panel-error
- * @param {object} elements.room    #panel-room
- * @param {object} elements.name    #panel-name
- * @param {object} elements.dot     #panel-dot
- * @param {object} elements.chips   {paused, speed, pad} nodes
- */
-export function createPanel(elements) {
+const BADGE_SLOTS = 8;
+const BATTERY_CELLS = 6;
+
+export function createPanel(root) {
+  const id = (name) => root.querySelector(`#${name}`);
+  const el = {
+    dot: id('panel-dot'),
+    room: id('panel-room'),
+    meName: id('me-name'),
+    meOnline: id('me-online'),
+    mePlace: id('me-place'),
+    meRoom: id('me-room'),
+    badgeSlots: id('badge-slots'),
+    badgeCount: id('badge-count'),
+    capText: id('cap-text'),
+    party: id('party'),
+    partyCount: id('party-count'),
+    partyEmpty: id('party-empty'),
+    fightLabel: id('fight-label'),
+    fightPlace: id('fight-place'),
+    duel: id('duel'),
+    moves: id('moves'),
+    movesEmpty: id('moves-empty'),
+    throwBlock: id('throw-block'),
+    throwNote: id('throw-note'),
+    odds: id('odds'),
+    switchNote: id('switch-note'),
+    switchRow: id('switch-row'),
+    friends: id('friends'),
+    roomCount: id('room-count'),
+    empty: id('empty'),
+    error: id('panel-error'),
+    chipBattle: id('chip-battle'),
+    chips: {
+      paused: id('chip-paused'),
+      speed: id('chip-speed'),
+      pad: id('chip-pad'),
+    },
+  };
+
   let lastKey = '';
 
-  /** Draw one state. Redraws only when what the panel shows changed. */
+  /** Draw one state. Redraws only when what the binder shows changed. */
   function render(state) {
-    showStatus(state);
-    const key = signature(state);
+    const model = binder(state);
+    document.documentElement.dataset.state = model.battle ? 'battle' : 'world';
+    const key = JSON.stringify([model, state.paused, state.speed, state.pad]);
     if (key === lastKey) return;
     lastKey = key;
-
-    const list = cards(state);
-    elements.cards.replaceChildren(...list.map(playerCard));
-    elements.empty.hidden = list.length > 1;
-    elements.error.hidden = !state.error;
-    if (state.error) elements.error.textContent = state.error;
-    elements.room.textContent = state.room ? `room ${state.room}` : 'room —';
+    drawTrainer(model, state);
+    drawParty(model);
+    drawFight(model);
+    drawRoom(model);
   }
 
-  /** The player's name and the online dot: this survives a redraw of the cards. */
-  function showStatus(state) {
-    elements.name.textContent = state.youName;
+  function drawTrainer(model, state) {
+    const { you } = model;
+    el.meName.textContent = you.name || 'you';
+    el.meOnline.textContent = you.online ? 'online' : 'away';
+    el.meOnline.classList.toggle('on', you.online);
+    el.mePlace.textContent = you.place ?? '\u2014';
+    el.meRoom.textContent = model.roomName ?? '\u2014';
+
+    const slots = [];
+    for (let index = 0; index < BADGE_SLOTS; index += 1) {
+      const slot = document.createElement('span');
+      slot.className = 'slot';
+      if (you.badges.count !== null && index < you.badges.count) slot.classList.add('held');
+      slot.append(document.createElement('i'));
+      slots.push(slot);
+    }
+    el.badgeSlots.replaceChildren(...slots);
+    el.badgeCount.textContent = `${you.badges.count ?? DASH_NUMBER} / ${BADGE_SLOTS}`;
+
+    const cap = you.cap;
+    el.capText.textContent = cap.known
+      ? [cap.boss, cap.level === null ? null : `Lv ${cap.level}`].filter(Boolean).join(' \u00b7 ')
+      : 'not read yet';
+
+    el.room.textContent = `room ${model.roomName ?? '\u2014'}`;
+    el.dot.classList.toggle('live', model.online.count > 1);
+
     const chips = statusChips(state);
-    for (const [key, node] of Object.entries(elements.chips)) {
-      const chip = chips.find((candidate) => candidate.key === key);
+    for (const [name, node] of Object.entries(el.chips)) {
+      const chip = chips.find((candidate) => candidate.key === name);
       node.hidden = !chip;
       if (chip) node.textContent = chip.label;
     }
-    elements.dot.classList.toggle('live', state.online.length > 0);
+    // The flag alone means "in a fight whose field has not been read": say so, rather than show
+    // an empty spread.
+    el.chipBattle.hidden = !(you.battle && model.fight === null);
+  }
+
+  function drawParty(model) {
+    el.partyCount.textContent = model.caught === 0 ? 'nobody yet' : `${model.caught} caught`;
+    el.party.replaceChildren(...model.party.map((mon, index) => sleeve(mon, index === 0)));
+    el.partyEmpty.hidden = model.party.length > 0;
+  }
+
+  function drawFight(model) {
+    const { fight } = model;
+    if (!fight) {
+      // In a fight whose field has not been read (or one that just ended): nothing stays on the
+      // spread that a previous message put there.
+      el.fightLabel.textContent = 'Battle';
+      el.fightPlace.textContent = model.you.place ?? '';
+      el.duel.replaceChildren();
+      el.moves.replaceChildren();
+      el.movesEmpty.hidden = false;
+      el.movesEmpty.textContent = 'The fight has not been read yet.';
+      el.throwBlock.hidden = true;
+      el.switchNote.textContent = '';
+      el.switchRow.replaceChildren();
+      return;
+    }
+    el.fightLabel.textContent = fight.label;
+    el.fightPlace.textContent = model.you.place ?? '';
+
+    const duel = [];
+    for (const foe of fight.foes) duel.push(battleCard('foe', foe, fight.kind));
+    duel.push(vsLine());
+    duel.push(fight.mine ? battleCard('you', fight.mine, null) : emptyYou());
+    el.duel.replaceChildren(...duel);
+
+    el.moves.replaceChildren(...fight.moves.map(moveCard));
+    el.movesEmpty.hidden = fight.moves.length > 0;
+    el.movesEmpty.textContent = 'No moves read for the active slot yet.';
+
+    const odds = fight.catch !== null;
+    el.throwBlock.hidden = !odds;
+    if (odds) {
+      el.throwNote.textContent = fight.kind === 'wild' ? 'wild' : '';
+      el.odds.replaceChildren(
+        big(`${fight.catch}`, '%'),
+        oddsColumn(fight.catch),
+      );
+    }
+
+    const mine = fight.mine;
+    el.switchNote.textContent = mine ? `${displayName(mine)} is out` : 'nobody read as out';
+    el.switchRow.replaceChildren(...fight.switchRow.map(mini));
+  }
+
+  function drawRoom(model) {
+    el.roomCount.textContent = `${model.online.count} of ${model.online.total} online`;
+    el.friends.replaceChildren(...model.friends.map(roomCard));
+    el.empty.hidden = model.friends.length > 0;
+    el.error.hidden = !model.error;
+    if (model.error) el.error.textContent = model.error;
   }
 
   return { render };
 }
 
-/** A key that changes exactly when something visible changes. */
-function signature(state) {
-  return JSON.stringify([
-    state.youName,
-    state.room,
-    state.online,
-    state.me,
-    state.players,
-    state.paused,
-    state.speed,
-    state.pad,
-    state.error,
-  ]);
+const DASH_NUMBER = '\u2014';
+
+// ---- pieces ------------------------------------------------------------------------------------
+
+function displayName(mon) {
+  if (mon.egg) return 'Egg';
+  return mon.nickname || mon.species || '???';
 }
 
-function playerCard(card) {
-  const article = document.createElement('article');
-  article.className = 'player';
-  if (card.you) article.classList.add('you');
-  if (!card.online) article.classList.add('offline');
-
-  const head = document.createElement('div');
-  head.className = 'player-head';
-  const dot = document.createElement('span');
-  dot.className = `dot${card.online ? ' live' : ''}`;
-  dot.setAttribute('aria-hidden', 'true');
-  const name = document.createElement('h3');
-  name.textContent = card.name;
-  const tag = document.createElement('span');
-  tag.className = 'tag';
-  tag.textContent = card.you ? 'you' : card.online ? 'online' : 'offline';
-  head.append(dot, name, tag);
-
-  const meta = document.createElement('div');
-  meta.className = 'player-meta';
-  meta.append(field('Place', card.place ?? DASH), field('Badges', card.badges));
-  if (card.battle) {
-    const battle = document.createElement('span');
-    battle.className = 'battle';
-    battle.textContent = 'In battle';
-    meta.append(battle);
-  }
-
-  const party = document.createElement('ul');
-  party.className = 'party';
-  if (card.party.length === 0) {
-    const row = document.createElement('li');
-    const none = document.createElement('span');
-    none.className = 'none';
-    none.textContent = card.you ? 'No party reading yet.' : 'No party reported.';
-    row.append(none);
-    party.append(row);
-  } else {
-    for (const mon of card.party) party.append(monRow(mon));
-  }
-
-  article.append(head, meta, party);
-  return article;
+function plate(mon, size = null) {
+  const box = document.createElement('div');
+  box.className = 'plate';
+  if (size !== null) box.style.setProperty('--p', size);
+  box.append(sprite({ dex: mon.dex, shiny: mon.shiny, name: displayName(mon) }));
+  return box;
 }
 
-function field(label, value) {
+function levelPill(mon) {
+  const pill = document.createElement('span');
+  pill.className = 'lv';
+  pill.textContent = mon.egg ? 'Egg' : `Lv ${mon.level ?? '\u2014'}`;
+  return pill;
+}
+
+function genderMark(mon) {
+  if (!mon.genderMark) return null;
+  const mark = document.createElement('span');
+  mark.className = 'g';
+  mark.textContent = mon.genderMark;
+  mark.setAttribute('aria-label', mon.gender === 'M' ? 'male' : 'female');
+  return mark;
+}
+
+function shinyMark(mon) {
+  if (!mon.shiny) return null;
+  const mark = document.createElement('i');
+  mark.className = 'sh';
+  mark.setAttribute('aria-label', 'shiny');
+  mark.title = 'shiny';
+  return mark;
+}
+
+function statusChip(status) {
+  if (!status) return null;
+  const chip = document.createElement('span');
+  chip.className = 'st';
+  chip.textContent = status;
+  return chip;
+}
+
+function typeName(value) {
+  return value === null || value === undefined ? 'unknown' : value;
+}
+
+/** One type pill; a type the chart does not know is drawn as unknown instead of coloured. */
+function typePill(type) {
+  const pill = document.createElement('span');
+  pill.className = 'pill';
+  if (type === null || !chartable(type)) {
+    pill.classList.add('unknown');
+    pill.textContent = typeName(type);
+    return pill;
+  }
+  pill.style.setProperty('--t', `var(--type-${type.toLowerCase()})`);
+  pill.textContent = type;
+  return pill;
+}
+
+function battery(percent, extra = '') {
+  const bar = document.createElement('span');
+  bar.className = `bat${extra ? ` ${extra}` : ''}`;
+  const ratio = percent === null ? 0 : Math.max(0, Math.min(1, percent / 100));
+  if (percent !== null && ratio > 0 && ratio <= 0.2) bar.classList.add('low');
+  else if (percent !== null && ratio <= 0.5) bar.classList.add('mid');
+  if (percent === null) bar.classList.add('empty');
+  const cells = [];
+  for (let index = 0; index < BATTERY_CELLS; index += 1) {
+    const cell = document.createElement('i');
+    const fill = Math.max(0, Math.min(1, (ratio - index / BATTERY_CELLS) * BATTERY_CELLS));
+    cell.style.setProperty('--w', `${(fill * 100).toFixed(0)}%`);
+    cells.push(cell);
+  }
+  bar.append(...cells);
+  return bar;
+}
+
+function hpText(mon) {
   const span = document.createElement('span');
-  span.append(document.createTextNode(`${label}: `));
+  span.className = 'hpn';
   const strong = document.createElement('b');
-  strong.textContent = value;
-  span.append(strong);
+  strong.textContent = mon.hp === null ? DASH_NUMBER : String(mon.hp);
+  span.append(strong, document.createTextNode(` / ${mon.maxHp ?? DASH_NUMBER}`));
   return span;
 }
 
-function monRow(mon) {
-  const row = document.createElement('li');
-  if (mon.dead) row.classList.add('dead');
-  if (mon.egg) row.classList.add('egg');
+/** A sleeve: the big party card. */
+function sleeve(mon, lead) {
+  const article = document.createElement('article');
+  article.className = 'slv';
+  if (lead) article.classList.add('lead');
+  if (mon.dead) article.classList.add('dead');
 
-  const slot = document.createElement('span');
-  slot.className = 'slot';
-  slot.textContent = mon.slot;
+  const column = document.createElement('div');
+  column.className = 'col';
 
-  const body = document.createElement('div');
-  body.className = 'mon';
-  const name = document.createElement('div');
-  name.className = 'mon-name';
-  name.textContent = mon.egg ? 'Egg' : mon.nickname || mon.species || DASH;
-  if (!mon.egg && mon.nickname && mon.species) {
-    const species = document.createElement('small');
-    species.textContent = mon.species;
-    name.append(species);
-  }
-  body.append(name);
+  const top = document.createElement('div');
+  top.className = 'top';
+  const name = document.createElement('span');
+  name.className = 'nm';
+  name.textContent = displayName(mon);
+  top.append(name, levelPill(mon));
 
+  const line = document.createElement('div');
+  line.className = 'sp';
+  const species = document.createElement('span');
+  species.textContent = mon.egg ? 'not yet hatched' : mon.species || 'species unknown';
+  line.append(species);
+  for (const part of [genderMark(mon)]) if (part) line.append(part);
+  if (mon.nature) line.append(dim(mon.nature));
+  if (mon.ability) line.append(dim(mon.ability));
+  const status = statusChip(mon.status);
+  if (status) line.append(status);
+
+  const row = document.createElement('div');
+  row.className = 'batrow';
+  const bar = battery(mon.percent);
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', `${mon.hp ?? 'unknown'} of ${mon.maxHp ?? 'unknown'} HP`);
+  row.append(bar, hpText(mon));
+
+  column.append(top, line, row);
   if (mon.item) {
     const item = document.createElement('span');
-    item.className = 'mon-item';
-    item.textContent = `Holds ${mon.item}`;
-    body.append(item);
+    item.className = 'chipitem';
+    item.textContent = mon.item;
+    column.append(item);
+  }
+  article.append(plate(mon), column);
+  if (mon.shiny) {
+    const mark = shinyMark(mon);
+    if (mark) article.prepend(mark);
+  }
+  return article;
+}
+
+function dim(text) {
+  const span = document.createElement('span');
+  span.className = 'g';
+  span.textContent = text;
+  return span;
+}
+
+/** One side of the battle spread. `kind` is 'wild' or 'trainer' for the foe's tag. */
+function battleCard(side, mon, kind) {
+  const article = document.createElement('article');
+  article.className = `bcard ${side}`;
+
+  const column = document.createElement('div');
+  column.className = 'col';
+
+  const tags = document.createElement('div');
+  tags.className = 'tagrow';
+  const tag = document.createElement('span');
+  tag.className = 'k';
+  tag.textContent = side === 'foe' ? 'Them' : 'You';
+  tags.append(tag);
+  const note = document.createElement('span');
+  note.className = 'w';
+  if (side === 'foe') {
+    note.textContent = kind === 'wild' ? 'wild' : kind === 'trainer' ? 'trainer' : 'unknown';
+  } else {
+    note.textContent = mon.status ? `active \u00b7 ${mon.status}` : 'active';
+  }
+  tags.append(note);
+
+  const head = document.createElement('div');
+  head.className = 'nm';
+  const title = document.createElement('h3');
+  title.textContent = side === 'foe' ? (mon.name ?? '???') : displayName(mon);
+  head.append(title, levelPill(mon));
+  const mark = genderMark(mon);
+  if (mark) head.append(mark);
+  const shiny = shinyMark(mon);
+  if (shiny) head.append(shiny);
+
+  const pills = document.createElement('div');
+  pills.className = 'pills';
+  if (mon.types.length === 0) {
+    const pill = document.createElement('span');
+    pill.className = 'pill unknown';
+    pill.textContent = 'types unknown';
+    pills.append(pill);
+  } else {
+    for (const type of mon.types) pills.append(typePill(type));
   }
 
-  if (mon.percent !== null) {
-    const bar = document.createElement('div');
-    bar.className = `hp${mon.hpLevel === 'full' ? '' : ` ${mon.hpLevel}`}`;
-    bar.setAttribute('role', 'img');
-    bar.setAttribute('aria-label', `${mon.hp} of ${mon.maxHp} HP`);
-    const fill = document.createElement('i');
-    fill.style.width = `${mon.percent}%`;
-    bar.append(fill);
-    body.append(bar);
+  const hp = document.createElement('div');
+  hp.className = 'hp';
+  const bar = battery(mon.percent);
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', `${mon.hp ?? 'unknown'} of ${mon.maxHp ?? 'unknown'} HP`);
+  hp.append(bar, hpText(mon));
+
+  column.append(tags, head, pills, hp);
+  article.append(plate(mon), column);
+  return article;
+}
+
+/** The you-card when the active slot could not be matched: a plate and a plain "no reading". */
+function emptyYou() {
+  const article = document.createElement('article');
+  article.className = 'bcard you';
+  const column = document.createElement('div');
+  column.className = 'col';
+  const tags = document.createElement('div');
+  tags.className = 'tagrow';
+  const tag = document.createElement('span');
+  tag.className = 'k';
+  tag.textContent = 'You';
+  const note = document.createElement('span');
+  note.className = 'w';
+  note.textContent = 'no reading';
+  tags.append(tag, note);
+  const head = document.createElement('div');
+  head.className = 'nm';
+  const title = document.createElement('h3');
+  title.textContent = 'unknown';
+  head.append(title);
+  const line = document.createElement('p');
+  line.className = 'empty-line';
+  line.textContent = 'The fight does not say which party slot is out.';
+  column.append(tags, head, line);
+  const box = document.createElement('div');
+  box.className = 'plate';
+  box.append(sprite({ dex: null, name: 'unknown' }));
+  article.append(box, column);
+  return article;
+}
+
+function vsLine() {
+  const line = document.createElement('div');
+  line.className = 'vsline';
+  for (let index = 0; index < 2; index += 1) {
+    const rule = document.createElement('span');
+    rule.className = 'l';
+    line.append(rule);
+  }
+  const vs = document.createElement('span');
+  vs.className = 'v';
+  vs.textContent = 'VS';
+  line.insertBefore(vs, line.lastChild);
+  return line;
+}
+
+function moveCard(move) {
+  const card = document.createElement('div');
+  card.className = 'mv';
+  if (move.type && chartable(move.type)) {
+    card.style.setProperty('--t', `var(--type-${move.type.toLowerCase()})`);
+  } else {
+    card.style.setProperty('--t', 'var(--line-strong)');
+  }
+  if (move.vs.some((entry) => entry.cls === 'half')) card.classList.add('weak');
+
+  const first = document.createElement('div');
+  first.className = 'r1';
+  const name = document.createElement('span');
+  name.className = 'n';
+  name.textContent = move.name;
+  const type = document.createElement('span');
+  type.className = 'ty';
+  type.textContent = move.status ? 'Status' : typeName(move.type);
+  first.append(name, type);
+
+  const second = document.createElement('div');
+  second.className = 'r2';
+  const power = document.createElement('span');
+  power.className = 'pw';
+  power.textContent = move.powerLabel;
+  second.append(power);
+  for (const entry of move.vs) {
+    const x = document.createElement('span');
+    x.className = `x ${entry.cls}`;
+    x.textContent = entry.text;
+    if (entry.foe) {
+      x.title = `against ${entry.foe}`;
+      x.setAttribute('aria-label', `${entry.text} against ${entry.foe}`);
+    }
+    second.append(x);
   }
 
+  card.append(first, second);
+  return card;
+}
+
+function big(value, suffix) {
+  const node = document.createElement('div');
+  node.className = 'big';
+  node.append(document.createTextNode(value));
+  const unit = document.createElement('span');
+  unit.textContent = suffix;
+  node.append(unit);
+  return node;
+}
+
+function oddsColumn(percent) {
+  const column = document.createElement('div');
+  column.className = 'col';
+  const row = document.createElement('div');
+  row.className = 'batrow';
+  row.append(battery(percent, 'gold'));
+  const key = document.createElement('div');
+  key.className = 'k';
+  key.textContent = 'before status bonus';
+  column.append(row, key);
+  return column;
+}
+
+/** A switch-row mini: sprite, name, hit points. */
+function mini(mon) {
+  const card = document.createElement('div');
+  card.className = 'mini';
+  if (mon.out) card.classList.add('out');
+  if (mon.dead) card.classList.add('dead');
+  const name = document.createElement('span');
+  name.className = 'n';
+  name.textContent = displayName(mon);
+  const bar = document.createElement('span');
+  bar.className = 'b';
+  const fill = document.createElement('i');
+  fill.style.width = `${mon.percent ?? 0}%`;
+  if (mon.percent !== null && mon.percent <= 50) bar.classList.add('mid');
+  bar.append(fill);
+  card.append(sprite({ dex: mon.dex, shiny: mon.shiny, name: displayName(mon) }), name, bar);
+  return card;
+}
+
+/** A friend's page in the room. */
+function roomCard(friend) {
+  const card = document.createElement('section');
+  card.className = 'roomcard';
+  if (friend.online) card.classList.add('on');
+
+  const head = document.createElement('div');
+  head.className = 'hd';
+  head.append(plate(friend.lead ?? { dex: null, shiny: false }, '40'));
+
+  const who = document.createElement('div');
+  who.className = 'who';
+  const name = document.createElement('div');
+  name.className = 'nm';
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const label = document.createElement('span');
+  label.textContent = friend.name;
+  name.append(dot, label);
+  const place = document.createElement('div');
+  place.className = 'pl';
+  place.textContent = friend.place ?? 'place unknown';
+  who.append(name, place);
+
+  const badges = document.createElement('span');
+  badges.className = 'bdg';
+  badges.append(document.createElement('i'));
+  const count = document.createElement('span');
+  count.textContent = friend.badges.count === null ? DASH_NUMBER : String(friend.badges.count);
+  badges.append(count);
+
+  head.append(who, badges);
+  card.append(head);
+
+  if (friend.party.length > 0) {
+    const rows = document.createElement('div');
+    rows.className = 'mons';
+    for (const mon of friend.party) rows.append(roomMon(mon));
+    card.append(rows);
+  }
+  return card;
+}
+
+function roomMon(mon) {
+  const row = document.createElement('div');
+  row.className = 'mon';
+  if (mon.dead) row.classList.add('dead');
+  const name = document.createElement('span');
+  name.className = 'n';
+  name.textContent = displayName(mon);
+  const status = statusChip(mon.status);
+  if (status) name.append(' ', status);
   const level = document.createElement('span');
-  level.className = 'lv';
-  const hp = mon.hp !== null && mon.maxHp !== null ? `${mon.hp}/${mon.maxHp}` : DASH;
-  level.textContent = mon.egg ? 'Egg' : `Lv ${mon.level ?? DASH} \u00b7 ${hp}`;
-
-  row.append(slot, body, level);
+  level.className = 'l';
+  level.textContent = mon.egg ? 'egg' : String(mon.level ?? DASH_NUMBER);
+  const bar = document.createElement('span');
+  bar.className = 'b';
+  if (mon.dead) bar.classList.add('dead');
+  else if (mon.percent !== null && mon.percent <= 50) bar.classList.add('mid');
+  const fill = document.createElement('i');
+  fill.style.width = `${mon.percent ?? 0}%`;
+  bar.append(fill);
+  row.append(sprite({ dex: mon.dex, shiny: mon.shiny, name: displayName(mon) }), name, level, bar);
   return row;
 }

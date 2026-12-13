@@ -12,19 +12,21 @@ addEventListener('unhandledrejection', () => { globalThis.__ryuErrors += 1; });
 //   ?bench=1            hide the panel and report numbers (what `--bench` measures)
 //   ?png=1              save the game canvas once, ~10 s in (the one picture a run keeps)
 //   ?fixture=empty      draw the launcher as a first run looks, with no backend
-//   ?fixture=game       draw the panel with sample messages, with no backend
+//   ?fixture=world      draw the binder with sample messages, overworld, with no backend
+//   ?fixture=battle     …with a wild encounter on the spread (`?fixture=game` is the same page)
 
 import { api } from './api.js';
 import { createLauncher } from './launcher.js';
 import { createGame } from './game.js';
 import { createPanel } from './panel.js';
 import { apply, initial } from './messages.js';
-import { fixtureMessages, emptyInfo } from './fixture.js';
+import { battleMessages, emptyInfo, fixtureName, worldMessages } from './fixture.js';
 
 const query = new URLSearchParams(location.search);
 const BENCH = query.get('bench') === '1';
 const WANT_PNG = query.get('png') === '1';
-const FIXTURE = query.get('fixture');
+const FIXTURE = fixtureOf(query.get('fixture'));
+const EMPTY = query.get('fixture') === 'empty';
 const STRAIGHT_TO_GAME = query.get('mode') === 'game';
 const TRANSPORT = query.get('transport') || 'ws';
 
@@ -36,19 +38,7 @@ const overlay = document.getElementById('overlay');
 let youName = query.get('name') || 'you';
 let state = initial(youName);
 
-const panel = createPanel({
-  cards: document.getElementById('cards'),
-  empty: document.getElementById('empty'),
-  error: document.getElementById('panel-error'),
-  room: document.getElementById('panel-room'),
-  name: document.getElementById('panel-name'),
-  dot: document.getElementById('panel-dot'),
-  chips: {
-    paused: document.getElementById('chip-paused'),
-    speed: document.getElementById('chip-speed'),
-    pad: document.getElementById('chip-pad'),
-  },
-});
+const panel = createPanel(document.getElementById('panel'));
 
 // The panel does not need WebGL: a webview without it still shows the room, and the fixture screens
 // (which never have a session) render in a browser that has no GPU at all.
@@ -120,11 +110,11 @@ document.getElementById('leave').addEventListener('click', leave);
 async function boot() {
   if (BENCH) document.body.classList.add('bench');
 
-  if (FIXTURE === 'game') {
-    // The panel's layout with sample messages and no engine: what a screenshot of the page shows.
-    youName = 'Kesha';
+  if (FIXTURE) {
+    // The binder's layout with sample messages and no engine: what a screenshot of the page shows.
+    youName = fixtureName;
     state = initial(youName);
-    for (const message of fixtureMessages) state = apply(state, message);
+    for (const message of FIXTURE.messages) state = apply(state, message);
     panel.render(state);
     document.getElementById('chip-fixture').hidden = false;
     show('game');
@@ -146,7 +136,17 @@ async function boot() {
   }
 
   show('launcher');
-  launcher.load(FIXTURE === 'empty' ? emptyInfo : await api.info());
+  launcher.load(EMPTY ? emptyInfo : await api.info());
+}
+
+/**
+ * The sample page the URL asks for. `empty` is a launcher, not a game screen, so it is not here;
+ * `game` still opens the battle page, the name the README used before the binder.
+ */
+function fixtureOf(value) {
+  if (value === 'world') return { messages: worldMessages };
+  if (value === 'battle' || value === 'game') return { messages: battleMessages };
+  return null;
 }
 
 // ---- the two things a measured run does from the page itself ------------------------------------
