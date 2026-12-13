@@ -117,7 +117,11 @@ pub fn backup_name(stem: &str, stamp: &str) -> String {
 
 /// Backup file names of `stem` that must go so that at most `keep` remain: the oldest ones.
 /// The stamp is fixed-width, so plain name order is time order.
-pub fn stale_backups(names: impl IntoIterator<Item = String>, stem: &str, keep: usize) -> Vec<String> {
+pub fn stale_backups(
+    names: impl IntoIterator<Item = String>,
+    stem: &str,
+    keep: usize,
+) -> Vec<String> {
     let prefix = format!("{stem}-");
     let mut own: Vec<String> = names
         .into_iter()
@@ -136,7 +140,8 @@ pub fn backup(dir: &Path, sav: &Path) -> Result<Option<PathBuf>, String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot read {}: {err}", sav.display())),
     };
-    std::fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     let stem = sav
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -153,7 +158,10 @@ pub fn backup(dir: &Path, sav: &Path) -> Result<Option<PathBuf>, String> {
         .unwrap_or_default();
     for stale in stale_backups(names, &stem, BACKUP_KEEP) {
         if let Err(err) = std::fs::remove_file(dir.join(&stale)) {
-            eprintln!("backup: cannot remove {}: {err}", dir.join(&stale).display());
+            eprintln!(
+                "backup: cannot remove {}: {err}",
+                dir.join(&stale).display()
+            );
         }
     }
     Ok(Some(dest))
@@ -216,7 +224,11 @@ impl Saver {
         }
         write_atomic(&self.path, data)?;
         self.last = Some(data.to_vec());
-        eprintln!("battery save: wrote {} bytes to {}", data.len(), self.path.display());
+        eprintln!(
+            "battery save: wrote {} bytes to {}",
+            data.len(),
+            self.path.display()
+        );
         Ok(true)
     }
 }
@@ -234,10 +246,8 @@ mod tests {
         fn new(name: &str) -> Scratch {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "ryu-save-{name}-{}-{unique}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("ryu-save-{name}-{}-{unique}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("scratch dir");
             Scratch(dir)
@@ -334,8 +344,7 @@ mod tests {
             })
             .expect("old backup");
         }
-        std::fs::write(backups.join("Other-20200101-000000.sav"), b"keep")
-            .expect("other stem");
+        std::fs::write(backups.join("Other-20200101-000000.sav"), b"keep").expect("other stem");
 
         let made = backup(&backups, &sav).expect("backup").expect("a copy");
         assert_eq!(
@@ -343,8 +352,15 @@ mod tests {
             Some(backups.as_path()),
             "the copy lands in the backup dir"
         );
-        let name = made.file_name().and_then(|n| n.to_str()).unwrap().to_string();
-        assert!(name.starts_with("Boundless-") && name.ends_with(".sav"), "{name}");
+        let name = made
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+        assert!(
+            name.starts_with("Boundless-") && name.ends_with(".sav"),
+            "{name}"
+        );
         assert!(name.len() == "Boundless-".len() + "YYYYmmdd-HHMMSS.sav".len());
         assert_eq!(std::fs::read(&made).expect("copy"), b"first");
         let left: Vec<String> = std::fs::read_dir(&backups)

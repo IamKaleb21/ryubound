@@ -111,7 +111,9 @@ fn lerp(from: [i16; 2], to: [i16; 2], t: f64) -> [i16; 2] {
         let value = f64::from(a) + (f64::from(b) - f64::from(a)) * t;
         // Rounded to the nearest step and clamped: the result is between the two inputs.
         #[allow(clippy::cast_possible_truncation)]
-        let value = value.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        let value = value
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         value
     };
     [at(from[0], to[0]), at(from[1], to[1])]
@@ -172,7 +174,8 @@ impl Clock {
             0.0
         };
         let wanted = (error * GAIN).clamp(-MAX_STRETCH, MAX_STRETCH);
-        self.stretch = (self.stretch + (wanted - self.stretch) * SLEW).clamp(-MAX_STRETCH, MAX_STRETCH);
+        self.stretch =
+            (self.stretch + (wanted - self.stretch) * SLEW).clamp(-MAX_STRETCH, MAX_STRETCH);
         self.resampler.set_ratio(1.0 + self.stretch);
         self.resampler.process(input, out);
     }
@@ -189,7 +192,12 @@ mod tests {
 
     /// The left channel of an interleaved stereo buffer.
     fn left(samples: &[i16]) -> Vec<i16> {
-        samples.as_chunks::<2>().0.iter().map(|pair| pair[0]).collect()
+        samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0])
+            .collect()
     }
 
     #[test]
@@ -198,7 +206,11 @@ mod tests {
         assert_eq!(resampler.ratio(), 1.0);
         let mut out = Vec::new();
         resampler.process(&block(&[1, 2, 3]), &mut out);
-        assert_eq!(left(&out), vec![1, 2], "the last frame waits for the next block");
+        assert_eq!(
+            left(&out),
+            vec![1, 2],
+            "the last frame waits for the next block"
+        );
         resampler.process(&block(&[4, 5, 6]), &mut out);
         assert_eq!(
             left(&out),
