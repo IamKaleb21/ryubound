@@ -4,6 +4,7 @@
 //! ```text
 //! ryu                         # the launcher: ROM, save, name, room, Play
 //! ryu <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
+//!     [--script <file>] [--speed <1|2|3|4>]
 //! ```
 //!
 //! Two paths open the window straight on the game with that core and ROM: that is the spike's mode
@@ -15,6 +16,7 @@ mod frame;
 mod hub;
 mod input;
 mod launcher;
+mod log;
 mod png;
 mod stats;
 mod ws;
@@ -55,19 +57,23 @@ const GAME_SIZE: (f64, f64) = (780.0, 980.0);
 const APP_SIZE: (f64, f64) = (1180.0, 840.0);
 
 fn main() -> Result<(), String> {
+    // Started from the app menu, nothing printed here reaches a terminal: every line of stderr also
+    // goes to `$XDG_STATE_HOME/ryu/ryu.log`, so a session's problem can be read afterwards.
+    match log::install() {
+        Ok(path) => eprintln!("ryu: logging to {}", path.display()),
+        Err(err) => eprintln!("ryu: no log file ({err}); stderr only"),
+    }
     let args = parse_args(std::env::args().skip(1))?;
 
     // SDL audio lives on the main thread; an emulator thread only ever holds a queue writer.
-    let player = match ryu_frontend::AudioPlayer::open(SAMPLE_RATE) {
+    let player = match ryu_frontend::AudioPlayer::open(SAMPLE_RATE, AUDIO_QUEUE as usize) {
         Ok(player) => Some(player),
         Err(err) => {
             eprintln!("audio disabled: {err}");
             None
         }
     };
-    let audio = player
-        .as_ref()
-        .map(|player| player.pusher(AUDIO_QUEUE as usize));
+    let audio = player.as_ref().map(ryu_frontend::AudioPlayer::pusher);
 
     let app = Arc::new(App {
         audio,
@@ -90,7 +96,11 @@ fn main() -> Result<(), String> {
                 core: game.core.clone(),
                 rom: game.rom.clone(),
                 sav: game.sav.clone(),
-                tap: args.bench.map(|_| BENCH_TAP),
+                // A script brings its own presses: the bench's periodic tap would walk over them.
+                tap: args.bench.filter(|_| args.script.is_none()).map(|_| BENCH_TAP),
+                script: script_steps(&args)?,
+                speed: args.speed,
+                load_state: args.load_state.clone(),
                 backup_dir: None,
                 player: direct_player(),
                 relay: None,
@@ -282,6 +292,12 @@ struct Args {
     bench: Option<u64>,
     /// Let the page save its canvas here once (a PNG in the run's scratch directory).
     png: Option<PathBuf>,
+    /// A scripted session's input, as `ryu-frontend --script` reads it (a walk into the grass).
+    script: Option<PathBuf>,
+    /// The speed the session starts at: 1× by default, 4× for a turbo run.
+    speed: u8,
+    /// Start from this savestate instead of the game's save (a driver's `battle-start.state`).
+    load_state: Option<PathBuf>,
 }
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -290,6 +306,9 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut transport = Transport::Ipc;
     let mut bench = None;
     let mut png = None;
+    let mut script = None;
+    let mut speed = 1;
+    let mut load_state = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--sav" => {
@@ -313,6 +332,30 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                     "ws" => Transport::Ws,
                     other => return Err(format!("--transport: unknown {other:?}")),
                 };
+            }
+            "--script" => {
+                script = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--script needs a path".to_string())?,
+                ));
+            }
+            "--speed" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| "--speed needs 1, 2, 3 or 4".to_string())?;
+                speed = match value.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    "4" => 4,
+                    other => return Err(format!("--speed: unknown {other:?}")),
+                };
+            }
+            "--load-state" => {
+                load_state = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--load-state needs a path".to_string())?,
+                ));
             }
             "--bench" => {
                 let value = argv
@@ -339,7 +382,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         count => {
             return Err(format!(
                 "usage: ryu [<core.so> <rom.nds> [--sav <file>]] [--transport ipc|ws] \
-[--bench <seconds>] [--png <path>] (got {count} paths)"
+[--bench <seconds>] [--png <path>] [--script <file>] [--speed <1|2|3|4>] (got {count} paths)"
             ));
         }
     };
@@ -354,13 +397,40 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                 "--sav needs the core and the ROM: ryu <core.so> <rom.nds> --sav <file>".into(),
             );
         }
+        if script.is_some() {
+            return Err(
+                "--script needs the core and the ROM: ryu <core.so> <rom.nds> --script <file>".into(),
+            );
+        }
+        if load_state.is_some() {
+            return Err(
+                "--load-state needs the core and the ROM: ryu <core.so> <rom.nds> --load-state <file>"
+                    .into(),
+            );
+        }
     }
     Ok(Args {
         game,
         transport,
         bench,
         png,
+        script,
+        speed,
+        load_state,
     })
+}
+
+/// The scripted presses of this run, parsed once at start so a bad line is refused before the core
+/// loads.
+fn script_steps(args: &Args) -> Result<Vec<ryu_frontend::script::Step>, String> {
+    let Some(path) = &args.script else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    ryu_frontend::script::parse(&text)
+        .map_err(|err| format!("{}: {err}", path.display()))
+        .inspect(|steps| eprintln!("script: {} steps from {}", steps.len(), path.display()))
 }
 
 /// The page's URL: the screen to open on, the transport switch, the socket to open, and what the
@@ -681,7 +751,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
         };
         let emu_rate = stats::rate(counters.produced.saturating_sub(last_produced), spent);
         println!(
-            "[{} {tick:>3}s] emu {emu_rate:.1} fps | {page} | keys 0x{:04x} | mailbox dropped {} | cpu {cpu:.0}% | audio underruns {} silent {:.1}ms dropped {}",
+            "[{} {tick:>3}s] emu {emu_rate:.1} fps | {page} | keys 0x{:04x} | mailbox dropped {} | cpu {cpu:.0}% | audio underruns {} silent {:.1}ms dropped {} | panel {}",
             state.transport.name(),
             controls.mask(),
             counters.dropped,
@@ -690,6 +760,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
                 counters.silent_samples as f64 / (SAMPLE_RATE * 2.0) * 1000.0
             }),
             audio.map_or(0, |counters| counters.dropped_samples),
+            report.as_ref().map_or("-", |report| report.panel.as_str()),
         );
         last_produced = counters.produced;
 
@@ -804,6 +875,9 @@ mod tests {
             transport: Transport::Ipc,
             bench: None,
             png: None,
+            script: None,
+            speed: 1,
+            load_state: None,
         }
     }
 
@@ -874,6 +948,37 @@ mod tests {
             "the launcher keeps a picture of its own page"
         );
         assert!(args(&["c.so", "r.nds", "--png"]).is_err());
+    }
+
+    #[test]
+    fn the_script_is_a_path_of_scripted_presses_for_a_game() {
+        let parsed = args(&["c.so", "r.nds", "--script", "grass.txt"]).expect("args");
+        assert_eq!(parsed.script, Some(PathBuf::from("grass.txt")));
+        assert!(args(&["c.so", "r.nds", "--script"]).is_err(), "missing path");
+        assert!(args(&["--script", "grass.txt"]).is_err(), "no game to script");
+    }
+
+    #[test]
+    fn a_savestate_can_be_the_start_of_a_game() {
+        let parsed = args(&["c.so", "r.nds", "--load-state", "b.state"]).expect("args");
+        assert_eq!(parsed.load_state, Some(PathBuf::from("b.state")));
+        assert!(args(&["c.so", "r.nds", "--load-state"]).is_err(), "missing path");
+        assert!(args(&["--load-state", "b.state"]).is_err(), "no game to load");
+    }
+
+    #[test]
+    fn the_speed_starts_the_session_at_turbo() {
+        for speed in 1..=4u8 {
+            assert_eq!(
+                args(&["c.so", "r.nds", "--speed", &speed.to_string()])
+                    .expect("args")
+                    .speed,
+                speed
+            );
+        }
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").speed, 1, "1× by default");
+        assert!(args(&["c.so", "r.nds", "--speed", "5"]).is_err());
+        assert!(args(&["c.so", "r.nds", "--speed"]).is_err());
     }
 
     #[test]

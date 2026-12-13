@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::Instant;
 
 use retro_rs::Emulator;
@@ -142,6 +143,18 @@ impl Reporter {
         frame.is_multiple_of(self.every)
     }
 
+    /// Read the game now, whatever the frame: the control driver's `state` command asks on demand.
+    pub fn read_now<'a>(&'a mut self, emu: &Emulator, frame: u64) -> Option<net::State<'a>> {
+        self.read(ram_view(emu), frame)
+    }
+
+    /// Forget what earlier reads saw: a loaded state puts the game somewhere else, so the team kept
+    /// for torn reads and the battle it saw no longer apply.
+    pub fn forget(&mut self) {
+        self.team = None;
+        self.in_battle = false;
+    }
+
     /// A copy of DS main RAM (4 MB from 0x02000000) for `poll_ram`: a plain memory copy, cheap
     /// enough for the emulator thread, so the slow reading (the battle heap) can run elsewhere.
     #[must_use]
@@ -223,6 +236,11 @@ impl Reporter {
             let started = Instant::now();
             let read = self.fight.update(view.data, team);
             let spent = started.elapsed();
+            // The party struct lags behind a battle: the active member's HP and status are the
+            // battle's (souldew reads them from its structs; `research/live_ram.md` §5).
+            if let Some(read) = read.as_ref() {
+                overlay_battle_hp(&mut party, read);
+            }
             let fight = fight_json(read.as_ref(), self.types.as_ref(), &self.names);
             println!(
                 "[fight f{frame}] {fight} in {:.1} ms",
@@ -356,6 +374,143 @@ fn fight_json(
     })
 }
 
+/// Put the battle's own HP and status of the player's Pokémon over the party's.
+///
+/// The party struct lags behind while a battle runs (`research/live_ram.md` §5): it keeps the HP the
+/// mon had when the battle started, so a panel that showed it would show a healthy mon taking hits.
+/// souldew reads the live values out of the battle structs; this does the same (`Fight::ours`).
+fn overlay_battle_hp(party: &mut Value, fight: &ryu_core::fight::Fight) {
+    let Some(members) = party.as_array_mut() else {
+        return;
+    };
+    for ours in &fight.ours {
+        let Some(member) = members.get_mut(ours.slot) else {
+            continue;
+        };
+        member["hp"] = Value::from(ours.hp);
+        member["status"] = ours.status.as_deref().map_or(Value::Null, Value::from);
+    }
+}
+
+/// When a read is due, as a frame count.
+///
+/// `frame % every` is the trap this fixes: the emulator loop hands over the frame count **after**
+/// stepping 1–4 frames per displayed frame (turbo), so when turbo is engaged on a frame that is not
+/// a multiple of `every`, every later count keeps that offset and the multiple is never handed over
+/// again — the reader then waits forever and the page freezes at its first state. Counting to the
+/// next due frame instead reads on the first frame at or past it, whatever the step is.
+#[derive(Debug, Clone, Copy)]
+pub struct Due {
+    every: u64,
+    next: u64,
+}
+
+impl Due {
+    /// A read on the first frame at or past every `every` frames.
+    #[must_use]
+    pub fn new(every: u64) -> Due {
+        let every = every.max(1);
+        Due { every, next: every }
+    }
+
+    /// Whether this frame is due; the following one is `every` frames later.
+    pub fn due(&mut self, frame: u64) -> bool {
+        if frame < self.next {
+            return false;
+        }
+        self.next = frame + self.every;
+        true
+    }
+}
+
+/// Reads the game on its own thread: the emulator thread only copies RAM when a read is due (a ~1 ms
+/// copy), and this thread turns the copy into the state (the battle heap read takes ~50 ms, which
+/// would stall the game) and hands it to `sink`.
+///
+/// A read that panics is logged with its frame and the next one still runs: a single bad poll must
+/// not stop the page from ever updating again.
+pub struct AsyncReporter {
+    due: Due,
+    /// RAM copies for the reader; a copy is dropped while the reader is still busy with the last.
+    copies: SyncSender<(Vec<u8>, u64)>,
+    /// Set once the reader thread was found gone, so the loop logs it once, not every two seconds.
+    stopped: bool,
+}
+
+impl AsyncReporter {
+    /// Start the reader thread for `reporter`, which the thread then owns.
+    pub fn spawn<F>(mut reporter: Reporter, mut sink: F) -> Result<AsyncReporter, String>
+    where
+        F: FnMut(&net::State<'_>) + Send + 'static,
+    {
+        let (copies, copies_rx) = mpsc::sync_channel::<(Vec<u8>, u64)>(1);
+        let due = Due::new(reporter.every());
+        std::thread::Builder::new()
+            .name("ryu-reader".into())
+            .spawn(move || {
+                while let Ok((copy, frame)) = copies_rx.recv() {
+                    // The state borrows the reporter, so the sink runs inside the guard: a panic in
+                    // the read (or in the sink) is logged and the next copy still reads.
+                    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(state) = reporter.poll_ram(&copy, frame) {
+                            sink(&state);
+                        }
+                    }));
+                    if let Err(panic) = read {
+                        eprintln!(
+                            "reader: the read at frame {frame} panicked ({}); the next one still runs",
+                            panic_text(panic.as_ref())
+                        );
+                    }
+                }
+            })
+            .map_err(|err| format!("cannot start the reader thread: {err}"))?;
+        Ok(AsyncReporter {
+            due,
+            copies,
+            stopped: false,
+        })
+    }
+
+    /// Emulated frames between two reads.
+    #[must_use]
+    pub fn every(&self) -> u64 {
+        self.due.every
+    }
+
+    /// Send a RAM copy to the reader when this frame is due. Call it only after a frame was stepped,
+    /// so a paused loop never re-reads the game.
+    pub fn read(&mut self, emu: &Emulator, frame: u64) {
+        if !self.due.due(frame) {
+            return;
+        }
+        let started = Instant::now();
+        let copy = Reporter::snapshot(emu);
+        let spent = started.elapsed();
+        if spent.as_millis() >= 5 {
+            eprintln!("reader: RAM copy took {:.1} ms", spent.as_secs_f64() * 1000.0);
+        }
+        match self.copies.try_send((copy, frame)) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                if !self.stopped {
+                    self.stopped = true;
+                    eprintln!("reader: the reader thread stopped; the page will not update");
+                }
+            }
+        }
+    }
+}
+
+/// A panic's payload as text, for the log.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no text".to_string())
+}
+
 /// The 4-byte game code from the `.nds` header (offset 0x0C).
 fn game_code(rom: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -370,8 +525,88 @@ fn game_code(rom: &Path) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use ryu_core::catch::Ball;
-    use ryu_core::fight::{Fight, Foe, Kind};
+    use ryu_core::fight::{Active, Fight, Foe, Kind};
     use serde_json::json;
+
+    #[test]
+    fn a_panic_payload_becomes_the_line_the_log_gets() {
+        let panic = std::panic::catch_unwind(|| panic!("boom")).expect_err("a panic");
+        assert_eq!(panic_text(panic.as_ref()), "boom");
+        let panic = std::panic::catch_unwind(|| panic!("{}", 42)).expect_err("a panic");
+        assert_eq!(panic_text(panic.as_ref()), "42");
+    }
+
+    #[test]
+    fn a_frame_count_that_jumps_reads_at_the_first_frame_past_the_interval() {
+        // The emulator loop hands the count after stepping N frames: turbo 4× engaged at frame 2
+        // makes every later count 2 mod 4, which `frame % 120 == 0` never matches again. The reader
+        // froze at its first state in the user's session.
+        let mut due = Due::new(120);
+        let frames = (0..100).map(|tick| 2 + tick * 4).collect::<Vec<u64>>();
+        let reads: Vec<u64> = frames.into_iter().filter(|frame| due.due(*frame)).collect();
+        assert_eq!(
+            reads,
+            vec![122, 242, 362],
+            "the first frame at or past each interval is read"
+        );
+    }
+
+    #[test]
+    fn one_frame_at_a_time_reads_on_every_interval_as_before() {
+        let mut due = Due::new(120);
+        let reads: Vec<u64> = (1..=600).filter(|frame| due.due(*frame)).collect();
+        assert_eq!(reads, vec![120, 240, 360, 480, 600]);
+    }
+
+    #[test]
+    fn a_jump_longer_than_an_interval_reads_once_and_starts_the_next() {
+        let mut due = Due::new(120);
+        assert!(due.due(1000), "a long jump is one read");
+        assert!(!due.due(1010), "and the next interval starts from it");
+        assert!(due.due(1120));
+    }
+
+    #[test]
+    fn the_battle_overlays_the_active_mons_live_hp_and_status() {
+        let fight = Fight {
+            kind: Kind::Wild,
+            active: vec![1],
+            ours: vec![Active {
+                slot: 1,
+                hp: 18,
+                max_hp: 35,
+                status: Some("PAR".to_string()),
+            }],
+            foes: vec![foe(661, 3, 16, 16, None, &[45])],
+        };
+        let mut party = json!([
+            { "hp": 33, "status": null },
+            { "hp": 33, "status": null },
+        ]);
+        overlay_battle_hp(&mut party, &fight);
+        assert_eq!(party[0]["hp"], json!(33), "the bench member is untouched");
+        assert_eq!(party[1]["hp"], json!(18), "the active member's battle HP");
+        assert_eq!(party[1]["status"], json!("PAR"));
+    }
+
+    #[test]
+    fn an_active_slot_past_the_party_overlays_nothing() {
+        let fight = Fight {
+            kind: Kind::Wild,
+            active: vec![9],
+            ours: vec![Active {
+                slot: 9,
+                hp: 1,
+                max_hp: 2,
+                status: None,
+            }],
+            foes: vec![foe(661, 3, 16, 16, None, &[])],
+        };
+        let mut party = json!([{ "hp": 5, "status": "SLP" }]);
+        overlay_battle_hp(&mut party, &fight);
+        assert_eq!(party[0]["hp"], json!(5));
+        assert_eq!(party[0]["status"], json!("SLP"));
+    }
 
     /// A ROM's `a/0/1/6` stand-in: entry `at` holds its two type ids and its catch rate.
     fn rom_types(entries: &[(usize, u8, u8, u8)]) -> ryu_core::types::SpeciesTypes {
@@ -420,6 +655,7 @@ mod tests {
         let fight = Fight {
             kind: Kind::Wild,
             active: vec![2],
+            ours: vec![],
             foes: vec![foe(1, 5, 10, 20, Some("SLP"), &[33, 45, 919])],
         };
         let types = rom_types(&[(1, 11, 3, 45)]);
@@ -476,6 +712,7 @@ mod tests {
         let fight = Fight {
             kind: Kind::Trainer,
             active: vec![0, 1],
+            ours: vec![],
             foes: vec![foe(25, 9, 30, 30, None, &[84])],
         };
         let types = rom_types(&[(25, 12, 12, 190)]);
@@ -497,6 +734,7 @@ mod tests {
         let fight = Fight {
             kind: Kind::Wild,
             active: vec![],
+            ours: vec![],
             foes: vec![foe(906, 7, 20, 20, None, &[33])],
         };
         let out = fight_json(Some(&fight), None, &HashMap::new());

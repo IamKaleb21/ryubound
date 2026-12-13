@@ -56,12 +56,29 @@ pub struct Foe {
     pub moves: Vec<u16>,
 }
 
+/// One of the player's Pokémon that is out, as the battle's own structs see it.
+///
+/// The party struct lags behind while a battle runs (`research/live_ram.md` §5): it keeps the HP the
+/// mon had when the battle started. souldew reads the live values out of the battle structs, and so
+/// does this: the caller overlays them on the party member at [`Active::slot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Active {
+    /// Index into the save party, the same numbering as [`Fight::active`].
+    pub slot: usize,
+    pub hp: u16,
+    pub max_hp: u16,
+    /// `"PSN"`, `"TOX"`, `"PAR"`, `"SLP"`, `"BRN"`, `"FRZ"` or `None`.
+    pub status: Option<String>,
+}
+
 /// The battle as the relay forwards it (contract v2's `fight`, minus `catch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fight {
     pub kind: Kind,
     /// Indexes into the save party of the Pokémon that are out (one for the Gen 5 path).
     pub active: Vec<usize>,
+    /// The active members' live HP and status, from the battle structs (empty when unknown).
+    pub ours: Vec<Active>,
     pub foes: Vec<Foe>,
 }
 
@@ -100,7 +117,29 @@ impl Fight {
             .as_u64()
             .map(|i| vec![i as usize])
             .unwrap_or_default();
-        Some(Self { kind, active, foes })
+        let ours = match &v["active"] {
+            Value::Array(list) => list.iter().filter_map(Active::from_battle).collect(),
+            single => Active::from_battle(single).into_iter().collect(),
+        };
+        Some(Self {
+            kind,
+            active,
+            ours,
+            foes,
+        })
+    }
+}
+
+impl Active {
+    /// One `battle5-rs` active entry (`{index, hp, maxHp, status}`) as plain fields; `None` when the
+    /// game did not give the HP (an unknown stays unknown, never a zero the page would draw).
+    fn from_battle(v: &Value) -> Option<Self> {
+        Some(Self {
+            slot: usize::try_from(v["index"].as_u64()?).ok()?,
+            hp: u16_field(v, "hp")?,
+            max_hp: u16_field(v, "maxHp")?,
+            status: v["status"].as_i64().and_then(status_label).map(str::to_string),
+        })
     }
 }
 
@@ -432,6 +471,41 @@ mod tests {
     }
 
     #[test]
+    fn the_active_mon_carries_its_live_hp_and_status_from_the_battle() {
+        // The party struct still shows 33/33 while the battle struct has 22/40: souldew reads the
+        // battle's own HP for the mon that is out (`research/live_ram.md` §5).
+        let v = json!({
+            "kind": "wild",
+            "enemy": { "species": 504, "level": 8, "hp": 12, "maxHp": 30, "moves": [] },
+            "active": { "index": 1, "hp": 22, "maxHp": 40, "status": 64 },
+        });
+        let fight = Fight::from_battle(&v).expect("a battle");
+        assert_eq!(
+            fight.ours,
+            vec![Active {
+                slot: 1,
+                hp: 22,
+                max_hp: 40,
+                status: Some("PAR".to_string())
+            }]
+        );
+        assert_eq!(fight.active, vec![1], "the contract's slot list is unchanged");
+    }
+
+    #[test]
+    fn an_active_entry_without_hp_overlays_nothing() {
+        for active in [json!(null), json!({ "index": 0 }), json!({ "index": 0, "hp": 5 })] {
+            let v = json!({
+                "kind": "wild",
+                "enemy": { "species": 504, "level": 8, "hp": 12, "maxHp": 30, "moves": [] },
+                "active": active,
+            });
+            let fight = Fight::from_battle(&v).expect("a battle");
+            assert!(fight.ours.is_empty(), "{active}: never a guessed HP");
+        }
+    }
+
+    #[test]
     fn no_enemy_is_no_battle() {
         let v = json!({ "kind": "wild", "enemy": Value::Null, "active": Value::Null });
         assert_eq!(Fight::from_battle(&v), None);
@@ -508,6 +582,15 @@ mod tests {
         }
         let fight = FightReader::new(Some(sp5.clone())).update(&ram, &party);
         eprintln!("fight: {}", fight.as_ref().map(Fight::to_json).unwrap_or(Value::Null));
+        eprintln!(
+            "ours: {:?} party: {}",
+            fight.as_ref().map(|f| f.ours.clone()),
+            party
+                .iter()
+                .map(|m| format!("{} Lv{} {}/{}", m.nickname, m.level, m.hp, m.max_hp))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         assert!(fight.is_some(), "{dump}: no battle read; is the dump mid-battle?");
         // The battle ends: its copies are remembered so its leftovers cannot pass for the next
         // battle's opponent (souldew `retireCopies`).
@@ -516,6 +599,37 @@ mod tests {
         let retired = finished.stale.as_array().map(Vec::len).unwrap_or(0);
         eprintln!("retired copies: {retired}");
         assert!(retired > 0, "{dump}: no party core was retired");
+    }
+
+    #[test]
+    #[ignore = "diagnostic: needs RYU_RAM_DUMP and RYU_ROM"]
+    fn inspect_dump() {
+        let dump = std::env::var("RYU_RAM_DUMP").expect("RYU_RAM_DUMP");
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM");
+        let ram = std::fs::read(&dump).expect("dump");
+        let sp5 = crate::names::species_table(std::path::Path::new(&rom)).expect("species");
+        let mut reader = FightReader::new(Some(sp5.clone()));
+        let party = save_party(&reader, &ram).expect("party");
+        let copies = reader.copies(&ram).expect("copies");
+        for c in &copies {
+            eprintln!(
+                "copy {}: {}",
+                c["addr"],
+                c["mons"]
+                    .as_array()
+                    .map(|l| l
+                        .iter()
+                        .map(|m| format!(
+                            "{} sp{} Lv{} {}/{}",
+                            m["pid"], m["species"], m["level"], m["hp"], m["maxHp"]
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default()
+            );
+        }
+        let _ = reader.update(&ram, &party);
+        eprintln!("byPid: {}", reader.structs);
     }
 
     /// The save's own PartyCore out of a dump (`ownedCopy5`: one mon's key carries the trainer

@@ -14,8 +14,11 @@ pub fn emu_config(play: &Play) -> emu::Config {
         core: play.core.clone(),
         rom: play.rom.clone(),
         sav: play.sav.clone(),
-        // Nothing is tapped: a played session takes its input from the page.
+        // Nothing is tapped or scripted: a played session takes its input from the page.
         tap: None,
+        script: Vec::new(),
+        speed: 1,
+        load_state: None,
         backup_dir: Some(play.backup_dir.clone()),
         player: play.name.clone(),
         relay: Some(ryu_frontend::net::RelayConfig {

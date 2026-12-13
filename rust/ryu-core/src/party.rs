@@ -567,6 +567,38 @@ mod tests {
     }
 
     #[test]
+    fn a_level_and_max_hp_change_settle_on_the_second_read() {
+        // The user's session: webito grew Lv7 22/22 → Lv8 24/24 while the panel stayed at the old
+        // reading. `settled` must store it on the second read that agrees, both fields changing.
+        let mut t = PartyTracker::default();
+        let start = t.update(&core(&[plain_mon(0x3333_4444, 504, 7, 22, 22, "webito")]));
+        assert_eq!(start.expect("read").expect("team")[0].level, 7);
+        let levelled = core(&[plain_mon(0x3333_4444, 504, 8, 24, 24, "webito")]);
+        assert_eq!(t.update(&levelled).expect("read"), None, "the first read waits");
+        let team = t.update(&levelled).expect("read").expect("team");
+        assert_eq!((team[0].level, team[0].max_hp), (8, 24));
+    }
+
+    #[test]
+    fn reads_that_keep_changing_settle_once_the_reading_stops() {
+        // Three consecutive reads with new levels (7 → 8 → 9) must not leave the tracker unsettled
+        // forever: the first read with a reading that matches the last one stores the team.
+        let mut t = PartyTracker::default();
+        let reads = [
+            plain_mon(0x3333_4444, 504, 7, 22, 22, "webito"),
+            plain_mon(0x3333_4444, 504, 8, 24, 24, "webito"),
+            plain_mon(0x3333_4444, 504, 9, 27, 27, "webito"),
+            plain_mon(0x3333_4444, 504, 9, 27, 27, "webito"),
+        ];
+        let cores: Vec<Vec<u8>> = reads.iter().map(|m| core(std::slice::from_ref(m))).collect();
+        assert_eq!(t.update(&cores[0]).unwrap().expect("team")[0].level, 7);
+        assert_eq!(t.update(&cores[1]).unwrap(), None, "Lv8 is one read");
+        assert_eq!(t.update(&cores[2]).unwrap(), None, "Lv9 is one read");
+        let team = t.update(&cores[3]).unwrap().expect("team");
+        assert_eq!((team[0].level, team[0].max_hp), (9, 27), "the stable read settles");
+    }
+
+    #[test]
     fn party_json_has_the_page_fields() {
         let mon = Mon {
             key: "k".into(),

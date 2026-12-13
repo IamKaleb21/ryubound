@@ -1,16 +1,16 @@
 //! This player's state for the page and the relay, and the room's back to the page.
 //!
-//! The reading is [`ryu_frontend::report::Reporter`]'s (the window's own loop reads the game exactly
-//! the same way); this module decides what to send and when: the `me` message and the `status`
-//! message only when they change, and the relay's `snapshot`/`presence` messages untouched.
+//! The reading is [`ryu_frontend::report::AsyncReporter`]'s: it runs on its own thread, because the
+//! battle heap's read takes ~50 ms and the emulator thread must never wait for it. This module
+//! decides what to send and when: the `me` message and the relay's `state` only when they change,
+//! and the relay's `snapshot`/`presence` messages untouched.
 
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver};
 
 use retro_rs::Emulator;
 use ryu_frontend::net::{self, Relay, RelayConfig};
-use ryu_frontend::report::Reporter;
+use ryu_frontend::report::{AsyncReporter, Reporter};
 
 use crate::hub::Hub;
 
@@ -60,13 +60,10 @@ fn drain(inbox: &Receiver<String>, hub: &Hub) {
     }
 }
 
-/// The state feed of one session. The emulator thread only copies main RAM when a read is due
-/// (a ~1 ms memory copy); a reader thread turns the copy into the state (the battle heap's read
-/// takes ~50 ms, which would stall the game) and hands back the messages for the page.
+/// The state feed of one session: the reader thread reads the game out of a RAM copy, and the
+/// emulator thread only copies main RAM when a read is due and forwards what the reader sends.
 pub struct Feed {
-    every: u64,
-    /// RAM copies for the reader; a copy is dropped while the reader is still busy with the last.
-    copies: SyncSender<(Vec<u8>, u64)>,
+    reader: AsyncReporter,
     /// `me` messages from the reader, already filtered to changes.
     out: Receiver<String>,
     inbox: Option<Receiver<String>>,
@@ -75,7 +72,8 @@ pub struct Feed {
 
 impl Feed {
     /// Read the ROM for what a state needs, connect the relay when one was configured and start the
-    /// reader thread.
+    /// reader thread. Every `me` the page is sent is also logged, so an installed session's state
+    /// can be followed in `ryu.log` afterwards.
     pub fn new(
         rom: &Path,
         fps: f64,
@@ -96,15 +94,21 @@ impl Feed {
             None => (None, None),
         };
         eprintln!("feed: reading the game every {every} frames as {player}");
-        let (copies, copies_rx) = mpsc::sync_channel::<(Vec<u8>, u64)>(1);
         let (out_tx, out) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("ryu-reader".into())
-            .spawn(move || read_loop(reporter, relay, &copies_rx, &out_tx))
-            .map_err(|err| format!("cannot start the reader thread: {err}"))?;
+        let mut last_me: Option<String> = None;
+        let mut relay = relay;
+        let reader = AsyncReporter::spawn(reporter, move |state| {
+            if let Some(message) = changed(&mut last_me, net::me_message(state)) {
+                eprintln!("feed: {message}");
+                let _ = out_tx.send(message);
+            }
+            if let Some(relay) = relay.as_mut() {
+                // The relay client drops an identical consecutive state itself.
+                relay.send(net::state_message(state));
+            }
+        })?;
         Ok(Feed {
-            every,
-            copies,
+            reader,
             out,
             inbox,
             status: LastStatus::default(),
@@ -114,19 +118,7 @@ impl Feed {
     /// One tick of the loop: when a read is due, copy main RAM for the reader. Called only when a
     /// frame was stepped, so a paused loop never re-reads the game.
     pub fn read(&mut self, emu: &Emulator, frame: u64, _hub: &Hub) {
-        if !frame.is_multiple_of(self.every) {
-            return;
-        }
-        let started = Instant::now();
-        let copy = Reporter::snapshot(emu);
-        let spent = started.elapsed();
-        if spent.as_millis() >= 5 {
-            eprintln!("feed: RAM copy took {:.1} ms", spent.as_secs_f64() * 1000.0);
-        }
-        match self.copies.try_send((copy, frame)) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => eprintln!("feed: the reader thread stopped"),
-        }
+        self.reader.read(emu, frame);
     }
 
     /// Every tick: the reader's and the relay's messages to the page, and the playback switches
@@ -138,28 +130,6 @@ impl Feed {
         }
         if let Some(message) = self.status.changed(status) {
             hub.publish_text(message);
-        }
-    }
-}
-
-/// The reader thread: one state per RAM copy, `me` to the page when it changed, the state to the
-/// relay. Ends when the feed is dropped.
-fn read_loop(
-    mut reporter: Reporter,
-    mut relay: Option<Relay>,
-    copies: &Receiver<(Vec<u8>, u64)>,
-    out: &mpsc::Sender<String>,
-) {
-    let mut last_me = None;
-    while let Ok((copy, frame)) = copies.recv() {
-        if let Some(state) = reporter.poll_ram(&copy, frame) {
-            if let Some(message) = changed(&mut last_me, net::me_message(&state)) {
-                let _ = out.send(message);
-            }
-            if let Some(relay) = relay.as_mut() {
-                // The relay client drops an identical consecutive state itself.
-                relay.send(net::state_message(&state));
-            }
         }
     }
 }

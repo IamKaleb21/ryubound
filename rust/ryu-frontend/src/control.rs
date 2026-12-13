@@ -1,0 +1,404 @@
+//! A closed-loop driver: the emulator answers one command at a time on a Unix socket, so a person or
+//! an agent can look at the game (a PNG) and decide the next input from what it sees, instead of
+//! replaying a blind script.
+//!
+//! `ryu-frontend <core> <rom> --sav <copy> --control <socket>` stays paused between commands and
+//! answers each on its own line (`ryu-ctl <socket> <command...>` prints the JSON reply):
+//!
+//! ```text
+//! step <frames> [buttons…]   hold the buttons for N emulated frames (`step 30 left+a`)
+//! tap <button>               6 frames held, 10 released
+//! shot <png path>            the game frame as a PNG (never the desktop's window)
+//! state                      contract v2's `me` JSON, read now
+//! ram <path>                 DS main RAM (from 0x02000000)
+//! save-state <path>          retro_serialize the whole console
+//! load-state <path>          retro_unserialize it back
+//! frame                      the frame count
+//! quit                       write the battery save and stop
+//! ```
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use retro_rs::Emulator;
+use retro_rs::input::Input;
+use serde_json::{Value, json};
+
+use crate::report::Reporter;
+use crate::{input, net, png, ram_view};
+
+/// Frames a `tap` holds its button, and then leaves it released.
+const TAP_HOLD: u64 = 6;
+const TAP_RELEASE: u64 = 10;
+
+/// One command of the driver's protocol.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Hold these joypad buttons (a mask) for this many frames.
+    Step { frames: u64, buttons: u16 },
+    /// One press: held for [`TAP_HOLD`] frames, released for [`TAP_RELEASE`].
+    Tap { button: u32 },
+    /// Write the game frame to this PNG.
+    Shot(PathBuf),
+    /// Read the game now and answer with contract v2's state.
+    State,
+    /// Write DS main RAM here.
+    Ram(PathBuf),
+    SaveState(PathBuf),
+    LoadState(PathBuf),
+    Frame,
+    Quit,
+}
+
+/// Parse one command line; the error names what the line should have been.
+pub fn parse(line: &str) -> Result<Command, String> {
+    let mut words = line.split_whitespace();
+    let Some(name) = words.next() else {
+        return Err("empty command".to_string());
+    };
+    let mut path = |what: &str| -> Result<PathBuf, String> {
+        let value = words
+            .next()
+            .ok_or_else(|| format!("{name} needs a path: {name} <{what}>"))?;
+        if words.next().is_some() {
+            return Err(format!("{name} takes one path"));
+        }
+        Ok(PathBuf::from(value))
+    };
+    match name {
+        "step" => {
+            let frames = words
+                .next()
+                .ok_or("step needs a frame count: step <frames> [buttons…]")?
+                .parse::<u64>()
+                .ok()
+                .filter(|frames| *frames > 0)
+                .ok_or("step: the frame count must be a positive number")?;
+            let mut buttons = 0u16;
+            for spec in words {
+                for one in spec.split('+') {
+                    let id = crate::script::button_id(one)
+                        .ok_or_else(|| format!("step: unknown button {one:?}"))?;
+                    buttons |= 1 << id;
+                }
+            }
+            Ok(Command::Step { frames, buttons })
+        }
+        "tap" => {
+            let one = words.next().ok_or("tap needs a button: tap <button>")?;
+            if words.next().is_some() {
+                return Err("tap takes one button".to_string());
+            }
+            let id = crate::script::button_id(one)
+                .ok_or_else(|| format!("tap: unknown button {one:?}"))?;
+            Ok(Command::Tap { button: id })
+        }
+        "shot" => Ok(Command::Shot(path("png path")?)),
+        "state" => no_more(words).map(|()| Command::State),
+        "ram" => Ok(Command::Ram(path("path")?)),
+        "save-state" => Ok(Command::SaveState(path("path")?)),
+        "load-state" => Ok(Command::LoadState(path("path")?)),
+        "frame" => no_more(words).map(|()| Command::Frame),
+        "quit" => no_more(words).map(|()| Command::Quit),
+        other => Err(format!(
+            "unknown command {other:?}: step, tap, shot, state, ram, save-state, load-state, frame, quit"
+        )),
+    }
+}
+
+/// `command` takes no more words.
+fn no_more<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    words.next().map_or(Ok(()), |extra| {
+        Err(format!("unexpected {extra:?} after the command"))
+    })
+}
+
+/// Why a command could not run, in the words the reply carries.
+type Failure = String;
+
+/// Everything one control session owns.
+pub struct Session {
+    pub frame: u64,
+    pub reporter: Reporter,
+    /// True once a `quit` arrived: the socket loop stops after answering it.
+    pub done: bool,
+}
+
+impl Session {
+    /// Run one command and answer its JSON reply (one line, `ok` always present).
+    pub fn run(
+        &mut self,
+        command: Command,
+        emu: &mut Emulator,
+        saver: &mut Option<crate::sram::Saver>,
+    ) -> Value {
+        let result = match command {
+            Command::Step { frames, buttons } => self.step(emu, saver, frames, buttons),
+            Command::Tap { button } => {
+                let held = self.step(emu, saver, TAP_HOLD, 1 << button);
+                held.and_then(|_| {
+                    self.step(emu, saver, TAP_RELEASE, 0)
+                        .map(|_| json!({ "ok": true, "frame": self.frame }))
+                })
+            }
+            Command::Shot(path) => self.shot(emu, &path),
+            Command::State => self.state(emu),
+            Command::Ram(path) => self.ram(emu, &path),
+            Command::SaveState(path) => self.save_state(emu, &path),
+            Command::LoadState(path) => self.load_state(emu, &path),
+            Command::Frame => Ok(json!({ "ok": true, "frame": self.frame })),
+            Command::Quit => {
+                self.done = true;
+                if let Some(saver) = saver.as_mut() {
+                    let _ = saver.flush(emu);
+                }
+                Ok(json!({ "ok": true, "frame": self.frame, "saved": true }))
+            }
+        };
+        match result {
+            Ok(mut value) => {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("ok".to_string(), Value::Bool(true));
+                }
+                value
+            }
+            Err(error) => json!({ "ok": false, "error": error }),
+        }
+    }
+
+    fn step(
+        &mut self,
+        emu: &mut Emulator,
+        saver: &mut Option<crate::sram::Saver>,
+        frames: u64,
+        buttons: u16,
+    ) -> Result<Value, Failure> {
+        let inputs = [Input {
+            joypad: Some(input::buttons_from_mask(buttons)),
+            ..Input::default()
+        }];
+        for _ in 0..frames {
+            if buttons == 0 {
+                emu.run(&[]);
+            } else {
+                emu.run(&inputs);
+            }
+            self.frame += 1;
+            if let Some(saver) = saver.as_mut()
+                && let Err(err) = saver.tick(emu, self.frame)
+            {
+                eprintln!("battery save: {err}");
+            }
+        }
+        Ok(json!({ "ok": true, "frame": self.frame }))
+    }
+
+    fn shot(&self, emu: &Emulator, path: &Path) -> Result<Value, Failure> {
+        let (width, height) = emu.framebuffer_size();
+        let pitch = emu.framebuffer_pitch();
+        let format = emu.pixel_format();
+        let mut pixels = Vec::with_capacity(width * height);
+        emu.peek_framebuffer(|src| crate::convert(src, pitch, width, height, format, &mut pixels))
+            .map_err(|err| format!("no frame to save: {err:?}"))?;
+        let bytes = png::encode(&pixels, width, height);
+        std::fs::write(path, &bytes)
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        Ok(json!({
+            "ok": true,
+            "path": path.display().to_string(),
+            "width": width,
+            "height": height,
+            "bytes": bytes.len(),
+            "frame": self.frame,
+        }))
+    }
+
+    fn state(&mut self, emu: &Emulator) -> Result<Value, Failure> {
+        let Some(state) = self.reporter.read_now(emu, self.frame) else {
+            return Ok(json!({ "ok": true, "frame": self.frame, "state": Value::Null }));
+        };
+        let text = net::me_message(&state);
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("cannot parse the state: {err}"))?;
+        Ok(json!({ "ok": true, "frame": self.frame, "state": parsed }))
+    }
+
+    fn ram(&self, emu: &Emulator, path: &Path) -> Result<Value, Failure> {
+        let view = ram_view(emu);
+        let bytes = view
+            .bytes_at(
+                crate::ram::DS_RAM_START,
+                (crate::ram::DS_RAM_END - crate::ram::DS_RAM_START) as usize,
+            )
+            .unwrap_or_default()
+            .to_vec();
+        std::fs::write(path, &bytes)
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        Ok(json!({ "ok": true, "bytes": bytes.len(), "path": path.display().to_string() }))
+    }
+
+    fn save_state(&self, emu: &Emulator, path: &Path) -> Result<Value, Failure> {
+        let size = emu.save_size();
+        let mut bytes = vec![0u8; size];
+        if !emu.save(&mut bytes) {
+            return Err(format!("the core refused to serialize ({size} bytes)"));
+        }
+        std::fs::write(path, &bytes)
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        Ok(json!({ "ok": true, "bytes": bytes.len(), "path": path.display().to_string() }))
+    }
+
+    fn load_state(&mut self, emu: &mut Emulator, path: &Path) -> Result<Value, Failure> {
+        let bytes =
+            std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        if !emu.load(&bytes) {
+            return Err(format!("the core refused {} ({})", path.display(), bytes.len()));
+        }
+        // The game jumped: the team kept for torn reads and the battle it saw no longer apply.
+        self.reporter.forget();
+        Ok(json!({ "ok": true, "path": path.display().to_string(), "frame": self.frame }))
+    }
+}
+
+/// Serve the control socket until `quit` (or every client goes away without it).
+pub fn serve(
+    emu: &mut Emulator,
+    socket: &Path,
+    reporter: Reporter,
+    mut saver: Option<crate::sram::Saver>,
+) -> Result<(), String> {
+    // A stale socket file from a killed session would refuse the bind.
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)
+        .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?;
+    eprintln!("control: listening on {}", socket.display());
+    let mut session = Session {
+        frame: 0,
+        reporter,
+        done: false,
+    };
+    for stream in listener.incoming() {
+        let stream = stream.map_err(|err| format!("control: {err}"))?;
+        if let Err(err) = talk(&stream, &mut session, emu, &mut saver) {
+            eprintln!("control: {err}");
+        }
+        if session.done {
+            break;
+        }
+    }
+    if let Some(saver) = saver.as_mut() {
+        let _ = saver.flush(emu);
+    }
+    Ok(())
+}
+
+/// Answer one client's commands until it closes.
+fn talk(
+    stream: &UnixStream,
+    session: &mut Session,
+    emu: &mut Emulator,
+    saver: &mut Option<crate::sram::Saver>,
+) -> Result<(), String> {
+    let mut writer = stream.try_clone().map_err(|err| format!("control: {err}"))?;
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let line = line.map_err(|err| format!("control: {err}"))?;
+        let reply = match parse(&line) {
+            Ok(command) => {
+                let reply = session.run(command, emu, saver);
+                eprintln!(
+                    "control: {line} -> {}",
+                    if reply["ok"].as_bool() == Some(true) {
+                        "ok"
+                    } else {
+                        "error"
+                    }
+                );
+                reply
+            }
+            Err(error) => json!({ "ok": false, "error": error }),
+        };
+        writeln!(writer, "{reply}").map_err(|err| format!("control: {err}"))?;
+        writer.flush().map_err(|err| format!("control: {err}"))?;
+        if session.done {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_holds_every_button_it_names() {
+        assert_eq!(
+            parse("step 30 left+a").expect("a step"),
+            Command::Step {
+                frames: 30,
+                buttons: (1 << crate::input::libretro_id::LEFT) | (1 << crate::input::libretro_id::A)
+            }
+        );
+        assert_eq!(
+            parse("step 1 down"),
+            Ok(Command::Step {
+                frames: 1,
+                buttons: 1 << crate::input::libretro_id::DOWN
+            })
+        );
+        // No button is a plain run: that is how the game's idle frames are stepped.
+        assert_eq!(parse("step 6"), Ok(Command::Step { frames: 6, buttons: 0 }));
+    }
+
+    #[test]
+    fn a_tap_is_one_button() {
+        assert_eq!(
+            parse("tap a"),
+            Ok(Command::Tap {
+                button: crate::input::libretro_id::A
+            })
+        );
+    }
+
+    #[test]
+    fn paths_and_plain_commands_keep_their_arguments() {
+        assert_eq!(parse("shot /tmp/a.png"), Ok(Command::Shot("/tmp/a.png".into())));
+        assert_eq!(parse("state"), Ok(Command::State));
+        assert_eq!(parse("ram /tmp/ram.bin"), Ok(Command::Ram("/tmp/ram.bin".into())));
+        assert_eq!(
+            parse("save-state /tmp/b.state"),
+            Ok(Command::SaveState("/tmp/b.state".into()))
+        );
+        assert_eq!(
+            parse("load-state /tmp/b.state"),
+            Ok(Command::LoadState("/tmp/b.state".into()))
+        );
+        assert_eq!(parse("frame"), Ok(Command::Frame));
+        assert_eq!(parse("quit"), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn a_bad_command_says_what_it_wanted() {
+        assert!(parse("").is_err());
+        assert!(parse("step").is_err(), "no frame count");
+        assert!(parse("step 0").is_err(), "frames start at 1");
+        assert!(parse("step 4 z").is_err(), "unknown button");
+        assert!(parse("tap").is_err());
+        assert!(parse("tap a b").is_err(), "one button");
+        assert!(parse("shot").is_err(), "no path");
+        assert!(parse("state now").is_err(), "no argument");
+        assert!(parse("nope").is_err());
+    }
+
+    #[test]
+    fn every_line_of_a_session_parses_on_its_own() {
+        let replies: Vec<Result<Command, String>> =
+            ["step 6 a", "shot /tmp/a.png", "state", "quit"]
+                .iter()
+                .map(|line| parse(line))
+                .collect();
+        assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+    }
+}

@@ -38,6 +38,14 @@ pub struct Config {
     pub sav: Option<PathBuf>,
     /// Hold this joypad button for a few frames every `every` frames (the bench's way past the title).
     pub tap: Option<(u32, u64)>,
+    /// A scripted session's input (`ryu_frontend::script`): the same lines `ryu-frontend --script`
+    /// holds, so a walk into the grass can be replayed in the window.
+    pub script: Vec<ryu_frontend::script::Step>,
+    /// The speed the session starts at: 1×, or 2–4× (souldew's turbo) without pressing the pad.
+    pub speed: u8,
+    /// A savestate to jump to once the core is loaded (a driver's `battle-start.state`), so a check can
+    /// start in a battle instead of walking there.
+    pub load_state: Option<PathBuf>,
     /// Where timestamped backups of `sav` go before the session (None: no backup).
     pub backup_dir: Option<PathBuf>,
     /// This player's name on the relay and in the page's panel.
@@ -176,6 +184,17 @@ fn run(
     if format != retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_XRGB8888 {
         eprintln!("video: core is not XRGB8888; the page will show the bytes as they are");
     }
+    if let Some(state) = &config.load_state {
+        match std::fs::read(state) {
+            Ok(bytes) if emu.load(&bytes) => eprintln!("state: loaded {}", state.display()),
+            Ok(bytes) => eprintln!(
+                "state: the core refused {} ({} bytes); starting from the save",
+                state.display(),
+                bytes.len()
+            ),
+            Err(err) => eprintln!("state: cannot read {}: {err}", state.display()),
+        }
+    }
     let mut saver = config
         .sav
         .as_ref()
@@ -199,7 +218,10 @@ fn run(
 
     let mut gamepads = pad::Gamepads::open();
     let mut aural = audio::Aural::new(audio.cloned(), sample_rate);
-    let mut playback = Playback::default();
+    let mut playback = Playback {
+        paused: false,
+        speed: config.speed.clamp(1, 4),
+    };
     let frame_time = Duration::from_secs_f64(1.0 / fps);
     let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 4);
     let mut next_frame = Instant::now();
@@ -212,7 +234,10 @@ fn run(
         for hotkey in controls.take_switches().into_iter().chain(device.hotkeys) {
             playback.apply(hotkey);
         }
-        let mask = controls.mask() | device.mask | tap_mask(frames + 1, config.tap);
+        let mask = controls.mask()
+            | device.mask
+            | tap_mask(frames + 1, config.tap)
+            | ryu_frontend::script::mask_at(&config.script, frames + 1);
         let pointer = controls.touch().map(|point| Pointer(vec![point]));
         let inputs = [Input {
             joypad: Some(ryu_frontend::input::buttons_from_mask(mask)),

@@ -9,12 +9,14 @@
 //! only proves the core loads and the RAM dump works.
 
 pub mod clock;
+pub mod control;
 pub mod input;
 pub mod net;
 pub mod pad;
+mod png;
 mod ram;
 pub mod report;
-mod script;
+pub mod script;
 mod species;
 pub mod sram;
 
@@ -22,7 +24,7 @@ use report::Reporter;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,15 +142,27 @@ pub fn run(args: Args) -> Result<(), String> {
         )?,
         None => Vec::new(),
     };
-    let mut dump = Reporter::new(&args.rom, fps, args.hex)?;
+    if let Some(socket) = args.control.as_deref() {
+        // The closed-loop driver: paused between commands, one JSON line back per command.
+        let reporter = Reporter::new(&args.rom, fps, args.hex)?;
+        return control::serve(&mut emu, socket, reporter, saver);
+    }
+    let dump = Reporter::new(&args.rom, fps, args.hex)?;
+    // The game is read on its own thread, as ryu-desktop does: the battle heap read takes ~50 ms,
+    // which on this thread would be a visible hitch every two seconds of a fight. The states go to
+    // the relay from the reader; the read's own `[team]`/`[fight]` lines still print.
     let mut relay = args.relay.clone().map(net::Relay::spawn);
+    let mut reader = report::AsyncReporter::spawn(dump, move |state| {
+        if let Some(relay) = relay.as_mut() {
+            relay.send(net::state_message(state));
+        }
+    })?;
 
     if let Some(frames) = args.headless {
         run_headless(
             &mut emu,
             frames,
-            &mut dump,
-            &mut relay,
+            &mut reader,
             args.tap,
             &steps,
             saver.as_mut(),
@@ -160,8 +174,7 @@ pub fn run(args: Args) -> Result<(), String> {
         fb_w,
         fb_h,
         format,
-        &mut dump,
-        &mut relay,
+        &mut reader,
         saver.as_mut(),
     ) {
         eprintln!(
@@ -170,8 +183,7 @@ pub fn run(args: Args) -> Result<(), String> {
         run_headless(
             &mut emu,
             FALLBACK_HEADLESS_FRAMES,
-            &mut dump,
-            &mut relay,
+            &mut reader,
             args.tap,
             &steps,
             saver.as_mut(),
@@ -235,6 +247,8 @@ pub struct Args {
     pub hex: bool,
     /// Headless only: input script (see `script.rs`).
     pub script: Option<PathBuf>,
+    /// Answer commands on this Unix socket, one per line, instead of running free (see `control.rs`).
+    pub control: Option<PathBuf>,
 }
 
 /// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
@@ -296,6 +310,7 @@ impl Args {
             relay: None,
             hex: false,
             script: None,
+            control: None,
         }
     }
 }
@@ -334,6 +349,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
     let mut player = None;
     let mut hex = false;
     let mut script = None;
+    let mut control = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--sav" => {
@@ -353,6 +369,12 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
                 script = Some(PathBuf::from(
                     argv.next()
                         .ok_or_else(|| "--script needs a path".to_string())?,
+                ));
+            }
+            "--control" => {
+                control = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--control needs a socket path".to_string())?,
                 ));
             }
             "--relay" | "--room" | "--player" => {
@@ -420,6 +442,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String
         }),
         hex,
         script,
+        control,
     })
 }
 
@@ -439,8 +462,7 @@ fn run_windowed(
     fb_w: usize,
     fb_h: usize,
     format: retro_pixel_format,
-    dump: &mut Reporter,
-    relay: &mut Option<net::Relay>,
+    reader: &mut report::AsyncReporter,
     mut saver: Option<&mut sram::Saver>,
 ) -> Result<(), String> {
     let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
@@ -461,18 +483,18 @@ fn run_windowed(
         .create_texture_streaming(Some(PixelFormat::ARGB8888), fb_w as u32, fb_h as u32)
         .map_err(|e| format!("SDL texture: {e}"))?;
 
+    // Half a second of stereo samples; enough to absorb jitter, small enough to stay in sync.
+    let max_queued = (sample_rate * 2.0 * 0.5) as usize;
     let audio = sdl.audio().ok();
     let audio_output = audio
         .as_ref()
-        .and_then(|audio| match open_audio(audio, sample_rate) {
+        .and_then(|audio| match open_audio(audio, sample_rate, max_queued) {
             Ok(output) => Some(output),
             Err(err) => {
                 eprintln!("audio disabled: {err}");
                 None
             }
         });
-    // Half a second of stereo samples; enough to absorb jitter, small enough to stay in sync.
-    let max_queued = (sample_rate * 2.0 * 0.5) as usize;
     // The audio clock steers the queue's fill toward half of that buffer, correcting the rate by a
     // hair so the queue neither starves nor grows as the core's own rate drifts.
     let mut clock = clock::Clock::new(sample_rate, AUDIO_TARGET_SECS);
@@ -574,11 +596,7 @@ fn run_windowed(
         for _ in 0..pads.frames_per_tick() {
             emu.run(&inputs);
             frame += 1;
-            if let Some(state) = dump.poll(emu, frame)
-                && let Some(relay) = relay.as_mut()
-            {
-                relay.send(net::state_message(&state));
-            }
+            reader.read(emu, frame);
             if let Some(saver) = saver.as_mut() {
                 saver.tick(emu, frame)?;
             }
@@ -816,7 +834,11 @@ impl Pads {
     }
 }
 
-fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOutput, String> {
+fn open_audio(
+    audio: &sdl3::AudioSubsystem,
+    sample_rate: f64,
+    max_queued: usize,
+) -> Result<AudioOutput, String> {
     let spec = sdl3::audio::AudioSpec {
         freq: Some(sample_rate.round() as i32),
         channels: Some(2),
@@ -824,6 +846,12 @@ fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOut
     };
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let stats = Arc::new(AudioStats::default());
+    // Playback starts only once the queue holds half its bound (the clock's target): the callbacks
+    // before that write silence without consuming, so the first played sample is not a hole.
+    stats.prime_samples.store(
+        u64::try_from(max_queued / 2).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     let stream = audio
         .open_playback_stream(
             &spec,
@@ -838,6 +866,7 @@ fn open_audio(audio: &sdl3::AudioSubsystem, sample_rate: f64) -> Result<AudioOut
         _stream: stream,
         queue,
         stats,
+        max_queued,
     })
 }
 
@@ -854,6 +883,10 @@ pub struct AudioStats {
     dropped_samples: AtomicU64,
     /// Samples waiting in the queue: what the audio clock steers by.
     queued_samples: AtomicU64,
+    /// Samples the queue must hold before the device plays any of them (the priming fill).
+    prime_samples: AtomicU64,
+    /// The device is playing: the queue reached its priming fill after the last clear.
+    started: AtomicBool,
 }
 
 /// A snapshot of [`AudioStats`], for a host that reports numbers once a second.
@@ -885,6 +918,8 @@ pub struct AudioOutput {
     _stream: sdl3::audio::AudioStreamWithCallback<RingAudio>,
     queue: SampleQueue,
     stats: Arc<AudioStats>,
+    /// The bound of the queue in samples: what tells the clock's target fill.
+    max_queued: usize,
 }
 
 impl AudioOutput {
@@ -898,19 +933,21 @@ impl AudioOutput {
         self.queue.lock().map_or(0, |queue| queue.len())
     }
 
-    /// Drop what is queued, so pause and fast-forward fall silent at once.
+    /// Drop what is queued, so pause and fast-forward fall silent at once. Playback re-primes: the
+    /// device plays nothing until the queue holds its target fill again.
     fn clear(&self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.clear();
         }
         self.stats.queued_samples.store(0, Ordering::Relaxed);
+        self.stats.started.store(false, Ordering::Relaxed);
     }
 
     /// The writing end, for a host that runs the emulator on another thread.
-    pub fn pusher(&self, max_queued: usize) -> Pusher {
+    pub fn pusher(&self) -> Pusher {
         Pusher {
             queue: Arc::clone(&self.queue),
-            max_queued,
+            max_queued: self.max_queued,
             stats: Arc::clone(&self.stats),
         }
     }
@@ -955,12 +992,13 @@ impl Pusher {
         self.queue.lock().map_or(0, |queue| queue.len())
     }
 
-    /// Drop what is queued (a pause or a fast-forward falls silent at once).
+    /// Drop what is queued (a pause or a fast-forward falls silent at once); playback re-primes.
     pub fn clear(&self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.clear();
         }
         self.stats.queued_samples.store(0, Ordering::Relaxed);
+        self.stats.started.store(false, Ordering::Relaxed);
     }
 
     /// The underruns and drops seen so far.
@@ -981,13 +1019,13 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     /// Open the default output device at `sample_rate` (stereo, signed 16-bit).
-    pub fn open(sample_rate: f64) -> Result<AudioPlayer, String> {
+    pub fn open(sample_rate: f64, max_queued: usize) -> Result<AudioPlayer, String> {
         // SDL would turn SIGTERM/SIGINT into a quit event in its own queue, which an audio-only
         // user never reads: the signal would be lost. The host program handles signals itself.
         sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
         let sdl = sdl3::init().map_err(|e| format!("SDL init: {e}"))?;
         let audio = sdl.audio().map_err(|e| format!("SDL audio: {e}"))?;
-        let output = open_audio(&audio, sample_rate)?;
+        let output = open_audio(&audio, sample_rate, max_queued)?;
         Ok(AudioPlayer {
             _audio: audio,
             _sdl: sdl,
@@ -995,10 +1033,10 @@ impl AudioPlayer {
         })
     }
 
-    /// A queue writer for another thread, bounded to `max_queued` samples.
+    /// A queue writer for another thread, bounded to the queue's own size.
     #[must_use]
-    pub fn pusher(&self, max_queued: usize) -> Pusher {
-        self.output.pusher(max_queued)
+    pub fn pusher(&self) -> Pusher {
+        self.output.pusher()
     }
 }
 
@@ -1010,44 +1048,59 @@ struct RingAudio {
 impl sdl3::audio::AudioCallback<i16> for RingAudio {
     fn callback(&mut self, stream: &mut sdl3::audio::AudioStream, requested: i32) {
         let wanted = usize::try_from(requested).unwrap_or(0);
-        let mut out = Vec::with_capacity(wanted);
-        match self.queue.lock() {
-            Ok(mut queue) => {
-                while let Some(sample) = queue.pop_front() {
-                    if out.len() == wanted {
-                        queue.push_front(sample);
-                        break;
-                    }
-                    out.push(sample);
-                }
-                self.stats.queued_samples.store(
-                    u64::try_from(queue.len()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
-                if out.len() < wanted {
-                    let missing = wanted - out.len();
-                    self.stats.underruns.fetch_add(1, Ordering::Relaxed);
-                    self.stats.silent_samples.fetch_add(
-                        u64::try_from(missing).unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    );
-                    out.resize(wanted, 0);
-                }
-            }
+        let out = match self.queue.lock() {
+            Ok(mut queue) => callback_samples(&mut queue, &self.stats, wanted),
             Err(_) => {
                 self.stats.underruns.fetch_add(1, Ordering::Relaxed);
-                out.resize(wanted, 0);
+                None
             }
-        }
+        };
+        // While the queue is still filling to its target, the device plays silence and keeps every
+        // sample: the first played sample then finds a full queue, so the boot cannot underrun.
+        let out = out.unwrap_or_else(|| vec![0; wanted]);
         let _ = stream.put_data_i16(&out);
     }
+}
+
+/// What one callback plays: `None` while the queue is still filling to its priming target (the
+/// callback's caller writes silence and the queue keeps its samples), else exactly `wanted`
+/// samples, with an underrun counted when the queue runs short.
+fn callback_samples(queue: &mut VecDeque<i16>, stats: &AudioStats, wanted: usize) -> Option<Vec<i16>> {
+    if !stats.started.load(Ordering::Relaxed) {
+        let prime = usize::try_from(stats.prime_samples.load(Ordering::Relaxed)).unwrap_or(0);
+        if queue.len() < prime.max(1) {
+            return None;
+        }
+        stats.started.store(true, Ordering::Relaxed);
+    }
+    let mut out = Vec::with_capacity(wanted);
+    while let Some(sample) = queue.pop_front() {
+        if out.len() == wanted {
+            queue.push_front(sample);
+            break;
+        }
+        out.push(sample);
+    }
+    stats.queued_samples.store(
+        u64::try_from(queue.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    if out.len() < wanted {
+        let missing = wanted - out.len();
+        stats.underruns.fetch_add(1, Ordering::Relaxed);
+        stats.silent_samples.fetch_add(
+            u64::try_from(missing).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        out.resize(wanted, 0);
+    }
+    Some(out)
 }
 
 fn run_headless(
     emu: &mut Emulator,
     frames: u64,
-    dump: &mut Reporter,
-    relay: &mut Option<net::Relay>,
+    reader: &mut report::AsyncReporter,
     tap: Option<Tap>,
     steps: &[script::Step],
     mut saver: Option<&mut sram::Saver>,
@@ -1066,11 +1119,7 @@ fn run_headless(
                 ..Input::default()
             }]);
         }
-        if let Some(state) = dump.poll(emu, frame)
-            && let Some(relay) = relay.as_mut()
-        {
-            relay.send(net::state_message(&state));
-        }
+        reader.read(emu, frame);
         if let Some(saver) = saver.as_mut()
             && let Err(err) = saver.tick(emu, frame)
         {
@@ -1169,6 +1218,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playback_waits_for_the_queue_to_reach_its_target_fill() {
+        let stats = AudioStats::default();
+        stats.prime_samples.store(8, Ordering::Relaxed);
+        let mut queue: VecDeque<i16> = (0..6).collect();
+        assert_eq!(
+            callback_samples(&mut queue, &stats, 4),
+            None,
+            "under the target fill the device plays silence and keeps the samples"
+        );
+        assert_eq!(queue.len(), 6, "nothing was consumed while priming");
+        queue.extend(6..8);
+        assert_eq!(
+            callback_samples(&mut queue, &stats, 4),
+            Some(vec![0, 1, 2, 3]),
+            "the target fill starts playback"
+        );
+        assert_eq!(stats.snapshot().underruns, 0, "priming is not an underrun");
+        // Once started, a short queue is a real hole and is counted.
+        assert_eq!(callback_samples(&mut queue, &stats, 6), Some(vec![4, 5, 6, 7, 0, 0]));
+        let counters = stats.snapshot();
+        assert_eq!((counters.underruns, counters.silent_samples), (1, 2));
+        // A clear (pause, turbo) empties the queue and primes again.
+        queue.clear();
+        stats.started.store(false, Ordering::Relaxed);
+        assert_eq!(callback_samples(&mut queue, &stats, 2), None);
+    }
+
+    #[test]
     fn a_push_keeps_the_queue_under_its_bound_and_counts_what_it_drops() {
         let queue: SampleQueue = Arc::new(Mutex::new(VecDeque::new()));
         let stats = Arc::new(AudioStats::default());
@@ -1202,6 +1279,14 @@ mod tests {
         );
         let parsed = args(&["c.so", "r.nds", "--dump-ram", "ram.bin"]).expect("args");
         assert_eq!(parsed.dump_ram, Some(PathBuf::from("ram.bin")));
+    }
+
+    #[test]
+    fn the_control_socket_is_a_path() {
+        let parsed = args(&["c.so", "r.nds", "--control", "/tmp/s.sock"]).expect("args");
+        assert_eq!(parsed.control, Some(PathBuf::from("/tmp/s.sock")));
+        assert!(args(&["c.so", "r.nds", "--control"]).is_err(), "missing path");
+        assert_eq!(args(&["c.so", "r.nds"]).expect("args").control, None);
     }
 
     #[test]
