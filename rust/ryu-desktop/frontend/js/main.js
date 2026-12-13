@@ -14,13 +14,20 @@ addEventListener('unhandledrejection', () => { globalThis.__ryuErrors += 1; });
 //   ?fixture=empty      draw the launcher as a first run looks, with no backend
 //   ?fixture=world      draw the binder with sample messages, overworld, with no backend
 //   ?fixture=battle     …with a wild encounter on the spread (`?fixture=game` is the same page)
+//   ?layout=&swap=&sizing=&gap=&rotation=&integer=&filter=&panel=   any screen layout (see layout.js)
+//   ?menu=1             open the layout menu once, for a picture of it
+//
+// The layout is remembered in localStorage (`ryu.layout.v1`); a URL that names any of its keys wins
+// for that visit and is not written back.
 
 import { api } from './api.js';
 import { createLauncher } from './launcher.js';
 import { createGame } from './game.js';
 import { createPanel } from './panel.js';
+import { createSettings } from './settings.js';
 import { apply, initial } from './messages.js';
 import { battleMessages, emptyInfo, fixtureName, worldMessages } from './fixture.js';
+import { DEFAULTS, fromQuery, nextLayout, readSaved, writeSaved } from './layout.js';
 
 const query = new URLSearchParams(location.search);
 const BENCH = query.get('bench') === '1';
@@ -29,14 +36,21 @@ const FIXTURE = fixtureOf(query.get('fixture'));
 const EMPTY = query.get('fixture') === 'empty';
 const STRAIGHT_TO_GAME = query.get('mode') === 'game';
 const TRANSPORT = query.get('transport') || 'ws';
+const WANT_MENU = query.get('menu') === '1';
 
 const launcherScreen = document.getElementById('launcher');
 const gameScreen = document.getElementById('game');
 const overlay = document.getElementById('overlay');
+const layoutButton = document.getElementById('layout-open');
+const stageLayoutButton = document.getElementById('stage-layout');
 
 // The CLI's direct game mode names the player in the URL; the launcher sets it from its form.
 let youName = query.get('name') || 'you';
 let state = initial(youName);
+
+// Any layout key in the URL is what this visit shows; otherwise the choice from last time.
+const LAYOUT_FROM_URL = Object.keys(DEFAULTS).some((key) => query.has(key));
+let options = LAYOUT_FROM_URL ? fromQuery(query) : readSaved();
 
 const panel = createPanel(document.getElementById('panel'));
 
@@ -47,6 +61,8 @@ try {
   game = createGame({
     canvas: document.getElementById('screen'),
     stage: document.getElementById('stage'),
+    layout: options,
+    placeholder: Boolean(FIXTURE),
     onMessage: (message) => {
       state = apply(state, message);
       panel.render(state);
@@ -60,11 +76,82 @@ try {
     stop: () => {},
     fit: () => {},
     snapshot: () => '',
+    setLayout: (next) => next,
+    layout: () => options,
+    outcome: () => null,
+    setInputEnabled: () => {},
     stats: {},
   };
 }
 
+const settings = createSettings({
+  mount: gameScreen,
+  onChange: (next) => applyLayout(next),
+  onOpenChange: syncMenuState,
+});
+
 const launcher = createLauncher({ onPlay: play });
+
+function syncMenuState() {
+  const open = settings.isOpen();
+  layoutButton.setAttribute('aria-expanded', String(open && settings.isOpenAt(layoutButton)));
+  stageLayoutButton.setAttribute('aria-expanded', String(open && settings.isOpenAt(stageLayoutButton)));
+  // While the menu is open the arrows belong to its controls, not to the game.
+  game.setInputEnabled(!open);
+}
+
+/** Every layout change lands here: the canvas, the binder's side, and the remembered choice. */
+function applyLayout(next, { persist = true } = {}) {
+  options = game.setLayout(next);
+  document.documentElement.dataset.panel = options.panel;
+  stageLayoutButton.hidden = options.panel !== 'hidden';
+  settings.setOptions(options);
+  if (settings.isOpen()) settings.place();
+  syncMenuState();
+  if (persist) writeSaved(options);
+  return options;
+}
+
+function toggleMenu(near) {
+  settings.toggle(near);
+  syncMenuState();
+}
+
+layoutButton.addEventListener('click', () => toggleMenu(layoutButton));
+stageLayoutButton.addEventListener('click', () => toggleMenu(stageLayoutButton));
+
+// A resized window moves the anchor under the menu; a fixed popover would be left behind.
+addEventListener('resize', () => {
+  if (settings.isOpen()) settings.place();
+});
+
+// The keys the layout owns. None of them are game keys (arrows, X, Z, S, A, Q, W, Enter, Shift).
+addEventListener('keydown', (event) => {
+  if (gameScreen.hidden) return;
+  switch (event.code) {
+    case 'F2':
+      event.preventDefault();
+      toggleMenu(options.panel === 'hidden' ? stageLayoutButton : layoutButton);
+      break;
+    case 'F3':
+      event.preventDefault();
+      applyLayout(nextLayout(options));
+      break;
+    case 'F4':
+      event.preventDefault();
+      applyLayout({ ...options, swap: !options.swap });
+      break;
+    case 'F1':
+    case 'Tab':
+      // Tab inside the menu is focus movement; everywhere else it is the binder's show/hide.
+      if (settings.isOpen()) return;
+      event.preventDefault();
+      applyLayout({ ...options, panel: options.panel === 'hidden' ? 'right' : 'hidden' });
+      break;
+    default:
+      break;
+  }
+});
 
 function show(screen) {
   launcherScreen.hidden = screen !== 'launcher';
@@ -109,6 +196,8 @@ document.getElementById('leave').addEventListener('click', leave);
 
 async function boot() {
   if (BENCH) document.body.classList.add('bench');
+
+  applyLayout(options, { persist: false });
 
   if (FIXTURE) {
     // The binder's layout with sample messages and no engine: what a screenshot of the page shows.
@@ -171,7 +260,11 @@ if (WANT_PNG) {
   }, 10000);
 }
 
-boot().catch((err) => {
-  console.error('boot', err);
-  showOverlay(String(err));
-});
+boot()
+  .then(() => {
+    if (WANT_MENU && !gameScreen.hidden) toggleMenu(options.panel === 'hidden' ? stageLayoutButton : layoutButton);
+  })
+  .catch((err) => {
+    console.error('boot', err);
+    showOverlay(String(err));
+  });

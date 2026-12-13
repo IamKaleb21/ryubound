@@ -42,6 +42,9 @@ Controls: arrows move, X = A, Z = B, S = X, A = Y, Q = L, W = R, Enter = Start, 
 Select, the mouse on the bottom screen is the touch screen, and a gamepad uses souldew's defaults
 (A right, B bottom, X top, Y left; LT/ZL pauses, RT/ZR steps the speed).
 
+Layout: F2 opens the screens menu, F3 steps through the layouts, F4 swaps the two screens,
+F1 (or Tab) shows and hides the binder. See [Screen layouts](#screen-layouts).
+
 ## Where things live
 
 | what | where |
@@ -98,9 +101,11 @@ follows.
 | --- | --- |
 | `index.html` | the two screens: `#launcher` and `#game` (canvas + `#panel`) |
 | `style.css` | the theme variables, then the layout |
-| `js/main.js` | boot, the screen switch, the query switches (`?fixture=`, `?bench=`, `?png=`) |
+| `js/main.js` | boot, the screen switch, the layout hotkeys, the query switches (`?fixture=`, `?bench=`, `?png=`, `?layout=…`) |
 | `js/launcher.js` | the form, the native file dialog, Create room / Join, Play |
-| `js/game.js` | the WebGL2 canvas, both transports, keys and touch, the numbers |
+| `js/game.js` | the WebGL2 canvas (one quad per screen), both transports, keys and touch, the numbers |
+| `js/layout.js` | where each screen goes and what a click on it means — pure, and tested |
+| `js/settings.js` | the layout menu: the popover, its controls, its keys |
 | `js/panel.js` | drawing the binder: trainer card, sleeves, the battle spread, room pages |
 | `js/messages.js` | the messages turned into that view model — pure, and tested |
 | `js/types.js` | the Gen 6+ type chart, effectiveness and "?" for unknown types — pure, tested |
@@ -108,11 +113,47 @@ follows.
 | `js/api.js` | the only place the page calls the backend |
 | `js/fixture.js` | the sample data those `?fixture=` screens use |
 
-The panel's rules are tested without a window:
+The panel's rules and the layout maths are tested without a window:
 
 ```sh
 cd rust/ryu-desktop/frontend && node --test
 ```
+
+## Screen layouts
+
+The two screens are not welded together: each is drawn as its own quad cut from the 256×384 frame,
+so any arrangement is still two draws. The options follow melonDS, and every one of them is in the
+**Screens** popover (the Layout button in the binder's header, or F2):
+
+| option | choices | default |
+| --- | --- | --- |
+| Layout | vertical, horizontal, hybrid (one large + the small one beside it), top only, bottom only | vertical |
+| Sizing | even, emphasize top, emphasize bottom (which screen gets the larger cell; in hybrid, the large slot) | even |
+| Gap | 0–96 px between the screens | 0 |
+| Swap screens | exchange the two screens' places | off |
+| Whole pixels | integer scaling; off fills the stage while keeping 4:3 | on |
+| Filtering | sharp (nearest) or smooth (linear) | sharp |
+| Rotation | 0°, 90°, 180°, 270° — the whole arrangement turns | 0° |
+| Binder | right, left, hidden (the game fills the window) | right |
+
+The choice is remembered in `localStorage` under `ryu.layout.v1` and restored on the next run.
+Touch is mapped through the same maths in every arrangement: `layout.js#hitTest` answers the DS
+bottom-screen point (0..255, 0..191) for a pointer, or null when the pointer is on the top screen,
+in the gap, or outside — and `js/game.js` sends that as the core's frame point (+192 for the bottom
+half). Hotkeys: F2 menu, F3 next layout, F4 swap, F1/Tab the binder, Esc closes the menu; they do
+not collide with any game key.
+
+For a picture of a layout (headless shell has no WebGL2, so the page draws the two rects with the
+top and bottom labelled — never a desktop screenshot):
+
+```sh
+chrome-headless-shell --allow-file-access-from-files --no-sandbox \
+  --window-size=1920,1080 --virtual-time-budget=6000 --screenshot=horizontal.png \
+  "file://$PWD/frontend/index.html?fixture=world&layout=horizontal&gap=16"
+```
+
+`?layout=`, `?swap=`, `?sizing=`, `?gap=`, `?rotation=`, `?integer=`, `?filter=` and `?panel=` apply
+for that visit only and are not written back; `?menu=1` opens the popover for the picture.
 
 ## The messages the binder reads
 
@@ -166,8 +207,9 @@ CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
   slow page can never make the backend queue or slow down.
 - **The page only draws.** One `requestAnimationFrame` loop counts the refresh, uploads the newest
   frame with `texSubImage2D` into one `RGBA8` texture and swaps R/B in the fragment shader (the core
-  hands out XRGB8888 little-endian = B, G, R, X). Both DS screens are one 256×384 canvas, scaled to
-  the biggest whole multiple that fits and drawn with `image-rendering: pixelated`.
+  hands out XRGB8888 little-endian = B, G, R, X). Each DS screen is a quad sampling its own half of
+  that texture, placed wherever `layout.js` says; the canvas fills the stage and the arrangement is
+  centred in it.
 - **Play and Launcher are two commands.** `start_game` validates the form, hosts the relay when the
   form says so (bound before anything starts, so a busy port is reported), then starts the core
   thread and the socket; `stop_game` sets `running = false` and joins the thread, which is what

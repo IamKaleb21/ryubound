@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-panel="right">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -111,10 +111,11 @@
   <!-- ---------------------------------------------------------------- game ------------------- -->
   <section class="screen game" id="game" aria-label="Game" hidden>
     <div class="stage" id="stage">
-      <div class="screen-frame">
-        <canvas id="screen" width="256" height="384" aria-label="The two DS screens"></canvas>
-        <p class="overlay" id="overlay" hidden></p>
-      </div>
+      <canvas id="screen" width="256" height="384" aria-label="The two DS screens"></canvas>
+      <div class="screen-frame" id="screen-frame" aria-hidden="true"></div>
+      <p class="overlay" id="overlay" hidden></p>
+      <button type="button" class="button ghost small stage-layout" id="stage-layout"
+              aria-controls="layout-menu" aria-expanded="false" hidden>Layout</button>
     </div>
 
     <aside class="panel" id="panel" aria-label="The binder">
@@ -128,6 +129,8 @@
           <span class="chip" id="chip-pad" hidden></span>
           <span class="chip fixture" id="chip-fixture" hidden>sample data</span>
         </div>
+        <button type="button" class="button ghost small" id="layout-open"
+                aria-controls="layout-menu" aria-expanded="false">Layout</button>
         <button type="button" class="button ghost small" id="leave">Launcher</button>
       </div>
 
@@ -193,6 +196,8 @@
       <footer class="keys">
         <p><b>Arrows</b> move · <b>X</b> A · <b>Z</b> B · <b>S</b> X · <b>A</b> Y · <b>Q</b> L ·
            <b>W</b> R · <b>Enter</b> start · <b>Right Shift</b> select</p>
+        <p><b>F2</b> layout menu · <b>F3</b> next layout · <b>F4</b> swap screens ·
+           <b>F1</b> or <b>Tab</b> hides the binder</p>
         <p>Click or drag the bottom screen to touch it. A gamepad works with souldew's defaults.</p>
       </footer>
     </aside>
