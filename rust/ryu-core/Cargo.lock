@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "battle-g5-rs"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "battle5-rs"
 version = "0.1.0"
 dependencies = [
@@ -338,6 +350,7 @@ checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 name = "ryu-core"
 version = "0.1.0"
 dependencies = [
+ "battle-g5-rs",
  "battle5-rs",
  "party5-rs",
  "serde_json",

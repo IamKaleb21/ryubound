@@ -485,6 +485,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "battle-g5-rs"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "battle5-rs"
 version = "0.1.0"
 dependencies = [
@@ -3564,6 +3576,7 @@ dependencies = [
 name = "ryu-core"
 version = "0.1.0"
 dependencies = [
+ "battle-g5-rs",
  "battle5-rs",
  "party5-rs",
  "serde_json",

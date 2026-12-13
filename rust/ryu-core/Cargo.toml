@@ -9,6 +9,7 @@ description = "Game-state reading for ryu: Gen 5 party, faints and progress from
 # Two napi crates in one binary would both register mimalloc as `#[global_allocator]`: the second one
 # keeps its napi build's allocator, and an rlib dependency turns it off (the system allocator serves).
 battle5-rs = { path = "../battle5-rs", default-features = false }
+battle-g5-rs = { path = "../battle-g5-rs", default-features = false }
 party5-rs = { path = "../party5-rs" }
 serde_json = { version = "1", features = ["preserve_order"] }
 

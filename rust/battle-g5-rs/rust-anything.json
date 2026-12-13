@@ -1,0 +1,183 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "rust/adapter/battleg5.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "battle-g5-rs",
+  "exports": [
+    {
+      "name": "battle5Status",
+      "file": "rust/adapter/battleg5.ts",
+      "line": 76,
+      "params": [
+        {
+          "name": "hex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number | null",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "battle5Structs",
+      "file": "rust/adapter/battleg5.ts",
+      "line": 144,
+      "params": [
+        {
+          "name": "heapHex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "base",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "mons",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "copies",
+          "ts_type": "Array<[number, number]>",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "StructsState | null",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "scan",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "StructsResult",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "battle5Enemy",
+      "file": "rust/adapter/battleg5.ts",
+      "line": 254,
+      "params": [
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "copies",
+          "ts_type": "BattleCopy[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "EnemyState | null",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "demo",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "EnemyResult",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "battle5Fight",
+      "file": "rust/adapter/battleg5.ts",
+      "line": 336,
+      "params": [
+        {
+          "name": "heapHex",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "base",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "party",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "enemyMons",
+          "ts_type": "Mon5[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "mineMons",
+          "ts_type": "Mon5[] | null",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "copies",
+          "ts_type": "Array<[number, number]>",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "structs",
+          "ts_type": "Array<[number, Struct5]>",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "prev",
+          "ts_type": "OrdersState | null",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "scan",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "Fight5Result",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "domain": {
+    "generator": "node gen/inputs.mjs"
+  }
+}
