@@ -6,9 +6,10 @@
 //! - [`places`]: zone (place) names read from the ROM's own zone and text tables.
 //! - [`battle`]: whether a battle is running, from the battle code the ROM's own overlays locate.
 //! - [`fight`]: the battle itself (wild or trainer, the foe, who is out), from the Gen 5 battle structs.
-//! - [`types`]: the species types and catch rates the ROM's own personal data holds.
+//! - [`types`]: the species types, forms and catch rates the ROM's own personal data holds.
 //! - [`chart`]: type effectiveness, from souldew's type chart.
-//! - [`moves`]: a move's name, type, power and class, from the data souldew bundles.
+//! - [`moves`]: a move's name, type, power and class: the ROM's own table when a caller installs it,
+//!   the data souldew bundles (PokéAPI) as the fallback.
 //! - [`catch`]: the chance one ball catches a wild Pokémon.
 //! - [`caps`]: Boundless Black 2's level caps.
 

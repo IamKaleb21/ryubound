@@ -111,6 +111,9 @@ pub struct Mon {
     pub nature: Option<&'static str>,
     /// The four move numbers the party holds, in slot order.
     pub moves: Vec<u16>,
+    /// The mon's form number (PK5 +0x40 bits 3–7: 0 for none, 1 for a Galarian/Alolan form …), from the
+    /// port; [`types`](Mon::types) already follow it.
+    pub form: u8,
     /// The species' types from the ROM's personal data, in the game's order; empty when unknown.
     pub types: Vec<&'static str>,
 }
@@ -214,7 +217,7 @@ impl PartyTracker {
                 m.types = self
                     .types
                     .as_ref()
-                    .and_then(|types| types.types(m.species))
+                    .and_then(|types| types.types_form(m.species, m.form))
                     .map(<[&'static str]>::to_vec)
                     .unwrap_or_default();
                 m
@@ -283,6 +286,11 @@ const ABILITIES: &str = include_str!("../data/abilities.txt");
 /// The nature names of the games' numbering 0–24 (`data/natures.txt`).
 const NATURES: &str = include_str!("../data/natures.txt");
 
+/// The ROM's own ability names (`names::ability_names`), once a caller gave it them ([`install_ability`
+/// _names]): the game's text wins over the embedded table, which stays the fallback for a ROM whose
+/// ability bank cannot be found.
+static ROM_ABILITIES: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
+
 /// One of the generated `id|name` tables, by number.
 fn parse_table(table: &'static str) -> Vec<Option<&'static str>> {
     let mut rows: Vec<Option<&'static str>> = Vec::new();
@@ -306,14 +314,48 @@ fn parse_table(table: &'static str) -> Vec<Option<&'static str>> {
 
 /// An ability's name by the games' number (PK5's ability id, `summary.ability`), or `None` when the
 /// data does not name it – a hack's own past 298 has no name the app can show.
+///
+/// The ROM's own bank is asked first ([`install_ability_names`]): Boundless Black 2 renumbers its
+/// abilities, so the National Dex numbering's names would be another Pokémon's ("Normalize" for
+/// Bulbasaur's Overgrow). A ROM whose bank is not found falls back to the embedded table.
 #[must_use]
 pub fn ability_name(id: u16) -> Option<&'static str> {
+    if let Some(rom) = ROM_ABILITIES.get() {
+        // the ROM has spoken, a placeholder included: another numbering's name would be another
+        // ability's (its id 279 is not PokeAPI's 279)
+        return rom.get(usize::from(id)).copied().flatten();
+    }
     static TABLE: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
     TABLE
         .get_or_init(|| parse_table(ABILITIES))
         .get(usize::from(id))
         .copied()
         .flatten()
+}
+
+/// Give [`ability_name`] the ROM's own ability names: its text bank (`names::ability_names`), as long as
+/// the highest ability number its personal data uses. Called once, at startup, with the ROM in memory.
+///
+/// The names are leaked into `&'static str` for the same reason [`crate::moves::install`] leaks its own:
+/// a table read once lives as long as the process. Returns how many abilities the ROM names.
+pub fn install_ability_names(rom: &[u8]) -> Result<usize, String> {
+    let need = crate::types::ability_ids(rom)?
+        .last()
+        .map_or(0, |highest| usize::from(*highest) + 1);
+    let names = crate::names::ability_names(rom, need)?;
+    let table: Vec<Option<&'static str>> = names
+        .into_iter()
+        .enumerate()
+        .map(|(id, name)| {
+            (id > 0 && !name.is_empty() && !crate::names::is_placeholder(&name))
+                // SAFETY: the leaked strings live for the rest of the process, as `&'static str` says.
+                .then(|| Box::leak(name.into_boxed_str()) as &'static str)
+        })
+        .collect();
+    let count = table.iter().filter(|name| name.is_some()).count();
+    // (a second install keeps the first table: the ROM is read once per process)
+    let _ = ROM_ABILITIES.set(table);
+    Ok(count)
 }
 
 /// A nature's name by the games' number (0 Hardy … 24 Quirky), or `None` past the 25.
@@ -369,6 +411,10 @@ fn mon_from(v: &Value) -> Result<Mon, String> {
         ability,
         nature,
         moves,
+        form: v["form"]
+            .as_u64()
+            .and_then(|form| u8::try_from(form).ok())
+            .unwrap_or(0),
         types: Vec::new(),
     })
 }
@@ -599,6 +645,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the ROM named by RYU_ROM (installs its ability names for this process)"]
+    fn the_roms_own_ability_names_replace_the_embedded_table() {
+        assert_eq!(ability_name(65), Some("Overgrow"), "the embedded table before the ROM's");
+        let rom = std::fs::read(std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read"))
+            .expect("the ROM");
+        let count = install_ability_names(&rom).expect("the ROM's ability names");
+        // the bank holds 414 entries, 88 of them the hack's placeholder ("--"): no name to show
+        assert_eq!(count, 326, "the abilities Boundless names");
+        assert_eq!(ability_name(65), Some("Espesura"), "Overgrow as the hack names it");
+        assert_eq!(ability_name(34), Some("Clorofila"));
+        assert_eq!(
+            ability_name(173),
+            Some("Mandíbula Fuerte"),
+            "the hack's own id 173: Strong Jaw as the game writes it"
+        );
+        assert_eq!(ability_name(0), None, "no ability 0");
+        assert_eq!(ability_name(279), None, "a placeholder in the bank is no name");
+        assert_eq!(ability_name(5000), None, "past the bank");
+    }
+
+    #[test]
     fn party_json_has_the_page_fields() {
         let mon = Mon {
             key: "k".into(),
@@ -616,6 +683,7 @@ mod tests {
             ability: Some("Overgrow"),
             nature: Some("Modest"),
             moves: vec![33, 45],
+            form: 0,
             types: vec!["Grass", "Poison"],
         };
         assert_eq!(

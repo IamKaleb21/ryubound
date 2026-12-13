@@ -46,6 +46,9 @@ pub struct SpeciesTypes {
     keys: Vec<Option<&'static str>>,
     species: HashMap<u16, Vec<&'static str>>,
     rates: Option<HashMap<u16, u8>>,
+    /// The alternate forms whose types differ from their species', by National Dex number and form
+    /// (souldew's `namedForms`): a regional form is a Pokémon of another type.
+    forms: HashMap<u16, HashMap<u8, Vec<&'static str>>>,
     fairy: bool,
 }
 
@@ -103,22 +106,7 @@ impl SpeciesTypes {
             if id == 0 || species.contains_key(&id) {
                 continue;
             }
-            let mut named: Vec<&'static str> = Vec::with_capacity(2);
-            let mut known = true;
-            for type_id in [e[6], e[7]] {
-                match keys.get(usize::from(type_id)).copied().flatten() {
-                    Some(name) => {
-                        if name != "???" && !named.contains(&name) {
-                            named.push(name);
-                        }
-                    }
-                    None => {
-                        known = false;
-                        break;
-                    }
-                }
-            }
-            if known {
+            if let Some(named) = named_types(&keys, [e[6], e[7]]) {
                 species.insert(id, named);
             }
         }
@@ -143,10 +131,14 @@ impl SpeciesTypes {
             }
         }
         let rates = (seen > 0 && bad * 100 <= seen * 5).then_some(rates);
+        // The alternate forms' types (souldew's `personalForms` + `namedForms`): each species' entry
+        // names its first form's entry and how many forms it has; a form's types are its own entry's.
+        let forms = forms_by_national(parts, count, sp5, &keys);
         Ok(Self {
             keys,
             species,
             rates,
+            forms,
             fairy,
         })
     }
@@ -156,6 +148,30 @@ impl SpeciesTypes {
     #[must_use]
     pub fn types(&self, national: u16) -> Option<&[&'static str]> {
         self.species.get(&national).map(Vec::as_slice)
+    }
+
+    /// The types of one of a species' alternate forms (`form` is the form number the party holds, 1
+    /// for a Galarian or Alolan form …), or the species' own types when the game's data has no entry
+    /// for that form – never a guessed pair, and the species' types stand in for a form the ROM does
+    /// not type.
+    #[must_use]
+    pub fn types_form(&self, national: u16, form: u8) -> Option<&[&'static str]> {
+        if form > 0
+            && let Some(types) = self
+                .forms
+                .get(&national)
+                .and_then(|list| list.get(&form))
+        {
+            return Some(types);
+        }
+        self.types(national)
+    }
+
+    /// The forms of a species the game types differently from it (`{ form: types }`), for the tests and
+    /// the ROM check.
+    #[must_use]
+    pub fn forms(&self) -> &HashMap<u16, HashMap<u8, Vec<&'static str>>> {
+        &self.forms
     }
 
     /// The species' catch rate (1–255), or `None` when the table's rates did not look like ones.
@@ -193,6 +209,7 @@ impl SpeciesTypes {
 /// The National Dex number of the game's species `i`, or 0 (souldew's `national`: retail numbers keep
 /// their own, a hack's own are mapped by name, and a name no Pokémon has is `20000 + i`).
 fn national(sp5: &Value, i: usize) -> u32 {
+
     if i <= RETAIL_MAX {
         return i as u32;
     }
@@ -211,6 +228,96 @@ fn national(sp5: &Value, i: usize) -> u32 {
         return u32::from(FAKEMON) + i as u32;
     }
     0
+}
+
+/// The names of two type ids, in the game's order and without a repeat ("Grass", "Poison"); `None` when
+/// an id is one the game cannot name (a species that names it gets no types rather than a guess).
+fn named_types(keys: &[Option<&'static str>], ids: [u8; 2]) -> Option<Vec<&'static str>> {
+    let mut named: Vec<&'static str> = Vec::with_capacity(2);
+    for type_id in ids {
+        let name = keys.get(usize::from(type_id)).copied().flatten()?;
+        if name != "???" && !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    Some(named)
+}
+
+/// The alternate forms the game types differently from their species (souldew's `personalForms` and
+/// `namedForms`), by National Dex number and form number.
+///
+/// A species' personal entry names its first form's entry (`FormStatsIndex` at +0x1C) and how many
+/// forms it has (`FormeCount` at +0x20); form `k` is the entry `FormStatsIndex + k − 1` (PKHeX
+/// PersonalInfo5). A form whose types are the species' own is left out, and so is one whose type id the
+/// game cannot name: [`SpeciesTypes::types_form`] then answers with the species' types.
+fn forms_by_national(
+    parts: &[&[u8]],
+    count: usize,
+    sp5: &Value,
+    keys: &[Option<&'static str>],
+) -> HashMap<u16, HashMap<u8, Vec<&'static str>>> {
+    let mut forms: HashMap<u16, HashMap<u8, Vec<&'static str>>> = HashMap::new();
+    for i in 1..=count {
+        let Some(entry) = parts.get(i).filter(|e| e.len() > 0x20) else {
+            continue;
+        };
+        let first = usize::from(entry[0x1c]) | (usize::from(entry[0x1d]) << 8);
+        let number = usize::from(entry[0x20]);
+        // (a form index or count the table cannot hold is no form list: souldew's own guard)
+        if number < 2 || first <= count || first + number - 2 >= parts.len() {
+            continue;
+        }
+        let id = national(sp5, i);
+        let Ok(id) = u16::try_from(id) else {
+            continue;
+        };
+        if id == 0 || forms.contains_key(&id) {
+            continue;
+        }
+        let species_types = parts.get(i).and_then(|e| named_types(keys, [e[6], e[7]]));
+        let mut list: HashMap<u8, Vec<&'static str>> = HashMap::new();
+        for k in 1..number {
+            let Some(form) = parts.get(first + k - 1).filter(|e| e.len() > 8) else {
+                continue;
+            };
+            let Some(named) = named_types(keys, [form[6], form[7]]) else {
+                continue;
+            };
+            if species_types.as_ref() == Some(&named) {
+                continue;
+            }
+            let Ok(k) = u8::try_from(k) else {
+                continue;
+            };
+            list.insert(k, named);
+        }
+        if !list.is_empty() {
+            forms.insert(id, list);
+        }
+    }
+    forms
+}
+
+/// The ability numbers a Gen 5 ROM's personal data gives its species (PKHeX PersonalInfo5: ability 1 at
+/// +0x18, ability 2 at +0x1A), sorted and without repeats: how long the ROM's bank of ability names has
+/// to be to name every ability a Pokémon can have.
+pub fn ability_ids(rom: &[u8]) -> Result<Vec<u8>, String> {
+    let narc = names::nds_file(rom, PERSONAL_NARC)?
+        .ok_or_else(|| format!("no {PERSONAL_NARC} in the ROM"))?;
+    let parts = names::narc_files(narc)?;
+    let mut ids: Vec<u8> = Vec::new();
+    for entry in parts {
+        if entry.len() <= 0x1a {
+            continue;
+        }
+        for id in [entry[0x18], entry[0x1a]] {
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -328,6 +435,39 @@ mod tests {
     }
 
     #[test]
+    fn a_regional_form_gets_its_own_types_from_the_personal_data() {
+        // Species 1: Grass/Poison, with alternate forms of its own in the entries after the species'
+        // (FormStatsIndex, +0x1C; FormeCount, +0x20 – PKHeX PersonalInfo5). Species 2's form entry is
+        // too short to read and species 3's names a type id no game has: both keep the species' types.
+        let mut parts = archive(
+            700,
+            &[
+                (1, entry(11, 3, 45)),
+                (2, entry(10, 10, 45)),
+                (3, entry(6, 6, 45)),
+                (660, entry(9, 9, 45)),   // species 1's form 1: Fire
+                (661, entry(9, 9, 45)),   // species 1's form 2
+                (662, vec![0u8; 4]),      // species 2's form: no entry
+                (663, entry(20, 20, 45)), // species 3's form: a type id no game names
+            ],
+        );
+        for (at, first, count) in [(1, 660u16, 3u8), (2, 662, 2), (3, 663, 2)] {
+            parts[at][0x1c..0x1e].copy_from_slice(&first.to_le_bytes());
+            parts[at][0x20] = count;
+        }
+        let t = read(&parts, &Value::Null);
+        assert_eq!(t.types(1), Some(&["Grass", "Poison"][..]));
+        assert_eq!(t.types_form(1, 0), Some(&["Grass", "Poison"][..]), "form 0 is the species");
+        assert_eq!(t.types_form(1, 1), Some(&["Fire"][..]), "the form's own entry");
+        assert_eq!(t.types_form(1, 2), Some(&["Fire"][..]));
+        assert_eq!(t.types_form(1, 3), Some(&["Grass", "Poison"][..]), "no such form");
+        assert_eq!(t.types_form(2, 1), Some(&["Water"][..]), "an unreadable form entry");
+        assert_eq!(t.types_form(3, 1), Some(&["Bug"][..]), "a form naming no type the game has");
+        assert_eq!(t.forms().len(), 1, "only species 1 has a form of its own");
+        assert_eq!(t.types_form(99, 1), None, "a species the data does not type");
+    }
+
+    #[test]
     fn a_short_archive_is_an_error_not_a_smaller_table() {
         let parts = archive(100, &[(1, entry(11, 3, 45))]);
         let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
@@ -425,6 +565,69 @@ mod tests {
             t.has_fairy(),
             differ.len()
         );
+        assert!(differ.is_empty(), "{} differences:\n{}", differ.len(), differ.join("\n"));
+    }
+
+    /// The forms against souldew's: `RYU_S4_ORACLE` names the JSON `s4-oracle.mjs` wrote (its `forms` are
+    /// `romTypes`' `namedForms`, its `species` the same reader's types). Every form the game types
+    /// differently from its species, both ways, and the species types the forms are keyed by.
+    #[test]
+    #[ignore = "reads RYU_ROM and the souldew oracle in RYU_S4_ORACLE"]
+    fn boundless_forms_and_species_types_match_souldew() {
+        let (rom, sp5) = rom_and_species();
+        let path = std::env::var("RYU_S4_ORACLE").expect("RYU_S4_ORACLE: the JSON souldew's romTypes wrote");
+        let oracle: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the oracle")).expect("JSON");
+        let t = SpeciesTypes::from_rom(&rom, &sp5).expect("the personal data");
+        let lower = |list: &[&str]| list.iter().map(|k| k.to_ascii_lowercase()).collect::<Vec<_>>();
+
+        let mut forms = 0usize;
+        let mut differ: Vec<String> = Vec::new();
+        for (key, by_form) in oracle["forms"].as_object().expect("forms") {
+            let Ok(id) = key.parse::<u16>() else { continue };
+            for (form, want) in by_form.as_object().expect("a form map") {
+                let Ok(form) = form.parse::<u8>() else { continue };
+                let want = want
+                    .as_array()
+                    .expect("types")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>();
+                let got = lower(t.types_form(id, form).unwrap_or_default());
+                forms += 1;
+                if got != want {
+                    differ.push(format!("form {id}/{form}: ryu {got:?}, souldew {want:?}"));
+                }
+            }
+        }
+        // the other way: a form ryu has and souldew does not
+        for (id, by_form) in t.forms() {
+            for form in by_form.keys() {
+                if oracle["forms"].get(id.to_string()).and_then(|f| f.get(form.to_string())).is_none() {
+                    differ.push(format!("form {id}/{form}: ryu has it, souldew does not"));
+                }
+            }
+        }
+        // and the species' own types the forms are keyed by
+        let mut species = 0usize;
+        for (key, want) in oracle["species"].as_object().expect("species") {
+            let Ok(id) = key.parse::<u16>() else { continue };
+            let want = want
+                .as_array()
+                .expect("types")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>();
+            let got = lower(t.types(id).unwrap_or_default());
+            species += 1;
+            if got != want {
+                differ.push(format!("species {id}: ryu {got:?}, souldew {want:?}"));
+            }
+        }
+        assert!(forms > 0 && species > 0);
+        println!("compared {forms} forms of {species} species: {} differences", differ.len());
         assert!(differ.is_empty(), "{} differences:\n{}", differ.len(), differ.join("\n"));
     }
 }

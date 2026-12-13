@@ -66,6 +66,10 @@ impl Reporter {
             }
         };
         let names = species::by_species(table.as_ref().unwrap_or(&serde_json::Value::Null), &names);
+        // The ROM's own move table and ability names: the game's text and move data, so a rebalanced
+        // hack reads as the game shows it (its own move powers, its own renumbered abilities). Read
+        // memory-mapped, once; the embedded PokéAPI tables stay the fallback when a bank isn't found.
+        install_rom_tables(rom);
         // The species types and catch rates the foes need, out of the ROM's own personal data.
         let types = table
             .as_ref()
@@ -285,6 +289,32 @@ fn battle_flag(rom: &Path) -> Option<ryu_core::battle::BattleFlag> {
     flag
 }
 
+/// The ROM's own move table and ability names, given to the core once (both are process-wide: the
+/// tables are read from the ROM and kept, the game's text over the embedded PokéAPI data).
+///
+/// The ROM is memory-mapped like the battle flag: only the archives are read, not the whole cartridge.
+fn install_rom_tables(rom: &Path) {
+    let Ok(file) = std::fs::File::open(rom) else {
+        eprintln!("moves: cannot open {}; the embedded table only", rom.display());
+        return;
+    };
+    // SAFETY: the mapping is read-only and dropped before this function returns; ryu never writes the
+    // ROM, and a file changed by another program meanwhile can only make a read fail, which both
+    // installers report as an error.
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        eprintln!("moves: cannot map {}; the embedded table only", rom.display());
+        return;
+    };
+    match ryu_core::moves::install(&map) {
+        Ok(count) => eprintln!("moves: {count} moves from the ROM"),
+        Err(err) => eprintln!("moves: cannot read the ROM's moves ({err}); the embedded table"),
+    }
+    match ryu_core::party::install_ability_names(&map) {
+        Ok(count) => eprintln!("abilities: {count} names from the ROM"),
+        Err(err) => eprintln!("abilities: cannot read the ROM's names ({err}); the embedded table"),
+    }
+}
+
 /// The ROM's species types and catch rates (the personal data in `a/0/1/6`). Memory-mapped like
 /// the battle flag: only the archive is read, not the whole cartridge.
 fn species_types(rom: &Path, sp5: &Value) -> Result<ryu_core::types::SpeciesTypes, String> {
@@ -326,7 +356,7 @@ fn fight_json(
         .iter()
         .map(|foe| {
             let foe_types = types
-                .and_then(|types| types.types(foe.species))
+                .and_then(|types| types.types_form(foe.species, foe.form))
                 .map_or(Value::Null, |list| Value::from(list.to_vec()));
             json!({
                 "species": foe.species,
@@ -645,8 +675,52 @@ mod tests {
             hp,
             max_hp,
             status: status.map(str::to_string),
+            form: 0,
             moves: moves.to_vec(),
         }
+    }
+
+    /// A ROM's `a/0/1/6` stand-in with one species' form entry (`FormStatsIndex` at +0x1C, count at
+    /// +0x20): species 1's own types, and its form 1 (a regional form) in entry 651.
+    fn rom_types_with_form() -> ryu_core::types::SpeciesTypes {
+        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); 700];
+        let mut own = vec![0u8; 0x4c];
+        own[6] = 0; // Normal
+        own[7] = 0;
+        own[8] = 255;
+        own[0x1c..0x1e].copy_from_slice(&651u16.to_le_bytes());
+        own[0x20] = 2;
+        parts[1] = own;
+        let mut form = vec![0u8; 0x4c];
+        form[6] = 10; // Water: the regional form's own type
+        form[7] = 10;
+        parts[651] = form;
+        let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        ryu_core::types::SpeciesTypes::from_parts(&slices, &Value::Null).expect("types")
+    }
+
+    #[test]
+    fn a_foes_regional_form_gets_its_forms_types() {
+        let mut foe = foe(1, 5, 20, 20, None, &[33]);
+        foe.form = 1;
+        let fight = Fight {
+            kind: Kind::Wild,
+            active: vec![0],
+            ours: vec![],
+            foes: vec![foe],
+        };
+        let types = rom_types_with_form();
+        let out = fight_json(Some(&fight), Some(&types), &names(&[(1, "FLETCHLING")]));
+        assert_eq!(
+            out["foes"][0]["types"],
+            json!(["Water"]),
+            "form 1's own types, not the species'"
+        );
+        let mut plain = self::foe(1, 5, 20, 20, None, &[33]);
+        plain.form = 0;
+        let fight = Fight { kind: Kind::Wild, active: vec![0], ours: vec![], foes: vec![plain] };
+        let out = fight_json(Some(&fight), Some(&types), &names(&[]));
+        assert_eq!(out["foes"][0]["types"], json!(["Normal"]), "form 0 is the species");
     }
 
     #[test]

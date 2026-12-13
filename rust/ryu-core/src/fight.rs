@@ -11,11 +11,20 @@
 //! - `types` is `null`: the Gen 5 battle struct holds no type ids, and species types come from the
 //!   ROM's personal data (T1's `types.rs`). Never guessed from the species here.
 //! - catch chance (`catch`) is T1's `catch.rs`;
-//! - doubles: souldew's Gen 5 path reads one foe and one active slot per side (no `foes`/`actives`),
-//!   so a double battle reads as its lead pair. Double battles are an open issue for S7.
+//! - doubles: souldew's Gen 5 path reads **one** foe and one active slot per side. Its `foes` and
+//!   `actives` lists are the Gen 4 (HeartGold/SoulSilver) shape, built by `structBattle` from the four
+//!   `BattleMon` structs of that engine; its Gen 5 reader (`battleDS`) sets only `enemy`, `active` and
+//!   `party` (parse.mjs:2415-2422), because a Gen 5 battle struct is told by the PID its pointer leads
+//!   to, not by a fixed battler slot, and the two pointer arrays that would name battler 2 need *every*
+//!   team member's struct (usually only the one that is out has one). So a double battle reads as its
+//!   lead pair, with both foes' and both actives' HP known but not which of them is second. The
+//!   contract's `active` is a list for the day that changes; [`Fight::from_battle`] already takes an
+//!   `actives` list if the port ever emits one.
 //!
 //! The species table is the hack's (`names::species_table`, souldew's `sp5`) so a Boundless number
 //! maps to its National Dex id the same way the party reader does it.
+
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
@@ -52,6 +61,9 @@ pub struct Foe {
     pub max_hp: u16,
     /// `"PSN"`, `"TOX"`, `"PAR"`, `"SLP"`, `"BRN"`, `"FRZ"` or `None`.
     pub status: Option<String>,
+    /// The form the copy holds (0 for a species' own, 1 for a regional form …): the foe's types follow
+    /// it (`types::SpeciesTypes::types_form`). Not part of contract v2's `foes[]`.
+    pub form: u8,
     /// Move ids, in the copy's order (T1's moves table names them).
     pub moves: Vec<u16>,
 }
@@ -113,14 +125,27 @@ impl Fight {
         if foes.is_empty() {
             return None;
         }
-        let active = v["active"]["index"]
-            .as_u64()
-            .map(|i| vec![i as usize])
-            .unwrap_or_default();
-        let ours = match &v["active"] {
-            Value::Array(list) => list.iter().filter_map(Active::from_battle).collect(),
-            single => Active::from_battle(single).into_iter().collect(),
+        // Who is out: souldew's `actives` is the list of the player's battlers in a double battle (Gen 4
+        // shape), `active` the single one Gen 3–5 emit. Both are read, so a port that learns doubles
+        // needs no change here.
+        let outs: Vec<Active> = if let Some(list) = v["actives"].as_array().filter(|l| !l.is_empty()) {
+            list.iter().filter_map(Active::from_battle).collect()
+        } else {
+            match &v["active"] {
+                Value::Array(list) => list.iter().filter_map(Active::from_battle).collect(),
+                single => Active::from_battle(single).into_iter().collect(),
+            }
         };
+        let mut active: Vec<usize> = outs.iter().map(|out| out.slot).collect();
+        active.dedup();
+        let mut ours = outs;
+        if active.is_empty()
+            && let Some(index) = v["active"]["index"].as_u64()
+        {
+            // (an index without the HP: the game did not read the struct it belongs to)
+            active = vec![index as usize];
+            ours = vec![Active::from_battle(&v["active"])].into_iter().flatten().collect();
+        }
         Some(Self {
             kind,
             active,
@@ -172,6 +197,10 @@ impl Foe {
             hp: u16_field(v, "hp")?,
             max_hp: u16_field(v, "maxHp")?,
             status: v["status"].as_i64().and_then(status_label).map(str::to_string),
+            form: v["form"]
+                .as_u64()
+                .and_then(|form| u8::try_from(form).ok())
+                .unwrap_or(0),
             moves: v["moves"]
                 .as_array()
                 .map(|l| {
@@ -217,6 +246,10 @@ fn u8_field(v: &Value, name: &str) -> Option<u8> {
 pub struct FightReader {
     /// `{ "sp5": ... }`, the hack's species table for `party5-rs` (`None` for retail numbers).
     tables: Option<Value>,
+    /// The National Dex number → the number this game gives it (a hack numbers its own Pokémon its own
+    /// way): the battle structs hold the *game's* number, the party and the battle's copies the National
+    /// one, so the struct search has to be asked in the game's numbering (`game_numbers`).
+    game_numbers: HashMap<u16, u16>,
     /// `state.seenCopies`: `[address, copyKey]` pairs.
     seen: Value,
     /// `state.staleCopies`: copy keys left over from an earlier battle.
@@ -237,8 +270,10 @@ impl FightReader {
     /// `species` is a hack's species table (souldew's `sp5`: game number → National Dex). Without
     /// one, only retail numbers read, exactly as the party reader treats it.
     pub fn new(species: Option<Value>) -> Self {
+        let game_numbers = species.as_ref().map_or_else(HashMap::new, national_to_game);
         Self {
             tables: species.map(|sp5| json!({ "sp5": sp5 })),
+            game_numbers,
             seen: json!([]),
             stale: json!([]),
             structs: json!({ "byPid": [] }),
@@ -276,9 +311,14 @@ impl FightReader {
         let mine = enemy["mine"]["mons"].as_array().cloned();
         let copies = enemy["copies"].as_array().cloned()?;
 
-        // gen5Structs reads both sides' mons: the battle copy's order does not matter, the PID does.
-        let mut mons = foe.clone();
-        mons.extend(party.iter().cloned());
+        // gen5Structs reads both sides' mons: the battle copy's order does not matter, the PID does. The
+        // species it compares against is the *game's* number, which is what the struct holds – for a
+        // hack's own Pokémon that is not the National Dex number the party and the copies carry
+        // (`game_numbers`). Passed as the National one, souldew's search finds no struct for those Pokémon
+        // and their HP stays at the value their battle copy froze (a wild Fletchling read 16/16 after it
+        // fainted, measured: fight-B on Route 19).
+        let mut mons = struct_scan_mons(&foe, &self.game_numbers);
+        mons.extend(struct_scan_mons(&party, &self.game_numbers));
         let structs = battle_g5_rs::port::battle5_structs(
             heap.clone(),
             HEAP_START as f64,
@@ -309,6 +349,11 @@ impl FightReader {
     /// A battle ended: remember what every copy in RAM holds now, so a freed block of this battle
     /// cannot pass for the next one's opponent or for a fresh copy of the player's (souldew's
     /// `retireCopies`). A caller that sees no battle calls this, then keeps using the reader.
+    ///
+    /// The player's copies are retired with the rest, as souldew does it: a leftover of this battle that
+    /// still holds the team must not pass for the next battle's live copy (its old HP would hide a hit).
+    /// Measured: ending a battle and starting the next one in the same session does not lose the copy
+    /// either way (the heap hands out a fresh block), so the two behaviours cannot be told apart live.
     pub fn retire(&mut self, ram: &[u8]) {
         let mut stale: Vec<String> = self
             .stale
@@ -345,6 +390,10 @@ impl FightReader {
     }
 
     /// Every party core in main RAM, decoded (souldew `scanPartyCore` + `readPartyCore`).
+    ///
+    /// The whole 4 MB are scanned, as souldew's own scan does: a copy missed here leaves the reader
+    /// without the player's side – no active slot, no battle structs, an opponent at the HP its frozen
+    /// copy holds.
     fn copies(&self, ram: &[u8]) -> Option<Vec<Value>> {
         let mut out: Vec<Value> = Vec::new();
         let mut o = 0usize;
@@ -380,8 +429,7 @@ fn party_json(party: &[Mon]) -> Vec<Value> {
     party
         .iter()
         .filter_map(|m| {
-            let pid = m.key.split('-').next()?;
-            let pid = u64::from_str_radix(pid, 16).ok()?;
+            let pid = pid_of(m)?;
             Some(json!({
                 "key": m.key,
                 "pid": pid,
@@ -395,6 +443,51 @@ fn party_json(party: &[Mon]) -> Vec<Value> {
                 "moves": [],
                 "gender": Value::Null,
             }))
+        })
+        .collect()
+}
+
+/// The PID of a party member, out of its key (`<pid hex>-<tid>-<sid>` from `party5-rs`): the battle
+/// reader tells a mon by it.
+fn pid_of(m: &Mon) -> Option<u64> {
+    u64::from_str_radix(m.key.split('-').next()?, 16).ok()
+}
+
+/// The hack's species table (souldew's `sp5`: `map[game number] = National Dex`, 0 for a slot with no
+/// Pokémon) as National Dex → the game's own number, for the battle struct search.
+///
+/// Retail numbers keep themselves (a hack keeps 1–649 at their own numbers); the first game number that
+/// names a National one wins, and a number the table maps nowhere is left out (no struct to look for).
+fn national_to_game(sp5: &Value) -> HashMap<u16, u16> {
+    let mut out: HashMap<u16, u16> = HashMap::new();
+    for (game, national) in sp5["map"].as_array().into_iter().flatten().enumerate() {
+        let (Ok(game), Some(national)) = (u16::try_from(game), national.as_u64()) else {
+            continue;
+        };
+        let Ok(national) = u16::try_from(national) else {
+            continue;
+        };
+        if game > 0 && national > 0 {
+            out.entry(national).or_insert(game);
+        }
+    }
+    out
+}
+
+/// A mon as the battle struct search needs it: the same PID and level, with the *game's* species number
+/// in `species` (the struct holds that one). A mon whose number the table does not name keeps its own.
+fn struct_scan_mons(mons: &[Value], game_numbers: &HashMap<u16, u16>) -> Vec<Value> {
+    mons.iter()
+        .map(|mon| {
+            let mut mon = mon.clone();
+            if let Some(species) = mon["species"]
+                .as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+            {
+                let game = game_numbers.get(&species).copied().unwrap_or(species);
+                mon["species"] = json!(game);
+            }
+            mon
         })
         .collect()
 }
@@ -430,6 +523,67 @@ mod tests {
 
     fn ram_of(len: usize) -> Vec<u8> {
         vec![0u8; len]
+    }
+
+    #[test]
+    fn the_struct_search_asks_in_the_games_own_numbering() {
+        // The hack numbers Fletchling 713 (National 661) and keeps 1–649 at their own numbers: the
+        // battle struct holds 713, the party and the battle's copies hold 661.
+        let mut map = vec![json!(0); 1086];
+        for (game, national) in [(1u16, 1u16), (713, 661), (887, 824)] {
+            map[usize::from(game)] = json!(national);
+        }
+        let numbers = national_to_game(&json!({ "map": map, "max": 1085 }));
+        assert_eq!(numbers.get(&661), Some(&713));
+        assert_eq!(numbers.get(&824), Some(&887));
+        assert_eq!(numbers.get(&1), Some(&1), "a retail number is its own");
+        assert!(!numbers.contains_key(&0), "0 is no Pokémon");
+
+        let mons = vec![
+            json!({ "pid": 0xea55_de60u64, "species": 661, "level": 3, "hp": 16, "maxHp": 16 }),
+            json!({ "pid": 1, "species": 1, "level": 12 }),
+            json!({ "pid": 2, "species": 9999 }),
+        ];
+        let scan = struct_scan_mons(&mons, &numbers);
+        assert_eq!(scan[0]["species"], json!(713), "the game's number, as the struct has it");
+        assert_eq!(scan[0]["pid"], json!(0xea55_de60u64), "the PID is the one that counts");
+        assert_eq!(scan[1]["species"], json!(1));
+        assert_eq!(scan[2]["species"], json!(9999), "a number the table does not name keeps its own");
+    }
+
+    #[test]
+    fn a_foes_form_comes_with_it_and_stays_out_of_the_contract() {
+        let v = json!({
+            "kind": "wild",
+            "enemy": { "species": 264, "level": 5, "hp": 20, "maxHp": 20, "form": 1, "moves": [] },
+            "active": { "index": 0, "hp": 20, "maxHp": 20, "status": 0 },
+        });
+        let fight = Fight::from_battle(&v).expect("a battle");
+        assert_eq!(fight.foes[0].form, 1, "the copy's form: a Galarian form here");
+        assert_eq!(fight.to_json()["foes"][0].get("form"), None, "contract v2 has no form");
+        let plain = json!({
+            "kind": "wild",
+            "enemy": { "species": 263, "level": 5, "hp": 20, "maxHp": 20, "moves": [] },
+            "active": Value::Null,
+        });
+        assert_eq!(Fight::from_battle(&plain).expect("a battle").foes[0].form, 0);
+    }
+
+    #[test]
+    fn both_actives_of_a_double_battle_are_read_when_the_reader_lists_them() {
+        // souldew's Gen 4 shape: `actives` lists both of the player's battlers beside the first `active`.
+        let v = json!({
+            "kind": "trainer",
+            "enemy": { "species": 504, "level": 8, "hp": 12, "maxHp": 30, "moves": [] },
+            "active": { "index": 0, "hp": 22, "maxHp": 40, "status": 0 },
+            "actives": [
+                { "index": 0, "hp": 22, "maxHp": 40, "status": 0 },
+                { "index": 2, "hp": 31, "maxHp": 31, "status": 0 },
+            ],
+        });
+        let fight = Fight::from_battle(&v).expect("a battle");
+        assert_eq!(fight.active, vec![0, 2], "both slots that are out");
+        assert_eq!(fight.ours.len(), 2);
     }
 
     #[test]
@@ -554,6 +708,34 @@ mod tests {
     }
 
     // ------------------------------------------------ a real dump
+
+    /// A hack's own Pokémon on the battle screen: the bB2 dump recorded on Route 19 (fight-B's wild
+    /// Fletchling, species 713 in the game's numbering / 661 in the National Dex, after it fainted).
+    /// The battle struct search must be asked in the game's numbering: asked in the National one it
+    /// found no struct for it and the panel kept the 16/16 its frozen copy held (measured at 36da3bb,
+    /// and souldew's own reader does the same on the same dump).
+    ///
+    /// ```text
+    /// RYU_RAM_DUMP=<the recorded dump> RYU_ROM="$HOME/Downloads/pokimon/Boundless Black 2.nds" \
+    ///   cargo test fight_b_ -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs the recorded RAM dump in RYU_RAM_DUMP and the ROM in RYU_ROM (see the doc comment)"]
+    fn fight_b_foe_of_a_hack_species_follows_its_hp() {
+        let dump = std::env::var("RYU_RAM_DUMP").expect("RYU_RAM_DUMP: a frontend dump");
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read");
+        let ram = std::fs::read(&dump).expect("dump");
+        let sp5 = crate::names::species_table(std::path::Path::new(&rom)).expect("species table");
+        let reader = FightReader::new(Some(sp5.clone()));
+        let party = save_party(&reader, &ram).expect("the dump shows no save party");
+        let fight = FightReader::new(Some(sp5))
+            .update(&ram, &party)
+            .expect("no battle read");
+        let foe = &fight.foes[0];
+        eprintln!("foe {} Lv{} {}/{}", foe.species, foe.level, foe.hp, foe.max_hp);
+        assert_eq!(foe.species, 661, "the wild Fletchling, by its National Dex number");
+        assert_eq!((foe.hp, foe.max_hp), (0, 16), "fainted on the screen: its struct says 0");
+    }
 
     /// The live check over a frontend dump (never committed):
     ///

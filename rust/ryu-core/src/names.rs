@@ -526,6 +526,87 @@ fn item_names_of(archive: &[u8]) -> Result<Option<Vec<String>>, String> {
     Ok(None)
 }
 
+/// The longest entry a bank of names holds: a description bank has sentences, which run past it (the
+/// games' longest move name is 15 characters, the longest ability name 16).
+const MAX_NAME_LEN: usize = 24;
+/// The retail Gen 5 games name 164 abilities; their bank has a placeholder entry before them.
+const MIN_ABILITY_BANK: usize = 165;
+
+/// Every bank of the text archive that reads as a numbered list of names: a placeholder in slot 0 and
+/// no entry longer than a name. The archive holds the games' whole text, descriptions included, so the
+/// banks that are lists of names are the ones that *stay* short.
+fn name_banks(rom: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    let archive = nds_file(rom, SPECIES_NARC)?.ok_or_else(|| format!("no {SPECIES_NARC} in the ROM"))?;
+    Ok(narc_files(archive)?
+        .into_iter()
+        .map(decode_gen5_text)
+        .filter(|bank| is_name_bank(bank))
+        .collect())
+}
+
+/// Is this bank a numbered list of names? Slot 0 is the placeholder the games leave there ("-----",
+/// "---", "-") and every entry is short – a bank of sentences is no list of names.
+fn is_name_bank(bank: &[String]) -> bool {
+    bank.first().is_some_and(|name| is_placeholder(name))
+        && bank
+            .iter()
+            .all(|name| !name.is_empty() && name.len() <= MAX_NAME_LEN)
+}
+
+/// A placeholder entry: nothing but dashes (`"-----"`, `"---"`, `"-"`, the games' "no name here").
+pub(crate) fn is_placeholder(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c == '-')
+}
+
+/// The bank a numbered list needs, out of the archive's name banks: the *smallest* bank that covers
+/// `need` numbers and is not one of `skip`.
+///
+/// A game's own list has one entry per number it names, so the bank that fits them most tightly is that
+/// list: the species names (650+ entries) and the moves (920 here) are longer than a retail game's 165
+/// abilities, and a hack's own bank is longer than the numbers its personal data uses.
+fn pick_name_bank<'a>(
+    banks: &'a [Vec<String>],
+    need: usize,
+    skip: &[&Vec<String>],
+) -> Option<&'a Vec<String>> {
+    banks
+        .iter()
+        .filter(|bank| bank.len() >= need)
+        .filter(|bank| !skip.iter().any(|listed| same_names(bank, listed)))
+        .min_by_key(|bank| bank.len())
+}
+
+/// Are these two banks the same list of names (a copy of one list in another table, another language's
+/// copy aside)? The comparison folds case and spacing, as [`name_key`] does.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| name_key(x) == name_key(y))
+}
+
+/// The ROM's own move names, index = move number (`a/0/0/2`: Boundless' bank has 920 entries, the
+/// retail games' 560), picked by the number of moves its move data names ([`crate::moves`]).
+pub fn move_names(rom: &[u8], need: usize) -> Result<Vec<String>, String> {
+    let banks = name_banks(rom)?;
+    pick_name_bank(&banks, need.max(1), &[])
+        .cloned()
+        .ok_or_else(|| format!("no bank of {need} move names in {SPECIES_NARC}"))
+}
+
+/// The ROM's own ability names, index = the game's ability number (`a/0/0/2`: Boundless' bank has
+/// 414 entries, the retail games' 165). `need` is one past the highest ability number the ROM's
+/// personal data uses: the bank has to cover every ability a Pokémon can have.
+///
+/// The species names and the move names are lists of names too – and longer than a retail game's
+/// abilities – so the banks that repeat them are left out (a hack that renumbered its Pokémon *most* of
+/// the way is the one a bank of names is still a guess for: fail closed, no names).
+pub fn ability_names(rom: &[u8], need: usize) -> Result<Vec<String>, String> {
+    let banks = name_banks(rom)?;
+    let species = banks.iter().find(|bank| is_species_bank(bank));
+    let skip: Vec<&Vec<String>> = species.into_iter().collect();
+    pick_name_bank(&banks, MIN_ABILITY_BANK.max(need), &skip)
+        .cloned()
+        .ok_or_else(|| format!("no bank of ability names in {SPECIES_NARC}"))
+}
+
 /// The National Dex name keys the table looks a hack's names up in.
 struct Dex {
     /// Every language's name key → its National Dex number (English first, first one wins).
@@ -3559,6 +3640,109 @@ const DEX_KEYS: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bank_of_names_is_a_short_list_behind_a_placeholder() {
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(is_name_bank(&names(&["-----", "Destructor", "Golpe Karate"])));
+        assert!(
+            !is_name_bank(&names(&["-----", "Destructor", ""])),
+            "an empty entry is no name"
+        );
+        assert!(
+            !is_name_bank(&names(&[
+                "-----",
+                "La Poké Ball definitiva. Atrapa cualquier Pokémon salvaje y no falla nunca."
+            ])),
+            "a bank of sentences is a description, not a list of names"
+        );
+        assert!(
+            !is_name_bank(&names(&["Bulbasaur", "Ivysaur"])),
+            "no placeholder in slot 0"
+        );
+        assert!(!is_name_bank(&[]), "nothing at all");
+    }
+
+    #[test]
+    fn the_smallest_bank_that_covers_the_numbers_is_the_list() {
+        let bank = |len: usize| (0..len).map(|i| format!("name {i}")).collect::<Vec<_>>();
+        let species = bank(1086);
+        let abilities = bank(414);
+        let moves = bank(920);
+        let banks = vec![species.clone(), moves.clone(), abilities.clone()];
+        let picked = pick_name_bank(&banks, 256, &[&species]).expect("a bank");
+        assert_eq!(picked, &abilities, "the smallest list covering 256 numbers");
+        // a retail game: 165 abilities, 560 moves, 650 species
+        let retail = vec![bank(650), bank(560), bank(165)];
+        assert_eq!(
+            pick_name_bank(&retail, MIN_ABILITY_BANK, &[&retail[0]]).map(Vec::len),
+            Some(165)
+        );
+        // nothing long enough
+        assert_eq!(pick_name_bank(&[bank(100)], 165, &[]), None);
+        // the species list is left out, even when it is the only one long enough
+        assert_eq!(pick_name_bank(std::slice::from_ref(&species), 165, &[&species]), None);
+    }
+
+    #[test]
+    fn a_copy_of_a_list_is_told_by_its_names_not_its_entries() {
+        let a = vec!["-----".to_string(), "Destructor".to_string()];
+        let b = vec!["-----".to_string(), "DESTRUCTOR".to_string()];
+        assert!(same_names(&a, &b), "the same list, other capitals");
+        assert!(!same_names(&a, &a[..1]), "a different length is a different list");
+    }
+
+    #[test]
+    #[ignore = "reads the ROM named by RYU_ROM"]
+    fn the_roms_own_ability_and_move_name_banks() {
+        let rom = std::fs::read(std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read"))
+            .expect("the ROM");
+        // Boundless Black 2's move data names 920 moves (`a/0/2/1`), its personal data abilities up
+        // to 255: the banks the game's own text has for them.
+        let moves = move_names(&rom, 920).expect("the move names");
+        assert_eq!(moves.len(), 920);
+        assert_eq!(moves[1], "Destructor", "Pound");
+        assert_eq!(moves[22], "Látigo Cepa", "Vine Whip");
+        assert_eq!(moves[33], "Placaje", "Tackle");
+        assert_eq!(moves[800], "Rayo Meteórico", "a move of the hack's own");
+        let abilities = ability_names(&rom, 256).expect("the ability names");
+        assert_eq!(abilities.len(), 414);
+        assert_eq!(abilities[1], "Hedor", "Stench");
+        assert_eq!(abilities[65], "Espesura", "Overgrow");
+        assert_eq!(abilities[34], "Clorofila", "Chlorophyll");
+        assert_eq!(
+            abilities[173], "Mandíbula Fuerte",
+            "Strong Jaw, the name the hack gives its id"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads RYU_ROM and the souldew oracle in RYU_S4_ORACLE"]
+    fn boundless_abilities_match_the_roms_bank() {
+        let rom = std::fs::read(std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read"))
+            .expect("the ROM");
+        let path =
+            std::env::var("RYU_S4_ORACLE").expect("RYU_S4_ORACLE: the JSON s4-oracle.mjs wrote");
+        let oracle: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the oracle")).expect("JSON");
+        let want: Vec<String> = oracle["abilities"]
+            .as_array()
+            .expect("abilities")
+            .iter()
+            .map(|n| n.as_str().unwrap_or_default().to_string())
+            .collect();
+        let got = ability_names(&rom, 256).expect("the ability names");
+        assert_eq!(got.len(), want.len(), "the whole bank, in the game's order");
+        let differ: Vec<String> = got
+            .iter()
+            .zip(&want)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(id, (a, b))| format!("ability {id}: ryu {a:?}, souldew {b:?}"))
+            .collect();
+        println!("compared {} ability names: {} differences", got.len(), differ.len());
+        assert!(differ.is_empty(), "{} differences:\n{}", differ.len(), differ.join("\n"));
+    }
 
     // ---------------------------------------------------------------- fixtures
 
