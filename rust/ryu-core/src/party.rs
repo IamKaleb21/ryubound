@@ -128,6 +128,20 @@ pub fn core_window(ram: &[u8], ptr: u32, slots_offset: u32) -> Option<&[u8]> {
     ram.get(start..start.checked_add(CORE_LEN)?)
 }
 
+/// The ROM's ability-bank size (`names::ability_names`), once [`install_ability_names`] read it:
+/// the hack ability cap [`PartyTracker::new`] hands the party port (its highest ability id).
+static ROM_ABILITY_BANK_SIZE: OnceLock<usize> = OnceLock::new();
+
+/// The party port's tables for a hack's `sp5`: the ability cap is the ROM bank's highest id
+/// (`size - 1`), omitted when no ROM bank was read (the port's 298 default, souldew's cap).
+fn party_tables(sp5: Value, ability_bank: Option<usize>) -> Value {
+    let mut tables = json!({ "sp5": sp5 });
+    if let Some(max) = ability_bank.and_then(|size| size.checked_sub(1)) {
+        tables["maxAbility"] = json!(max);
+    }
+    tables
+}
+
 /// Keeps what must survive between reads: the clone memory, the faint confirmation state and the dead.
 #[derive(Debug)]
 pub struct PartyTracker {
@@ -154,7 +168,9 @@ impl PartyTracker {
     /// one only retail numbers (1..=649) read as Pokémon, so a hack's team would read as no team.
     pub fn new(species: Option<Value>) -> Self {
         Self {
-            tables: species.map(|sp5| json!({ "sp5": items_by_number(sp5) })),
+            tables: species.map(|sp5| {
+                party_tables(sp5, ROM_ABILITY_BANK_SIZE.get().copied())
+            }),
             types: None,
             clones: json!({ "clones": {}, "clonesPending": {} }),
             settled: json!({ "stats": null, "pending": null }),
@@ -232,22 +248,6 @@ impl PartyTracker {
     }
 }
 
-/// `names::species_table` lists item names (souldew's shape, `items[n]`); the party port looks them
-/// up as an object keyed by number (`items["n"]`), which is the same lookup in JS. Turn the list
-/// into that object so held items get their names.
-fn items_by_number(mut sp5: Value) -> Value {
-    if let Some(list) = sp5["items"].as_array() {
-        let by_number: serde_json::Map<String, Value> = list
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| name.as_str().is_some_and(|n| !n.is_empty()))
-            .map(|(n, name)| (n.to_string(), name.clone()))
-            .collect();
-        sp5["items"] = Value::Object(by_number);
-    }
-    sp5
-}
-
 /// The JSON the relay forwards for one team (`party[]` as the page reads it, contract v2). A field
 /// the game did not give is `null`; the moves are `{ name, type, power, category }` from
 /// [`crate::moves`], four nulls for a number the data does not hold.
@@ -313,7 +313,7 @@ fn parse_table(table: &'static str) -> Vec<Option<&'static str>> {
 }
 
 /// An ability's name by the games' number (PK5's ability id, `summary.ability`), or `None` when the
-/// data does not name it – a hack's own past 298 has no name the app can show.
+/// data does not name it – a hack's own past its bank has no name the app can show.
 ///
 /// The ROM's own bank is asked first ([`install_ability_names`]): Boundless Black 2 renumbers its
 /// abilities, so the National Dex numbering's names would be another Pokémon's ("Normalize" for
@@ -343,6 +343,8 @@ pub fn install_ability_names(rom: &[u8]) -> Result<usize, String> {
         .last()
         .map_or(0, |highest| usize::from(*highest) + 1);
     let names = crate::names::ability_names(rom, need)?;
+    // (the bank's size gives the highest ability id a hack's tagged ability can hold)
+    let _ = ROM_ABILITY_BANK_SIZE.set(names.len());
     let table: Vec<Option<&'static str>> = names
         .into_iter()
         .enumerate()
@@ -549,16 +551,95 @@ mod tests {
     }
 
     #[test]
-    fn items_as_the_rom_table_lists_them_name_the_held_item() {
+    fn the_port_reads_the_item_names_from_an_array_table() {
         // names::species_table gives `items` as a list (souldew's shape), indexed by item number.
         let mut map: Vec<Value> = (0..2).map(|n| json!(n)).collect();
         map[0] = Value::Null;
-        let items = json!(["None", "Master Ball", "Ultra Ball", "Great Ball", "Poké Ball"]);
-        let mut t = PartyTracker::new(Some(json!({ "map": map, "max": 1, "items": items })));
+        let items = json!(["None", "Master Ball", "Ultra Ball", "Great Ball", "Poké Ball", "", null]);
+        let tables = json!({ "sp5": { "map": map, "max": 1, "items": items } });
         let mut held = bulba(33);
         held[0x0A] = 4;
-        let team = t.update(&core(&[held])).expect("read").expect("team");
-        assert_eq!(team[0].item.as_deref(), Some("Poké Ball"));
+        let one = party5_rs::port::parse_mon5(hex(&encrypt(&held)), Some(tables.clone()))
+            .expect("parse")
+            .expect("one mon");
+        assert_eq!(one["itemOwn"], json!(true));
+        assert_eq!(one["itemName"], json!("Poké Ball"), "an array is indexed by item number");
+        let party = party5_rs::port::read_party5(hex(&core(&[held])), Some(tables.clone()))
+            .expect("read")
+            .expect("party");
+        assert_eq!(party[0]["itemName"], json!("Poké Ball"));
+        // an empty-string name, a null hole, an index past the end and item 0 carry no name
+        for item in [0u8, 5, 6, 7] {
+            let mut m = bulba(33);
+            m[0x0A] = item;
+            let out = party5_rs::port::parse_mon5(hex(&encrypt(&m)), Some(tables.clone()))
+                .expect("parse")
+                .expect("mon");
+            assert!(out.get("itemName").is_none(), "item {item} names nothing");
+        }
+    }
+
+    #[test]
+    fn the_ability_cap_is_a_table_input() {
+        let mut map = vec![Value::Null; 2];
+        map[1] = json!(1);
+        let sp5 = json!({ "map": map, "max": 1 });
+        let mut m = bulba(33);
+        m[0x15] = 0x2b; // 43
+        m[0x43] = 1; // high byte: 1 * 256 + 43 = 299
+        m[0x44..0x48].copy_from_slice(&[0x42, 0x32, 0x41, 0x01]);
+        let mon = hex(&encrypt(&m));
+        // souldew's cap (298) when the table gives none: the hack's 299 is dropped
+        let out = party5_rs::port::parse_mon5(mon.clone(), Some(json!({ "sp5": sp5 })))
+            .expect("parse")
+            .expect("mon");
+        assert!(out["summary"].get("ability").is_none(), "default cap 298");
+        // the ROM's ability-bank size lifts the cap past 298
+        let out = party5_rs::port::parse_mon5(
+            mon.clone(),
+            Some(json!({ "sp5": sp5, "maxAbility": 413 })),
+        )
+        .expect("parse")
+        .expect("mon");
+        assert_eq!(out["summary"]["ability"], json!(299));
+        // a table cap below the ability drops it again
+        let out = party5_rs::port::parse_mon5(
+            mon,
+            Some(json!({ "sp5": sp5, "maxAbility": 298 })),
+        )
+        .expect("parse")
+        .expect("mon");
+        assert!(out["summary"].get("ability").is_none());
+    }
+
+    #[test]
+    fn the_party_tables_carry_the_rom_ability_cap() {
+        let sp5 = json!({ "map": [0, 1], "max": 1 });
+        assert!(party_tables(sp5.clone(), None).get("maxAbility").is_none());
+        let tables = party_tables(sp5, Some(414));
+        assert_eq!(tables["maxAbility"], json!(413), "the bank's highest ability id");
+    }
+
+    #[test]
+    #[ignore = "reads the ROM named by RYU_ROM"]
+    fn the_rom_species_table_item_list_names_the_held_item_through_the_port() {
+        let path = std::path::PathBuf::from(
+            std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read"),
+        );
+        let table = crate::names::species_table(&path).expect("the ROM's species table");
+        let items = table["items"].as_array().expect("the ROM's item list is an array");
+        let item_id = (1..items.len())
+            .find(|i| items[*i].as_str().is_some_and(|name| !name.is_empty()))
+            .expect("a named item") as u8;
+        let mut held = plain_mon(0x1111_2222, 1, 11, 33, 33, "BULBA");
+        held[0x0A] = item_id;
+        let mon = party5_rs::port::parse_mon5(
+            hex(&encrypt(&held)),
+            Some(json!({ "sp5": table })),
+        )
+        .expect("parse")
+        .expect("mon");
+        assert_eq!(mon["itemName"], items[usize::from(item_id)]);
     }
 
     #[test]
@@ -663,6 +744,19 @@ mod tests {
         assert_eq!(ability_name(0), None, "no ability 0");
         assert_eq!(ability_name(279), None, "a placeholder in the bank is no name");
         assert_eq!(ability_name(5000), None, "past the bank");
+        // the bank's size (414 entries, ids 0..=413) lifts the party port's ability cap past 298
+        let high = (299..=413u16)
+            .find(|&id| ability_name(id).is_some())
+            .expect("a named ability past 298 in the hack's bank");
+        let mut map = vec![Value::Null; 2];
+        map[1] = json!(1);
+        let mut m = bulba(33);
+        m[0x15] = (high & 0xff) as u8;
+        m[0x43] = (high >> 8) as u8;
+        m[0x44..0x48].copy_from_slice(&[0x42, 0x32, 0x41, 0x01]);
+        let mut t = PartyTracker::new(Some(json!({ "map": map, "max": 1 })));
+        let team = t.update(&core(&[m])).expect("read").expect("team");
+        assert_eq!(team[0].ability, ability_name(high), "ability {high} is named");
     }
 
     #[test]

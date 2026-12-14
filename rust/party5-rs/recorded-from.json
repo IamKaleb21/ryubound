@@ -1,10 +1,10 @@
 {
   "unit": "rust/adapter/party5.ts",
   "files": 12,
-  "fingerprint": "bac5b51d98a8a49a",
+  "fingerprint": "60c701a662035be8",
   "file_sha256": {
-    "rust/adapter/party5.guard.ts": "d815d6ae666a0192e5915823c2cdca340171bfb04844f144865cb8e2038f662f",
-    "rust/adapter/party5.ts": "8b979c9ec5ec28536bccab48148b5199f20594342503647cdcb4a401bcb89088",
+    "rust/adapter/party5.guard.ts": "421eae212e1b5f264bc85af45ead9d68156facfad953c06489115cbff91c4330",
+    "rust/adapter/party5.ts": "8f58f1b939434944b80f6c44fe058ffc115d8ee97e618e90f6ea40aa9d0a3026",
     "shared/forms.mjs": "1fcd16ea468414597333a26d058ee8fb938e60e4f40666cb54796348c0e792e0",
     "shared/gen4save.mjs": "56d0d7086542a9b4a7490107f3e95c1f884d705932a936daffe549995ae0609c",
     "shared/hackprofiles.mjs": "2249a6600294328f3212f81e8180f61545a37b0a8c76be7ebaa838fa7ac8f4be",
@@ -33,22 +33,22 @@
     "LC_MESSAGES": null,
     "LANG": "en_US.UTF-8"
   },
-  "cases": 339,
-  "cases_hash": "ae8a8098614d1278",
+  "cases": 362,
+  "cases_hash": "4277bf0f93922453",
   "coverage": {
-    "lines": 5268,
-    "reached": 1844,
+    "lines": 5274,
+    "reached": 1852,
     "files": [
       {
         "file": "rust/adapter/party5.guard.ts",
-        "lines": 106,
-        "reached": 92,
-        "missed": "21-22, 34-35, 37-38, 83-84, 86-87, 111-112, 116-117"
+        "lines": 109,
+        "reached": 97,
+        "missed": "21-22, 37-38, 86-87, 89-90, 114-115, 119-120"
       },
       {
         "file": "rust/adapter/party5.ts",
-        "lines": 357,
-        "reached": 357,
+        "lines": 360,
+        "reached": 360,
         "missed": ""
       },
       {
@@ -113,7 +113,7 @@
       }
     ]
   },
-  "generated": 339,
+  "generated": 362,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],

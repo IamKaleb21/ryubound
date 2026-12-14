@@ -16,9 +16,12 @@ function bytes(name: string, hex: unknown): void {
 function tables(name: string, value: unknown): void {
   if (value === null || value === undefined) return;
   if (!isObject(value)) throw new TypeError(`${name}: tables must be an object or null`);
-  const { shinyOdds, sp5 } = value;
+  const { shinyOdds, maxAbility, sp5 } = value;
   if (shinyOdds !== undefined && shinyOdds !== null && typeof shinyOdds !== 'number') {
     throw new TypeError(`${name}: tables.shinyOdds must be a number or null`);
+  }
+  if (maxAbility !== undefined && maxAbility !== null && typeof maxAbility !== 'number') {
+    throw new TypeError(`${name}: tables.maxAbility must be a number or null`);
   }
   if (sp5 === undefined || sp5 === null) return;
   if (!isObject(sp5)) throw new TypeError(`${name}: tables.sp5 must be an object or null`);
@@ -33,8 +36,8 @@ function tables(name: string, value: unknown): void {
   if (sp5.fake !== undefined && sp5.fake !== null && !isObject(sp5.fake)) {
     throw new TypeError(`${name}: tables.sp5.fake must be an object or null`);
   }
-  if (sp5.items !== undefined && sp5.items !== null && !isObject(sp5.items)) {
-    throw new TypeError(`${name}: tables.sp5.items must be an object or null`);
+  if (sp5.items !== undefined && sp5.items !== null && !isObject(sp5.items) && !Array.isArray(sp5.items)) {
+    throw new TypeError(`${name}: tables.sp5.items must be an array, an object or null`);
   }
 }
 

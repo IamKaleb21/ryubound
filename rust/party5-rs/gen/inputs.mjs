@@ -322,3 +322,44 @@ const settledCases = [
   [[stat('a', 11, 33), stat('a', 12, 33)], { stats: [['a', '11:33']], pending: null }],
 ];
 for (const [party, prev] of settledCases) emit('settled', [party, prev]);
+
+// S2: the hack's item names come as an array indexed by item number (names::species_table), as well
+// as an object; the lookup is `S.items?.[item]` with JS truthiness (holes, empty strings and past
+// the end name nothing).
+const arrayItems = ['None', 'Master Ball', 'Ultra Ball', 'Great Ball', 'Poké Ball', '', null, 'Silph Scope'];
+const ARRAY_ITEMS = { shinyOdds: 8, sp5: { map: hackMap, fake: { 651: 1 }, max: 700, items: arrayItems } };
+const sparseItems = [];
+sparseItems[5] = 'Sparse Potion';
+const SPARSE_ITEMS = { shinyOdds: 8, sp5: { map: hackMap, fake: { 651: 1 }, max: 700, items: sparseItems } };
+for (const [item, tables] of [
+  [1, HACK], [1, ARRAY_ITEMS], [4, ARRAY_ITEMS], [5, ARRAY_ITEMS], [6, ARRAY_ITEMS],
+  [7, ARRAY_ITEMS], [8, ARRAY_ITEMS], [0, ARRAY_ITEMS], [4, SPARSE_ITEMS], [5, SPARSE_ITEMS],
+]) {
+  emit('parseMon5', [hex(makeMon({ pid: 0x2b000000 + item, num: 1, item, ability: 1 })), tables]);
+}
+// The guard refuses shapes the port does not take: an items list that is neither object nor array,
+// and a maxAbility that is no number.
+emit('parseMon5', [hex(makeMon({ pid: 0x2b000010, num: 1, item: 1 })), { sp5: { map: hackMap, max: 700, items: 5 } }]);
+emit('parseMon5', [hex(makeMon({ pid: 0x2b000011, num: 1, item: 1 })), { maxAbility: '413', sp5: { map: hackMap, max: 700 } }]);
+
+// S3: the ability cap is the table input `maxAbility` (default 298, souldew's value); a hack
+// ability past 298 has its high byte at +0x43 and the "B2A"+version 1 tag at +0x44..+0x47.
+const HACK_MAX = { shinyOdds: 8, maxAbility: 413, sp5: HACK.sp5 };
+const abilityMon = (low, high, tag = true) => hex(makeMon({
+  pid: 0x2c000000 + low + high * 256, num: 1, item: 0, ability: low, hackTag: tag, abilityHigh: high,
+}));
+for (const [tables, low, high, tag] of [
+  [HACK, 0x2b, 1, true], // 299, default cap 298: dropped
+  [{ shinyOdds: 8, maxAbility: 298, sp5: HACK.sp5 }, 0x2b, 1, true],
+  [HACK_MAX, 0x2b, 1, true], // 299 <= 413: kept
+  [HACK_MAX, 0x2b, 1, false], // no tag: only the low byte 43 counts
+  [HACK_MAX, 0x9d, 1, true], // 413, the ROM's top ability
+  [HACK_MAX, 0x2c, 1, true], // 300
+  [{ shinyOdds: 8, maxAbility: 300, sp5: HACK.sp5 }, 0x2b, 1, true],
+  [{ shinyOdds: 8, maxAbility: 300, sp5: HACK.sp5 }, 0x9d, 1, true],
+  [{ shinyOdds: 8, maxAbility: 500, sp5: HACK.sp5 }, 0x9d, 1, true],
+  [{ shinyOdds: 8, maxAbility: 0, sp5: HACK.sp5 }, 0x2b, 1, true], // 0: the retail 164 branch
+  [{ shinyOdds: 8, maxAbility: null, sp5: HACK.sp5 }, 0x2b, 1, true], // null: default 298
+]) {
+  emit('parseMon5', [abilityMon(low, high, tag), tables]);
+}

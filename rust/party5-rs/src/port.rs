@@ -19,8 +19,8 @@ const GEN5_TRAINER_TID: usize = 0x600 + 0x14;
 const SHINY_ODDS: f64 = 8.0;
 /// `GEN_MAX_ABILITY[5]` (`shared/monstats.mjs:14`).
 const GEN5_MAX_ABILITY: i64 = 164;
-/// A Gen 5 hack's own highest ability (`pkMon`, `maxAbility: 298`).
-const HACK_MAX_ABILITY: i64 = 298;
+/// The ability cap when the tables give none (`pkMon`, `maxAbility: 298`; a deliberate adapter table input).
+const HACK_MAX_ABILITY: f64 = 298.0;
 
 const BLOCKS_START: usize = 8;
 const BLOCKS_END: usize = 136;
@@ -216,7 +216,7 @@ fn ivs_of_word(w: u32) -> Value {
 }
 
 /// `summaryPk45` (`shared/monstats.mjs:72`) for Gen 5.
-fn summary_pk45(d: &[u8], max_ability: i64) -> Value {
+fn summary_pk45(d: &[u8], max_ability: f64) -> Value {
     let mut out = Map::new();
     let nature = d[0x41];
     if nature < 25 {
@@ -233,10 +233,11 @@ fn summary_pk45(d: &[u8], max_ability: i64) -> Value {
                 .collect(),
         ),
     );
-    if max_ability > 0 {
+    // (`if (gen === 5 && maxAbility)`: 0 and NaN are falsy, the retail branch)
+    if max_ability != 0.0 && !max_ability.is_nan() {
         let tag = d[0x44] == 0x42 && d[0x45] == 0x32 && d[0x46] == 0x41 && d[0x47] == 0x01;
         let id = i64::from(d[0x15]) | if tag { i64::from(d[0x43]) << 8 } else { 0 };
-        if (1..=max_ability).contains(&id) {
+        if id >= 1 && (id as f64) <= max_ability {
             out.insert("ability".to_string(), Value::from(id));
         }
         return Value::Object(out);
@@ -323,8 +324,11 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
         if item != 0
             && let Some(name) = s
                 .get("items")
-                .and_then(Value::as_object)
-                .and_then(|o| o.get(&item.to_string()))
+                .and_then(|items| match items {
+                    Value::Array(list) => list.get(usize::from(item)),
+                    Value::Object(map) => map.get(&item.to_string()),
+                    _ => None,
+                })
                 .filter(|v| js_truthy(v))
         {
             out.insert("itemName".to_string(), name.clone());
@@ -372,10 +376,12 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
     if form != 0 {
         out.insert("form".to_string(), Value::from(form));
     }
-    out.insert(
-        "summary".to_string(),
-        summary_pk45(&d, if sp5.is_some() { HACK_MAX_ABILITY } else { 0 }),
-    );
+    let max_ability = if sp5.is_some() {
+        table_number(tables, "maxAbility").unwrap_or(HACK_MAX_ABILITY)
+    } else {
+        0.0
+    };
+    out.insert("summary".to_string(), summary_pk45(&d, max_ability));
     Ok(Some(Value::Object(out)))
 }
 

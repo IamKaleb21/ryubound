@@ -25,14 +25,16 @@ export interface Sp5 {
   fake?: Record<string, number> | null;
   /** The highest species number the table has. */
   max?: number;
-  /** Item number → the hack's own name. */
-  items?: Record<string, string> | null;
+  /** Item number → the hack's own name (an array indexed by number, or an object keyed by number). */
+  items?: Array<string | null> | Record<string, string> | null;
 }
 
 /** What `pkMon` reads from `LiveTables` for Gen 5. */
 export interface Tables5 {
   /** `T.shinyOdds` (`undefined`/`null` → 8). */
   shinyOdds?: number | null;
+  /** The highest ability number a hack's ability tag may hold (`undefined`/`null` → 298, souldew's cap). */
+  maxAbility?: number | null;
   /** `T.sp5`; `null` for a retail game. */
   sp5?: Sp5 | null;
 }
@@ -210,16 +212,17 @@ function pkMon5(raw: Uint8Array, tables: Tables5 | null): Mon5 | null {
   }
   const item = u16le(d, 0x0a);
   const odds = tables?.shinyOdds ?? SHINY_ODDS;
+  const itemName = S?.items ? (Array.isArray(S.items) ? S.items[item] : S.items[String(item)]) : undefined;
   return {
     key: `${pid.toString(16).padStart(8, '0')}-${tid}-${sid}`,
     pid, species, nickname, isEgg: !!(iv32 & 0x40000000), item,
-    ...(S ? { itemOwn: true, ...(item && S.items?.[item] ? { itemName: S.items[item] } : {}) } : {}),
+    ...(S ? { itemOwn: true, ...(item && itemName ? { itemName } : {}) } : {}),
     moves: [u16le(d, 0x28), u16le(d, 0x2a), u16le(d, 0x2c), u16le(d, 0x2e)].filter((m) => m && (!S || m <= 919)),
     metLocation: u16le(d, 0x80), eggLocation: u16le(d, 0x7e), metLevel: d[0x84] & 0x7f,
     gender: ['M', 'F', '-'][(d[0x40] >> 1) & 3], shiny: isShiny(pid, ((sid << 16) | tid) >>> 0, odds),
     status: souldewGen5Status(d[0x88]), level: d[0x8c], hp: u16le(d, 0x8e), maxHp: u16le(d, 0x90),
     ...(d[0x40] >> 3 ? { form: d[0x40] >> 3 } : {}),
-    summary: summaryPk45(d, 5, S ? { maxAbility: 298 } : {}) as Summary5,
+    summary: summaryPk45(d, 5, S ? { maxAbility: tables?.maxAbility ?? 298 } : {}) as Summary5,
   };
 }
 
