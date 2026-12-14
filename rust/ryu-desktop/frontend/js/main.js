@@ -7,7 +7,6 @@ addEventListener('unhandledrejection', () => { globalThis.__ryuErrors += 1; });
 //
 // Query switches, all of them optional:
 //   ?mode=game          open straight on the game (the spike's `ryubound <core> <rom> --bench …` run)
-//   ?transport=ws|ipc   how frames travel (the game screen uses `ws` in the app)
 //   ?ws_port=&ws_token= the loopback socket the backend opened for this session
 //   ?bench=1            hide the panel and report numbers (what `--bench` measures)
 //   ?png=1              save the game canvas once, ~10 s in (the one picture a run keeps)
@@ -35,7 +34,6 @@ const WANT_PNG = query.get('png') === '1';
 const FIXTURE = fixtureOf(query.get('fixture'));
 const EMPTY = query.get('fixture') === 'empty';
 const STRAIGHT_TO_GAME = query.get('mode') === 'game';
-const TRANSPORT = query.get('transport') || 'ws';
 const WANT_MENU = query.get('menu') === '1';
 
 const launcherScreen = document.getElementById('launcher');
@@ -173,7 +171,6 @@ async function play(form) {
   show('game');
   showOverlay('Starting the core…');
   const live = await game.start({
-    transport: 'ws',
     wsPort: started.ws_port,
     wsToken: started.ws_token,
   });
@@ -216,7 +213,6 @@ async function boot() {
     show('game');
     showOverlay('Starting the core…');
     const live = await game.start({
-      transport: TRANSPORT,
       wsPort: query.get('ws_port'),
       wsToken: query.get('ws_token') || '',
     });

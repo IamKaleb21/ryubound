@@ -1,8 +1,8 @@
 // The game half of the page: read frames from the backend, draw the two DS screens on one canvas,
 // send keys and the touch point back, and report the numbers the backend prints.
 //
-// Two transports, both unchanged from the spike: `ipc` (one `next_frame` per frame) and `ws` (a
-// binary WebSocket on loopback). The socket carries the room's text messages too — a JSON string
+// Frames arrive on one binary WebSocket on loopback (the spike's `ws` transport; its other one, the
+// IPC pull, is gone: no faster on Linux, slower on Windows). The socket carries the room's text messages too — a JSON string
 // arrives on the same `onmessage` and is handed to `onMessage` untouched.
 //
 // The layout is not baked in: `layout.js` answers where each screen goes, and this file draws one
@@ -415,20 +415,6 @@ export function createGame({ canvas, stage, onMessage, onError, layout, placehol
     };
   }
 
-  async function pumpIpc() {
-    while (running) {
-      let body = null;
-      try {
-        body = await api.nextFrame();
-      } catch (err) {
-        console.error('next_frame', err);
-        await new Promise((done) => setTimeout(done, 250));
-        continue;
-      }
-      if (body && body.byteLength >= 24) onFrame(body);
-    }
-  }
-
   function pumpWs(port, token) {
     const url = `ws://127.0.0.1:${port}/?token=${token}`;
     return new Promise((resolve) => {
@@ -572,8 +558,8 @@ export function createGame({ canvas, stage, onMessage, onError, layout, placehol
   fit();
 
   return {
-    /** Start reading frames: the socket the backend handed back, or the IPC pull. */
-    async start({ transport = 'ws', wsPort, wsToken } = {}) {
+    /** Start reading frames from the socket the backend handed back; `false` if there is none. */
+    async start({ wsPort, wsToken } = {}) {
       running = true;
       stats.started = 0;
       stats.received = 0;
@@ -590,11 +576,11 @@ export function createGame({ canvas, stage, onMessage, onError, layout, placehol
       canvas.addEventListener('pointercancel', onPointerUp);
       reportTimer = setInterval(report, 250);
       fit();
-      if (transport === 'ws' && wsPort) {
-        return pumpWs(wsPort, wsToken || '');
+      if (!wsPort) {
+        onError?.('No game socket: the backend did not hand one over.');
+        return false;
       }
-      pumpIpc();
-      return true;
+      return pumpWs(wsPort, wsToken || '');
     },
 
     /** Stop reading, drop the socket and forget the canvas: the session is over. */

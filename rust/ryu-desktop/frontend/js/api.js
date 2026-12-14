@@ -25,7 +25,6 @@ export const api = {
   setTouch: (x, y) => call('set_touch', { x, y }, undefined),
   reportStats: (report) => call('report_stats', { report }, undefined),
   savePng: (data) => call('save_png', { data }, 'fixture.png'),
-  nextFrame: () => call('next_frame', undefined, null),
 
   /** The native file dialog (tauri-plugin-dialog), with a filter and a title. */
   openFile: (options) => call('plugin:dialog|open', { options }, null),

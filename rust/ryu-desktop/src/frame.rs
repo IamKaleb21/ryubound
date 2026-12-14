@@ -1,4 +1,4 @@
-//! The frame wire format shared by both transports: a fixed 24-byte header and the core's pixels.
+//! The frame wire format the page's socket carries: a fixed 24-byte header and the core's pixels.
 //!
 //! The core's framebuffer is XRGB8888 (little-endian bytes B, G, R, X); rows may carry padding, so
 //! [`pack`] copies only the `width * 4` bytes that matter. The page uploads those bytes as RGBA and
@@ -38,7 +38,7 @@ impl Header {
     /// The header at the start of `bytes`, or `None` when they are shorter than one.
     ///
     /// Only the page reads frames back in a real run (in JavaScript); the tests use this decoder to
-    /// prove that what the transports send is what a reader of the format expects.
+    /// prove that what the socket sends is what a reader of the format expects.
     #[cfg(test)]
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Header> {
@@ -53,7 +53,7 @@ impl Header {
     }
 }
 
-/// One produced frame, ready to be encoded for either transport.
+/// One produced frame, ready to be encoded for the socket.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub header: Header,
@@ -62,7 +62,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Header then pixels, as both transports carry them.
+    /// Header then pixels, as the socket carries them.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + self.pixels.len());

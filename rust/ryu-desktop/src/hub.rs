@@ -1,9 +1,7 @@
-//! The one-frame mailbox between the emulator thread and whichever transport is playing.
+//! The one-frame mailbox between the emulator thread and the page's socket.
 //!
 //! The emulator never waits for the page: it replaces the mailbox and counts a frame nobody took as
-//! dropped. Both transports read the same mailbox (only one of them is attached per run), which is
-//! what makes their numbers comparable: a drop is always "the backend was ahead", never "the other
-//! transport queued more".
+//! dropped, so a drop always means "the backend was ahead of the page", never "a queue grew".
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -88,27 +86,10 @@ impl Hub {
         self.ready.notify_all();
     }
 
-    /// The newest frame, waiting up to `timeout` for one to arrive; `None` on timeout or shutdown.
-    pub fn next(&self, timeout: Duration) -> Option<Arc<Frame>> {
-        let Ok(state) = self.state.lock() else {
-            return None;
-        };
-        let (state, _) = self
-            .ready
-            .wait_timeout_while(state, timeout, |state| {
-                state.latest.is_none() && !state.stopped
-            })
-            .ok()?;
-        let mut state = state;
-        let frame = state.latest.take()?;
-        state.taken += 1;
-        Some(frame)
-    }
-
     /// The newest text or frame, text first; `None` on timeout or shutdown.
     ///
     /// Text does not count against the frame mailbox: taking a message leaves `latest` alone (and
-    /// `taken`/`dropped` untouched), so the transports' frame numbers stay comparable.
+    /// `taken`/`dropped` untouched), so the frame numbers count frames only.
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
         let Ok(state) = self.state.lock() else {
             return None;
@@ -265,12 +246,20 @@ mod tests {
         }
     }
 
+    /// The next frame the socket would send, through the same `next_event` it reads.
+    fn next_frame(hub: &Hub, timeout: Duration) -> Option<Arc<Frame>> {
+        match hub.next_event(timeout)? {
+            Event::Frame(frame) => Some(frame),
+            Event::Text(text) => panic!("expected a frame, got the text {text:?}"),
+        }
+    }
+
     #[test]
     fn next_waits_for_a_frame_and_counts_it_as_taken() {
         let hub = Hub::new();
-        assert!(hub.next(Duration::from_millis(10)).is_none(), "nothing yet");
+        assert!(next_frame(&hub, Duration::from_millis(10)).is_none(), "nothing yet");
         hub.publish(frame(1));
-        let taken = hub.next(Duration::from_millis(10)).expect("a frame");
+        let taken = next_frame(&hub, Duration::from_millis(10)).expect("a frame");
         assert_eq!(taken.header.index, 1);
         let counters = hub.counters();
         assert_eq!(
@@ -287,7 +276,7 @@ mod tests {
         let counters = hub.counters();
         assert_eq!(counters.dropped, 1, "frame 1 was replaced");
         assert_eq!(
-            hub.next(Duration::from_millis(10))
+            next_frame(&hub, Duration::from_millis(10))
                 .expect("frame")
                 .header
                 .index,
@@ -300,7 +289,7 @@ mod tests {
         let hub = Hub::new();
         let waiter = {
             let hub = Arc::clone(&hub);
-            std::thread::spawn(move || hub.next(Duration::from_secs(5)))
+            std::thread::spawn(move || next_frame(&hub, Duration::from_secs(5)))
         };
         std::thread::sleep(Duration::from_millis(20));
         let started = Instant::now();

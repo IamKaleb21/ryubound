@@ -29,13 +29,12 @@ in the old `~/.local/share/ryu/`, or, in the repository, at
 The spike's measured mode still works and skips the launcher:
 
 ```sh
-cargo run --release -- <core.so> <rom.nds> --sav <copy.sav> --transport ws --bench 20 --png <dir>/canvas.png
+cargo run --release -- <core.so> <rom.nds> --sav <copy.sav> --bench 20 --png <dir>/canvas.png
 ```
 
 | flag | meaning |
 | --- | --- |
 | `--sav <file>` | battery save loaded at start, written back when it changes (use a copy) |
-| `--transport ipc\|ws` | how the page takes frames (default `ipc`; the app uses `ws`) |
 | `--bench <seconds>` | tap A every 90 frames, print a line a second, then one `BENCH` line and quit |
 | `--png <file>` | let the page save its own canvas there once, ~10 s in |
 | `--script <file>` | hold buttons over frame ranges (see [Headless and control](#headless-and-control)) |
@@ -190,7 +189,7 @@ follows.
 | `style.css` | the theme variables, then the layout |
 | `js/main.js` | boot, the screen switch, the layout hotkeys, the query switches (`?fixture=`, `?bench=`, `?png=`, `?layout=…`) |
 | `js/launcher.js` | the form, the native file dialog, Create room / Join, Play |
-| `js/game.js` | the WebGL2 canvas (one quad per screen), both transports, keys and touch, the numbers |
+| `js/game.js` | the WebGL2 canvas (one quad per screen), the frame socket, keys and touch, the numbers |
 | `js/layout.js` | where each screen goes and what a click on it means — pure, and tested |
 | `js/settings.js` | the layout menu: the popover, its controls, its keys |
 | `js/panel.js` | drawing the binder: trainer card, sleeves, the battle spread, room pages |
@@ -302,12 +301,15 @@ CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
   thread and the socket; `stop_game` sets `running = false` and joins the thread, which is what
   writes the battery save.
 - **Audio lives in Rust.** `emu::audio`'s SDL queue is opened on the main thread and the emulator
-  thread only holds a `Pusher`; audio never shares the transport being measured and its underruns
+  thread only holds a `Pusher`; audio never shares the frame socket being measured and its underruns
   are counters instead of something to listen for.
 
 ## Measured
 
-20 s per transport, `cargo build --release`, audio running, default WebKit settings:
+The spike measured two ways of moving frames on Linux, 20 s each, `cargo build --release`, audio
+running, default WebKit settings. They tied on frame rate; `ws` used less CPU, and Tauri's raw IPC
+is the slower path on Windows' WebView2 for payloads this size, so `ws` is the only transport left
+(`--bench` still prints the numbers, to measure it on Windows):
 
 | transport | received | drawn | frame age avg / max | mailbox drops | CPU (mean) |
 | --- | --- | --- | --- | --- | --- |

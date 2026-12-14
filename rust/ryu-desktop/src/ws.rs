@@ -1,4 +1,4 @@
-//! The souldew-style second transport: the page opens a binary WebSocket to `127.0.0.1` on an
+//! The frame transport, souldew-style: the page opens a binary WebSocket to `127.0.0.1` on an
 //! ephemeral port, with a token in the URL, and the backend writes one binary message per frame.
 //!
 //! souldew holds its host back with a byte ACK from the page. Here the mailbox is one frame deep

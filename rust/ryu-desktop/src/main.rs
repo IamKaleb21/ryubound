@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ryubound                    # the launcher: ROM, save, name, room, Play
-//! ryubound <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
+//! ryubound <core.so> <rom.nds> [--sav <file>] [--bench <secs>] [--png <path>]
 //!     [--script <file>] [--speed <1|2|3|4>] [--load-state <file>]
 //! ryubound --headless <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>]
 //!     [--control <socket>] [--script <file>] [--load-state <file>]
@@ -14,6 +14,10 @@
 //! window opens on the launcher, which starts and stops sessions through the page's commands.
 //! `--headless` runs the emulator without a window, the webview or an audio device: the closed-loop
 //! control driver (`--control <socket>` + `ryu-ctl`) and scripted runs (`--script <file>`).
+//!
+//! Frames reach the page over one binary WebSocket on loopback (`ws`), the same on every platform:
+//! the spike's other transport, Tauri's IPC, measured the same on Linux and is the slower path on
+//! Windows' WebView2 for raw payloads of this size.
 
 mod emu;
 mod frame;
@@ -31,7 +35,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::ipc::Response;
 use tauri::{Manager, State};
 
 use hub::{Controls, Hub};
@@ -91,7 +94,6 @@ fn main() -> Result<(), String> {
         report: Mutex::new(None),
         summary: Mutex::new(None),
         png: args.png.clone(),
-        transport: args.transport,
         started: Instant::now(),
         started_ticks: proc_ticks().unwrap_or(0),
     });
@@ -134,7 +136,6 @@ fn main() -> Result<(), String> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            next_frame,
             report_stats,
             set_key,
             set_touch,
@@ -195,8 +196,6 @@ struct App {
     summary: Mutex<Option<BenchLine>>,
     /// Where `save_png` writes; `None` when the run was not told to keep a picture.
     png: Option<PathBuf>,
-    /// The transport the page was opened with (`ipc` or `ws`).
-    transport: Transport,
     started: Instant,
     /// `/proc/self/stat` CPU ticks when the app started (the mean CPU% of the run).
     started_ticks: u64,
@@ -247,38 +246,12 @@ impl Session {
 }
 
 impl App {
-    /// The running session's mailbox, for the transport that reads it.
-    fn hub(&self) -> Option<Arc<Hub>> {
-        self.session
-            .lock()
-            .ok()
-            .and_then(|session| session.as_ref().map(|session| Arc::clone(&session.hub)))
-    }
-
     fn controls(&self) -> Option<Arc<Controls>> {
         self.session.lock().ok().and_then(|session| {
             session
                 .as_ref()
                 .map(|session| Arc::clone(&session.controls))
         })
-    }
-}
-
-/// The IPC transport the page uses (`?transport=`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    /// One `invoke('next_frame')` per frame: the body is the raw bytes of the frame.
-    Ipc,
-    /// A binary WebSocket on loopback.
-    Ws,
-}
-
-impl Transport {
-    fn name(self) -> &'static str {
-        match self {
-            Transport::Ipc => "ipc",
-            Transport::Ws => "ws",
-        }
     }
 }
 
@@ -296,7 +269,6 @@ struct GameArgs {
 struct Args {
     /// A core and a ROM to run at once (the spike's mode); `None` opens the launcher.
     game: Option<GameArgs>,
-    transport: Transport,
     /// Run this many seconds, print one summary line and quit.
     bench: Option<u64>,
     /// Let the page save its canvas here once (a PNG in the run's scratch directory).
@@ -318,7 +290,6 @@ struct Args {
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut sav = None;
-    let mut transport = Transport::Ipc;
     let mut bench = None;
     let mut png = None;
     let mut script = None;
@@ -353,16 +324,6 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                     argv.next()
                         .ok_or_else(|| "--png needs a path".to_string())?,
                 ));
-            }
-            "--transport" => {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| "--transport needs ipc or ws".to_string())?;
-                transport = match value.as_str() {
-                    "ipc" => Transport::Ipc,
-                    "ws" => Transport::Ws,
-                    other => return Err(format!("--transport: unknown {other:?}")),
-                };
             }
             "--script" => {
                 script = Some(PathBuf::from(
@@ -412,7 +373,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         }),
         count => {
             return Err(format!(
-                "usage: ryubound [<core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] \
+                "usage: ryubound [<core.so> <rom.nds> [--sav <file>] \
 [--bench <seconds>] [--png <path>] [--script <file>] [--speed <1|2|3|4>] [--load-state <file>]] \
 [--headless <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>] [--control <socket>] \
 [--script <file>] [--load-state <file>]] (got {count} paths)"
@@ -478,7 +439,6 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     Ok(Args {
         game,
-        transport,
         bench,
         png,
         script,
@@ -521,16 +481,12 @@ fn script_steps(args: &Args) -> Result<Vec<emu::script::Step>, String> {
         .inspect(|steps| eprintln!("script: {} steps from {}", steps.len(), path.display()))
 }
 
-/// The page's URL: the screen to open on, the transport switch, the socket to open, and what the
-/// run wants back.
+/// The page's URL: the screen to open on, the socket to open, and what the run wants back.
 fn window_url(args: &Args, server: Option<&ws::Server>, player: Option<&str>) -> String {
     let mut url = String::from("index.html");
     let mut query = String::new();
     if args.game.is_some() {
         query.push_str("mode=game&");
-    }
-    if args.game.is_some() || server.is_some() {
-        query.push_str(&format!("transport={}&", args.transport.name()));
     }
     if let Some(player) = player {
         query.push_str(&format!("name={}&", percent_encode(player)));
@@ -572,18 +528,6 @@ fn percent_encode(text: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
-}
-
-/// One frame for the IPC transport: the 24-byte header and the pixels, or nothing on a timeout.
-#[tauri::command]
-async fn next_frame(state: State<'_, Arc<App>>) -> Result<Response, String> {
-    let hub = state.hub().ok_or("no game is running")?;
-    let frame = tauri::async_runtime::spawn_blocking(move || hub.next(Duration::from_secs(1)))
-        .await
-        .map_err(|err| format!("frame task: {err}"))?;
-    Ok(Response::new(
-        frame.map(|frame| frame.encode()).unwrap_or_default(),
-    ))
 }
 
 /// The page's numbers, cumulative since it started.
@@ -839,8 +783,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
         };
         let emu_rate = stats::rate(counters.produced.saturating_sub(last_produced), spent);
         println!(
-            "[{} {tick:>3}s] emu {emu_rate:.1} fps | {page} | keys 0x{:04x} | mailbox dropped {} | cpu {cpu:.0}% | audio underruns {} silent {:.1}ms dropped {} | panel {}",
-            state.transport.name(),
+            "[ws {tick:>3}s] emu {emu_rate:.1} fps | {page} | keys 0x{:04x} | mailbox dropped {} | cpu {cpu:.0}% | audio underruns {} silent {:.1}ms dropped {} | panel {}",
             controls.mask(),
             counters.dropped,
             audio.map_or(0, |counters| counters.underruns),
@@ -911,7 +854,7 @@ fn summarize(
     let elapsed = state.started.elapsed();
     let window = report.map_or(elapsed, Report::elapsed);
     BenchLine {
-        transport: state.transport.name().to_string(),
+        transport: "ws".to_string(),
         seconds: window.as_secs_f64(),
         // The backend's own pacing, measured over the last second: the boot second would only
         // dilute a whole-run average.
@@ -960,7 +903,6 @@ mod tests {
                 rom: "r.nds".into(),
                 sav: None,
             }),
-            transport: Transport::Ipc,
             bench: None,
             png: None,
             script: None,
@@ -982,22 +924,15 @@ mod tests {
     fn no_paths_open_the_launcher() {
         let parsed = args(&[]).expect("args");
         assert_eq!(parsed.game, None);
-        assert_eq!(parsed.transport, Transport::Ipc);
         assert_eq!(parsed.png, None, "the launcher takes no picture of its own");
     }
 
     #[test]
-    fn the_transport_switch_is_a_query_switch() {
+    fn the_old_transport_switch_is_refused() {
+        // Frames only travel over the socket now: `--transport` went with the IPC transport.
         assert_eq!(
-            args(&["c.so", "r.nds", "--transport", "ws"])
-                .expect("args")
-                .transport,
-            Transport::Ws
-        );
-        assert!(args(&["c.so", "r.nds", "--transport", "http"]).is_err());
-        assert!(
-            args(&["c.so", "r.nds", "--transport"]).is_err(),
-            "missing value"
+            args(&["c.so", "r.nds", "--transport", "ws"]),
+            Err("unknown option \"--transport\"".to_string())
         );
     }
 
@@ -1135,9 +1070,8 @@ mod tests {
     }
 
     #[test]
-    fn the_window_url_carries_the_switch_and_the_socket() {
+    fn the_window_url_carries_the_screen_and_the_socket() {
         let args = Args {
-            transport: Transport::Ws,
             bench: Some(20),
             png: Some("p.png".into()),
             ..game()
@@ -1148,20 +1082,13 @@ mod tests {
         };
         assert_eq!(
             window_url(&args, Some(&server), None),
-            "index.html?mode=game&transport=ws&ws_port=4242&ws_token=abc&png=1&bench=1"
+            "index.html?mode=game&ws_port=4242&ws_token=abc&png=1&bench=1"
         );
-        let ipc = Args {
-            transport: Transport::Ipc,
-            ..game()
-        };
-        assert_eq!(
-            window_url(&ipc, None, None),
-            "index.html?mode=game&transport=ipc"
-        );
+        assert_eq!(window_url(&game(), None, None), "index.html?mode=game");
         // The page needs the player's name to merge the relay's copy of them into their own card.
         assert_eq!(
-            window_url(&ipc, None, Some("Ana Ñ")),
-            "index.html?mode=game&transport=ipc&name=Ana%20%C3%91"
+            window_url(&game(), None, Some("Ana Ñ")),
+            "index.html?mode=game&name=Ana%20%C3%91"
         );
     }
 

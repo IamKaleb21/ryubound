@@ -76,7 +76,7 @@ impl Report {
     }
 }
 
-/// The final line of a `--bench` run: one per transport, printed to stdout.
+/// The final line of a `--bench` run, printed to stdout.
 #[derive(Debug, Clone, Default)]
 pub struct BenchLine {
     pub transport: String,
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn bench_line_is_one_stable_key_value_line() {
         let line = BenchLine {
-            transport: "ipc".into(),
+            transport: "ws".into(),
             seconds: 20.0,
             emu_fps: 59.8,
             received_fps: 59.7,
@@ -193,7 +193,7 @@ mod tests {
         };
         assert_eq!(
             line.format(),
-            "BENCH transport=ipc seconds=20.0 emu_fps=59.8 received_fps=59.7 drawn_fps=59.6 \
+            "BENCH transport=ws seconds=20.0 emu_fps=59.8 received_fps=59.7 drawn_fps=59.6 \
 age_avg_ms=8.2 age_max_ms=24.9 dropped=0 cpu_pct=35.2 audio_underruns=0 audio_silent_ms=0.0 \
 audio_dropped=0 gl_renderer=\"WebKit WebGL\" panel=\"players=2 online=1 rows=3 errors=0\""
         );
