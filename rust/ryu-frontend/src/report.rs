@@ -42,6 +42,8 @@ pub struct Reporter {
     hex: bool,
     /// The team last shown: a torn read (or one new clone waiting a read) keeps it, as souldew does.
     team: Option<Vec<ryu_core::party::Mon>>,
+    /// The empty-active warning was already logged for this battle.
+    warned_empty: bool,
 }
 
 impl Reporter {
@@ -114,6 +116,7 @@ impl Reporter {
             in_battle: false,
             hex,
             team: None,
+            warned_empty: false,
         };
         eprintln!(
             "game code {:?}: party at ptr + 0x{:X}",
@@ -157,6 +160,7 @@ impl Reporter {
     pub fn forget(&mut self) {
         self.team = None;
         self.in_battle = false;
+        self.warned_empty = false;
     }
 
     /// A copy of DS main RAM (4 MB from 0x02000000) for `poll_ram`: a plain memory copy, cheap
@@ -246,12 +250,25 @@ impl Reporter {
                 overlay_battle_hp(&mut party, read);
             }
             let fight = fight_json(read.as_ref(), self.types.as_ref(), &self.names);
+            match read.as_ref() {
+                Some(read) if read.active.is_empty() => {
+                    if !self.warned_empty {
+                        self.warned_empty = true;
+                        eprintln!(
+                            "[fight f{frame}] active unreadable: the battle read has no active slot"
+                        );
+                    }
+                }
+                Some(_) => self.warned_empty = false,
+                None => {}
+            }
             println!(
                 "[fight f{frame}] {fight} in {:.1} ms",
                 spent.as_secs_f64() * 1000.0
             );
             fight
         } else {
+            self.warned_empty = false;
             if self.in_battle {
                 // The battle ended: remember what its copies hold now, so a freed block of it cannot
                 // pass for the next battle's opponent (souldew's `retireCopies`).

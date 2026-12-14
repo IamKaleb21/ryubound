@@ -357,7 +357,9 @@ export function battle5Fight(
     const n = team.length;
     const ptrs = new Map<number, number>();
     team.forEach((m, i) => {
-      for (const a of structMap.get(m.pid)?.addrs ?? []) ptrs.set(a + 0x0c, i);
+      // (the game's pointer arrays hold the struct's `pp` word, 0x0C before its species; souldew
+      // `gen5Orders` maps `a - G5PTR` where `G5PTR = -G5MON.pp = 0x0C`)
+      for (const a of structMap.get(m.pid)?.addrs ?? []) ptrs.set(a - 0x0c, i);
     });
     const pids = team.map((m) => m.pid).join();
     const orderAt = (addr: number): number[] | null => {

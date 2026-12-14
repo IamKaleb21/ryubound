@@ -647,7 +647,8 @@ fn gen5_orders(
     for (i, m) in team.iter().enumerate() {
         if let Some((_, s)) = structs.iter().find(|(p, _)| *p == m.pid) {
             for a in &s.addrs {
-                let ptr = a + 0x0c;
+                // (the pointer arrays hold the struct's `pp` word, 0x0C before its species)
+                let ptr = a - 0x0c;
                 if let Some(e) = ptrs.iter_mut().find(|(p, _)| *p == ptr) {
                     e.1 = i as i64;
                 } else {

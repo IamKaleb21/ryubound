@@ -58,12 +58,12 @@ function putStruct(ram, a, m, copy, idx, o = {}) {
   w32(ram, (o.pp ?? pp) - BASE, o.pid ?? m.pid);
 }
 
-/** A pointer array (struct address + 0x0c each) at `at`. */
+/** A pointer array (each struct's `pp` word, 0x0c before its species) at `at`. */
 function putOrder(ram, at, ptrs) {
   ptrs.forEach((p, k) => w32(ram, at - BASE + k * 4, p));
 }
 
-const structPtr = (a) => a + 0x0c;
+const structPtr = (a) => a - 0x0c;
 
 // ---------------------------------------------------------------- battle5Status
 for (const sick of [[], [1], [2], [3], [4], [5], [1, 2], [3, 4, 5]]) {

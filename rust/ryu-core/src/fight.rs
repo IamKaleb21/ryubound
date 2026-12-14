@@ -3,23 +3,25 @@
 //!
 //! The reading is souldew's Gen 5 path (`shared/live/parse.mjs`: the battle's own structs, the two
 //! battle orders, the heap's party copies), ported in the gated `battle-g5-rs` crate. This module
-//! only finds the RAM windows the port needs and turns its answer into the relay's `fight` object.
+//! finds the RAM windows the port needs, turns its answer into the relay's `fight` object, and reads
+//! the battle's team-order pointer arrays itself too: the game moves the mon that switches in to the
+//! front of one array (`address - 0x0C` pointers), so the active slot follows a mid-battle switch
+//! even when the port's cached order is unreadable or still names the previous mon.
 //!
 //! What is deliberately not read:
 //! - the foe's moves are **ids** (the copy's four move numbers): the moves table that names them is
 //!   T1's (`moves.rs`);
 //! - `types` is `null`: the Gen 5 battle struct holds no type ids, and species types come from the
-//!   ROM's personal data (T1's `types.rs`). Never guessed from the species here.
+//!   ROM's personal data (`types.rs`). Never guessed from the species here.
 //! - catch chance (`catch`) is T1's `catch.rs`;
-//! - doubles: souldew's Gen 5 path reads **one** foe and one active slot per side. Its `foes` and
-//!   `actives` lists are the Gen 4 (HeartGold/SoulSilver) shape, built by `structBattle` from the four
-//!   `BattleMon` structs of that engine; its Gen 5 reader (`battleDS`) sets only `enemy`, `active` and
-//!   `party` (parse.mjs:2415-2422), because a Gen 5 battle struct is told by the PID its pointer leads
-//!   to, not by a fixed battler slot, and the two pointer arrays that would name battler 2 need *every*
-//!   team member's struct (usually only the one that is out has one). So a double battle reads as its
-//!   lead pair, with both foes' and both actives' HP known but not which of them is second. The
-//!   contract's `active` is a list for the day that changes; [`Fight::from_battle`] already takes an
-//!   `actives` list if the port ever emits one.
+//! - doubles: souldew's Gen 5 path reads **one** foe and one active slot per side; its `foes` and
+//!   `actives` lists are the Gen 4 (HeartGold/SoulSilver) shape. A Gen 5 battle struct is told by the
+//!   PID its pointer leads to, not by a fixed battler slot, and the order arrays name the lead mon, so
+//!   a double battle reads as its lead pair. No double battle is reachable from the Boundless save
+//!   used to check this (0 badges; Route 20's Twins double battle and the dark grass are past the
+//!   Hiker who blocks the east side until the Basic Badge), so both foes/second active stay unknown;
+//!   the contract's `active` is a list for the day that changes and [`Fight::from_battle`] already
+//!   takes an `actives` list if the port ever emits one.
 //!
 //! The species table is the hack's (`names::species_table`, souldew's `sp5`) so a Boundless number
 //! maps to its National Dex id the same way the party reader does it.
@@ -288,11 +290,12 @@ impl FightReader {
         if party.is_empty() {
             return None;
         }
-        let heap = heap_hex(ram)?;
-        let party = party_json(party);
+        let heap_bytes = heap_slice(ram)?;
+        let heap = hex(heap_bytes);
+        let party5 = party_json(party);
         let copies = self.copies(ram)?;
         let enemy = battle_g5_rs::port::battle5_enemy(
-            party.clone(),
+            party5.clone(),
             copies.clone(),
             Some(json!({ "seen": self.seen, "stale": self.stale })),
             true,
@@ -318,7 +321,7 @@ impl FightReader {
         // and their HP stays at the value their battle copy froze (a wild Fletchling read 16/16 after it
         // fainted, measured: fight-B on Route 19).
         let mut mons = struct_scan_mons(&foe, &self.game_numbers);
-        mons.extend(struct_scan_mons(&party, &self.game_numbers));
+        mons.extend(struct_scan_mons(&party5, &self.game_numbers));
         let structs = battle_g5_rs::port::battle5_structs(
             heap.clone(),
             HEAP_START as f64,
@@ -329,21 +332,57 @@ impl FightReader {
         )
         .ok()?;
         self.structs = json!({ "byPid": structs["byPid"] });
+        let structs_json = structs["structs"].as_array().cloned().unwrap_or_default();
 
         let battle = battle_g5_rs::port::battle5_fight(
             heap,
             HEAP_START as f64,
-            party,
+            party5,
             foe,
-            mine,
+            mine.clone(),
             copies,
-            structs["structs"].as_array().cloned().unwrap_or_default(),
+            structs_json.clone(),
             Some(self.orders.clone()),
             true,
         )
         .ok()?;
         self.orders = battle["orders"].clone();
-        Fight::from_battle(&battle["fight"])
+        let mut fight = Fight::from_battle(&battle["fight"])?;
+        self.apply_battle_order(&mut fight, heap_bytes, party, &structs_json, mine.as_deref());
+        Some(fight)
+    }
+
+    /// Prefer the game's own team order when the port's answer is missing or stale.
+    ///
+    /// The battle keeps each side's team as pointer arrays of its battle structs (`gen5Orders`); a
+    /// switched Pokémon moves to the front of one array, so it is the game's record of who is out.
+    /// The port reads it with souldew's rules already; this reads the same arrays straight from the
+    /// heap, so a cached or unreadable order in the port cannot leave the previous mon on the panel.
+    fn apply_battle_order(
+        &self,
+        fight: &mut Fight,
+        heap: &[u8],
+        party: &[Mon],
+        structs: &[Value],
+        mine: Option<&[Value]>,
+    ) {
+        // (the port's contract already handles multiple actives; only a single/empty answer is
+        // repaired here until doubles are read through the same arrays)
+        if fight.active.len() > 1 {
+            return;
+        }
+        let info = structs_by_pid(structs);
+        let Some(members) = order_mons(party, &info) else {
+            return;
+        };
+        let Some(slot) = active_from_order(heap, &members) else {
+            return;
+        };
+        if fight.active.as_slice() == [slot] && fight.ours.iter().any(|out| out.slot == slot) {
+            return;
+        }
+        fight.active = vec![slot];
+        fight.ours = active_for_slot(party, &info, mine, slot).into_iter().collect();
     }
 
     /// A battle ended: remember what every copy in RAM holds now, so a freed block of this battle
@@ -492,10 +531,206 @@ fn struct_scan_mons(mons: &[Value], game_numbers: &HashMap<u16, u16>) -> Vec<Val
         .collect()
 }
 
-fn heap_hex(ram: &[u8]) -> Option<String> {
+fn heap_slice(ram: &[u8]) -> Option<&[u8]> {
     let start = (HEAP_START - DS_RAM_START) as usize;
     let end = start.checked_add(HEAP_LEN)?;
-    ram.get(start..end).map(hex)
+    ram.get(start..end)
+}
+
+
+
+/// One battle struct as `battle5_structs` reports it: live HP, status bits and the addresses its
+/// copies were found at (species addresses; the game's order arrays hold `address - 0x0C`).
+#[derive(Clone, Debug, Default)]
+struct Struct5Info {
+    hp: u16,
+    status: Option<i64>,
+    addrs: Vec<u32>,
+}
+
+/// The port's struct list (`[pid, {hp, maxHp, status, addrs}]`) by PID.
+fn structs_by_pid(list: &[Value]) -> HashMap<u64, Struct5Info> {
+    let mut out = HashMap::new();
+    for entry in list {
+        let Some(pid) = entry.get(0).and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(info) = entry.get(1) else {
+            continue;
+        };
+        let mut s = Struct5Info {
+            status: info["status"].as_i64(),
+            ..Struct5Info::default()
+        };
+        if let Some(hp) = info["hp"].as_u64().and_then(|v| u16::try_from(v).ok()) {
+            s.hp = hp;
+        }
+        s.addrs = info["addrs"]
+            .as_array()
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|a| u32::try_from(a).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(pid, s);
+    }
+    out
+}
+
+/// One of the player's party as the battle-order reader needs it.
+#[derive(Clone, Debug)]
+struct OrderMon {
+    /// Index into the save party (what [`Fight::active`] carries).
+    slot: usize,
+    is_egg: bool,
+    /// Battle-struct HP when known, else the save party's.
+    hp: u16,
+    /// Species addresses of its battle structs (`battle5_structs`'s `addrs`).
+    addrs: Vec<u32>,
+}
+
+fn order_mons(party: &[Mon], info: &HashMap<u64, Struct5Info>) -> Option<Vec<OrderMon>> {
+    let mut out = Vec::with_capacity(party.len());
+    for (slot, m) in party.iter().enumerate() {
+        let pid = pid_of(m)?;
+        let s = info.get(&pid);
+        out.push(OrderMon {
+            slot,
+            is_egg: m.is_egg,
+            hp: s.map_or(m.hp, |s| s.hp.min(m.max_hp)),
+            addrs: s.map(|s| s.addrs.clone()).unwrap_or_default(),
+        });
+    }
+    Some(out)
+}
+
+/// The battle's team-order pointer arrays as member indexes (souldew `gen5Orders`): every array of
+/// `members.len()` pointers covers each member's battle struct once. A pointer holds the struct's
+/// `pp` word, `0x0C` before its species (`souldew`: `a - G5PTR`, `G5PTR = 0x0C`). At most 8 arrays.
+fn team_orders(heap: &[u8], members: &[OrderMon]) -> Vec<Vec<usize>> {
+    let n = members.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // The game's pointer arrays hold `struct address - 0x0C`; map each to its member.
+    let mut ptrs: HashMap<u32, usize> = HashMap::new();
+    for (i, m) in members.iter().enumerate() {
+        for &a in &m.addrs {
+            if let Some(ptr) = a.checked_sub(0x0c) {
+                ptrs.insert(ptr, i);
+            }
+        }
+    }
+    // souldew needs every member's struct for an array to name the whole team.
+    if members
+        .iter()
+        .enumerate()
+        .any(|(i, m)| m.addrs.is_empty() || !ptrs.values().any(|&v| v == i))
+    {
+        return Vec::new();
+    }
+    let size = n * 4;
+    let mut orders = Vec::new();
+    let mut x = 0usize;
+    while x + size <= heap.len() && orders.len() < 8 {
+        if ptrs.contains_key(&u32_at(heap, x)) {
+            let mut order = Vec::with_capacity(n);
+            let mut seen = vec![false; n];
+            let mut ok = true;
+            for k in 0..n {
+                match ptrs.get(&u32_at(heap, x + k * 4)) {
+                    Some(&i) if !seen[i] => {
+                        seen[i] = true;
+                        order.push(i);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                orders.push(order);
+            }
+        }
+        x += 4;
+    }
+    orders
+}
+
+/// Who is out from the battle's team-order arrays: the first member of the array that is not the
+/// party's own order, else the lead (the first member that can fight; `gen5Active`).
+fn active_from_orders(members: &[OrderMon], orders: &[Vec<usize>]) -> Option<usize> {
+    if members.is_empty() {
+        return None;
+    }
+    if members.len() == 1 {
+        return Some(members[0].slot);
+    }
+    let moved = orders
+        .iter()
+        .find(|order| order.iter().enumerate().any(|(k, &i)| i != k));
+    let index = match moved {
+        Some(order) => order[0],
+        None => {
+            let lead = members.iter().position(|m| !m.is_egg && m.hp > 0);
+            if members[0].is_egg || members[0].hp == 0 {
+                lead.unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    };
+    members.get(index).map(|m| m.slot)
+}
+
+/// The active party slot from the heap's battle-order arrays; without them, when only one member
+/// has a battle struct, that member is the one the game made a struct for (the one that is out).
+fn active_from_order(heap: &[u8], members: &[OrderMon]) -> Option<usize> {
+    let orders = team_orders(heap, members);
+    if !orders.is_empty() {
+        return active_from_orders(members, &orders);
+    }
+    if members.len() == 1 {
+        return Some(members[0].slot);
+    }
+    let mut found = members.iter().filter(|m| !m.addrs.is_empty());
+    let first = found.next()?;
+    if found.next().is_none() && !first.is_egg {
+        Some(first.slot)
+    } else {
+        None
+    }
+}
+
+/// The battle's live HP, status and max HP for one party slot, as the battle structs see them.
+fn active_for_slot(
+    party: &[Mon],
+    info: &HashMap<u64, Struct5Info>,
+    mine: Option<&[Value]>,
+    slot: usize,
+) -> Option<Active> {
+    let member = party.get(slot)?;
+    let pid = pid_of(member)?;
+    let copy = mine.and_then(|list| list.iter().find(|m| m["pid"].as_u64() == Some(pid)));
+    let s = info.get(&pid);
+    let hp = s.map_or_else(
+        || copy.and_then(|m| u16_field(m, "hp")).unwrap_or(member.hp),
+        |s| s.hp.min(member.max_hp),
+    );
+    let status = copy
+        .and_then(|m| m["status"].as_i64())
+        .or_else(|| s.and_then(|s| s.status))
+        .and_then(status_label)
+        .map(str::to_string);
+    Some(Active {
+        slot,
+        hp,
+        max_hp: member.max_hp,
+        status,
+    })
 }
 
 /// Lowercase hex, the adapter's crossing for bytes (pre-sized: the window is 2 MB every poll).
@@ -669,7 +904,7 @@ mod tests {
 
     #[test]
     fn a_short_or_foreign_read_is_no_battle() {
-        assert!(heap_hex(&ram_of(0x100)).is_none(), "no battle heap");
+        assert!(heap_slice(&ram_of(0x100)).is_none(), "no battle heap");
         // Full main RAM, no party core anywhere: no battle.
         let mut reader = FightReader::default();
         assert!(reader.update(&ram_of(0x40_0000), &[]).is_none(), "no party, no battle");
@@ -705,6 +940,220 @@ mod tests {
         m.key = "weird".to_string();
         m.key = String::new();
         assert_eq!(party_json(&[m]).len(), 0);
+    }
+
+    // ------------------------------------------------ the battle's own team order
+
+    fn team_mon(pid: u32, hp: u16, max_hp: u16) -> Mon {
+        Mon {
+            key: format!("{pid:08x}-1-1"),
+            species: 1,
+            nickname: format!("M{pid}"),
+            level: 10,
+            hp,
+            max_hp,
+            ..Default::default()
+        }
+    }
+
+    /// A heap window with each mon's battle struct (`addrs`, species addresses) and the given
+    /// pointer arrays (member indexes; each entry written as `address - 0x0C`, the game's `pp` word).
+    fn order_heap(members: &[OrderMon], arrays: &[&[usize]]) -> Vec<u8> {
+        let mut heap = vec![0u8; 0x1000];
+        for (k, array) in arrays.iter().enumerate() {
+            let at = 0x200 + k * 0x40;
+            for (i, &member) in array.iter().enumerate() {
+                let ptr = members[member].addrs[0] - 0x0c;
+                heap[at + i * 4..at + i * 4 + 4].copy_from_slice(&ptr.to_le_bytes());
+            }
+        }
+        heap
+    }
+
+    fn three_members() -> Vec<OrderMon> {
+        vec![
+            OrderMon { slot: 0, is_egg: false, hp: 18, addrs: vec![0x0220_0100] },
+            OrderMon { slot: 1, is_egg: false, hp: 21, addrs: vec![0x0220_0200] },
+            OrderMon { slot: 2, is_egg: false, hp: 27, addrs: vec![0x0220_0300] },
+        ]
+    }
+
+    #[test]
+    fn the_battle_order_array_names_the_switched_mon() {
+        let members = three_members();
+        // Both arrays the game keeps: one in the save party's order, one in battle order.
+        let heap = order_heap(&members, &[&[0, 1, 2], &[1, 0, 2]]);
+        assert_eq!(
+            team_orders(&heap, &members),
+            vec![vec![0, 1, 2], vec![1, 0, 2]]
+        );
+        assert_eq!(
+            active_from_order(&heap, &members),
+            Some(1),
+            "the moved array puts the mon that switched in first"
+        );
+        // A battle still with its lead out has only the identity order: the lead is out.
+        let heap = order_heap(&members, &[&[0, 1, 2]]);
+        assert_eq!(active_from_order(&heap, &members), Some(0));
+    }
+
+    #[test]
+    fn the_lead_falls_back_to_the_first_one_that_can_fight() {
+        let mut members = three_members();
+        members[0].is_egg = true;
+        let heap = order_heap(&members, &[&[0, 1, 2]]);
+        assert_eq!(active_from_order(&heap, &members), Some(1));
+        let mut members = three_members();
+        members[0].hp = 0;
+        let heap = order_heap(&members, &[&[0, 1, 2]]);
+        assert_eq!(
+            active_from_order(&heap, &members),
+            Some(1),
+            "a fainted lead is skipped, as souldew's gen5Active does"
+        );
+        // Both the lead and the second can fight: the lead stays.
+        let members = three_members();
+        let heap = order_heap(&members, &[&[0, 1, 2]]);
+        assert_eq!(active_from_order(&heap, &members), Some(0));
+    }
+
+    #[test]
+    fn a_pointer_that_is_struct_plus_0x0c_is_not_an_order_array() {
+        let members = three_members();
+        let mut heap = vec![0u8; 0x1000];
+        for (i, m) in members.iter().enumerate() {
+            // The old sign error: +0x0C instead of -0x0C never matches the game's arrays.
+            let ptr = m.addrs[0] + 0x0c;
+            heap[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&ptr.to_le_bytes());
+        }
+        assert!(team_orders(&heap, &members).is_empty());
+        assert_eq!(
+            active_from_order(&heap, &members),
+            None,
+            "with no array, the slot is unreadable rather than guessed"
+        );
+    }
+
+    #[test]
+    fn a_member_without_a_struct_makes_the_order_unreadable() {
+        let mut members = three_members();
+        members[2].addrs.clear();
+        let heap = vec![0u8; 0x1000];
+        assert!(team_orders(&heap, &members).is_empty());
+        assert_eq!(active_from_order(&heap, &members), None);
+        // Only one member has a struct: the game made one for the mon that is out.
+        let mut members = three_members();
+        members[1].addrs.clear();
+        members[2].addrs.clear();
+        assert_eq!(active_from_order(&heap, &members), Some(0));
+    }
+
+    #[test]
+    fn the_reader_prefers_the_live_order_and_carries_its_live_hp() {
+        let party = vec![
+            team_mon(0xdcd0_4dac, 18, 35),
+            team_mon(0x2ef9_3325, 24, 24),
+            team_mon(0xe5c8_74e4, 27, 27),
+        ];
+        // The port's answer is stale (slot 0 still out) while the heap's order array says slot 1.
+        let mut fight = Fight {
+            kind: Kind::Wild,
+            active: vec![0],
+            ours: vec![Active {
+                slot: 0,
+                hp: 18,
+                max_hp: 35,
+                status: None,
+            }],
+            foes: vec![],
+        };
+        let heap = order_heap(&three_members(), &[&[0, 1, 2], &[1, 0, 2]]);
+        let structs = json!([
+            [0xdcd0_4dacu64, { "hp": 18, "maxHp": 35, "status": null, "addrs": [0x0220_0100u32] }],
+            [0x2ef9_3325u64, { "hp": 21, "maxHp": 24, "status": 0, "addrs": [0x0220_0200u32] }],
+            [0xe5c8_74e4u64, { "hp": 27, "maxHp": 27, "status": null, "addrs": [0x0220_0300u32] }],
+        ]);
+        let reader = FightReader::default();
+        reader.apply_battle_order(
+            &mut fight,
+            &heap,
+            &party,
+            structs.as_array().expect("structs"),
+            None,
+        );
+        assert_eq!(fight.active, vec![1], "the switched mon is out");
+        assert_eq!(
+            fight.ours,
+            vec![Active {
+                slot: 1,
+                hp: 21,
+                max_hp: 24,
+                status: None
+            }]
+        );
+        // A valid port answer is left as it is (its HP and status already came from the battle).
+        let mut keep = Fight {
+            kind: Kind::Wild,
+            active: vec![1],
+            ours: vec![Active {
+                slot: 1,
+                hp: 21,
+                max_hp: 24,
+                status: Some("PSN".to_string()),
+            }],
+            foes: vec![],
+        };
+        reader.apply_battle_order(
+            &mut keep,
+            &heap,
+            &party,
+            structs.as_array().expect("structs"),
+            None,
+        );
+        assert_eq!(keep.ours[0].status.as_deref(), Some("PSN"));
+        // An empty answer is filled too (the user saw `active: []`).
+        let mut empty = Fight {
+            kind: Kind::Wild,
+            active: vec![],
+            ours: vec![],
+            foes: vec![],
+        };
+        reader.apply_battle_order(
+            &mut empty,
+            &heap,
+            &party,
+            structs.as_array().expect("structs"),
+            None,
+        );
+        assert_eq!(empty.active, vec![1]);
+    }
+
+    #[test]
+    fn a_double_answer_is_not_cut_down_to_one_active() {
+        let party = vec![team_mon(1, 10, 10), team_mon(2, 10, 10)];
+        let members = vec![
+            OrderMon { slot: 0, is_egg: false, hp: 10, addrs: vec![0x0220_0100] },
+            OrderMon { slot: 1, is_egg: false, hp: 10, addrs: vec![0x0220_0200] },
+        ];
+        let heap = order_heap(&members, &[&[0, 1]]);
+        let structs = json!([
+            [1u64, { "hp": 10, "maxHp": 10, "status": null, "addrs": [0x0220_0100u32] }],
+            [2u64, { "hp": 10, "maxHp": 10, "status": null, "addrs": [0x0220_0200u32] }],
+        ]);
+        let mut fight = Fight {
+            kind: Kind::Trainer,
+            active: vec![0, 1],
+            ours: vec![],
+            foes: vec![],
+        };
+        FightReader::default().apply_battle_order(
+            &mut fight,
+            &heap,
+            &party,
+            structs.as_array().expect("structs"),
+            None,
+        );
+        assert_eq!(fight.active, vec![0, 1]);
     }
 
     // ------------------------------------------------ a real dump
@@ -812,6 +1261,52 @@ mod tests {
         }
         let _ = reader.update(&ram, &party);
         eprintln!("byPid: {}", reader.structs);
+    }
+
+    /// The real switch dumps made with the control driver: with Luke out, then after switching to
+    /// webito (slot 1 of the save party), then after switching back. The game's team-order array
+    /// moves the switched mon to the front; the reader must follow it.
+    ///
+    /// ```text
+    /// RYU_RAM_BEFORE=/tmp/ryu-t2-XXXX/ram-before.bin \
+    ///   RYU_RAM_AFTER=/tmp/ryu-t2-XXXX/ram-webito2.bin \
+    ///   RYU_RAM_BACK=/tmp/ryu-t2-XXXX/ram-back2.bin \
+    ///   RYU_ROM="$HOME/Downloads/pokimon/Boundless Black 2.nds" \
+    ///   cargo test switch_dump -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs the recorded switch RAM dumps in RYU_RAM_BEFORE/RYU_RAM_AFTER (optional RYU_RAM_BACK) and the ROM in RYU_ROM"]
+    fn switch_dump_follows_the_active_slot() {
+        let before_path =
+            std::env::var("RYU_RAM_BEFORE").expect("RYU_RAM_BEFORE: a dump with the lead out");
+        let after_path =
+            std::env::var("RYU_RAM_AFTER").expect("RYU_RAM_AFTER: a dump after switching");
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read");
+        let sp5 = crate::names::species_table(std::path::Path::new(&rom)).expect("species table");
+        let read = |path: &str| -> Fight {
+            let ram = std::fs::read(path).expect("dump");
+            let reader = FightReader::new(Some(sp5.clone()));
+            let party = save_party(&reader, &ram).expect("the dump shows no save party");
+            FightReader::new(Some(sp5.clone()))
+                .update(&ram, &party)
+                .expect("no battle read")
+        };
+        let before = read(&before_path);
+        let after = read(&after_path);
+        eprintln!("before active {:?} ours {:?}", before.active, before.ours);
+        eprintln!("after active {:?} ours {:?}", after.active, after.ours);
+        assert_eq!(before.active, vec![0], "Luke is out before the switch");
+        assert_eq!(after.active, vec![1], "webito is out after the switch");
+        assert_eq!(
+            after.ours.iter().map(|out| out.slot).collect::<Vec<_>>(),
+            vec![1],
+            "the overlay is for the mon that switched in"
+        );
+        if let Ok(back_path) = std::env::var("RYU_RAM_BACK") {
+            let back = read(&back_path);
+            eprintln!("back active {:?} ours {:?}", back.active, back.ours);
+            assert_eq!(back.active, vec![0], "switching back brings Luke out again");
+        }
     }
 
     /// The save's own PartyCore out of a dump (`ownedCopy5`: one mon's key carries the trainer

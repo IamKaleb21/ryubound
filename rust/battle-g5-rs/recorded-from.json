@@ -1,10 +1,10 @@
 {
   "unit": "rust/adapter/battleg5.ts",
   "files": 12,
-  "fingerprint": "b6a8b94ce0edac34",
+  "fingerprint": "2c434e730f7676d8",
   "file_sha256": {
     "rust/adapter/battleg5.guard.ts": "816ff51aa5b83cefcb86d5068e049cdab39a1e9455a2d01f7d1083dd78cace5c",
-    "rust/adapter/battleg5.ts": "a9a2c74550038ef859ad3a145992f61344f60e482f8bdb019d459ac8449c905d",
+    "rust/adapter/battleg5.ts": "ffc0c9bdfb0cf2d0481baa45a9fa0b1e3fc00895037f600d9457c2ef976bb4e5",
     "shared/forms.mjs": "1fcd16ea468414597333a26d058ee8fb938e60e4f40666cb54796348c0e792e0",
     "shared/gen4save.mjs": "56d0d7086542a9b4a7490107f3e95c1f884d705932a936daffe549995ae0609c",
     "shared/hackprofiles.mjs": "2249a6600294328f3212f81e8180f61545a37b0a8c76be7ebaa838fa7ac8f4be",
@@ -33,11 +33,11 @@
     "LC_MESSAGES": null,
     "LANG": "en_US.UTF-8"
   },
-  "cases": 144,
-  "cases_hash": "4663d0f07f5bed1a",
+  "cases": 191,
+  "cases_hash": "578635920d33ad29",
   "coverage": {
-    "lines": 5399,
-    "reached": 1861,
+    "lines": 5401,
+    "reached": 1866,
     "files": [
       {
         "file": "rust/adapter/battleg5.guard.ts",
@@ -47,9 +47,9 @@
       },
       {
         "file": "rust/adapter/battleg5.ts",
-        "lines": 452,
-        "reached": 449,
-        "missed": "408-410"
+        "lines": 454,
+        "reached": 454,
+        "missed": ""
       },
       {
         "file": "shared/forms.mjs",
@@ -113,7 +113,7 @@
       }
     ]
   },
-  "generated": 144,
+  "generated": 191,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],
@@ -147,7 +147,7 @@
       "record",
       ".",
       "--inputs",
-      "/tmp/opencode/battleg5-inputs.jsonl"
+      "gen/live-orders.jsonl"
     ],
     "cwd": "."
   }
