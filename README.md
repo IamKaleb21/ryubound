@@ -52,10 +52,15 @@ symlink, menu entry and icon); the old `~/.local/share/ryu/backups` are never to
 ## Build
 
 ```sh
-cd rust/ryu-desktop
-cargo build --release
+cd rust
+cargo build --release -p ryu-desktop
 ./target/release/ryu-desktop
 ```
+
+`rust/` is a Cargo workspace (`ryu-core`, `ryu-frontend`, `ryu-relay`, `ryu-desktop`) with one
+`Cargo.lock` and one `target/`; `cargo test --workspace` runs every member's tests. The
+rust-anything ports (`pk5-rs`, `party5-rs`, `battle5-rs`, `battle-g5-rs`) stay outside it: each one
+is built and gated on its own, and the app uses them as plain dependencies.
 
 The core must be next to the binary, in `~/.local/share/ryubound/`, in the old
 `~/.local/share/ryu/`, or — in the repository — at

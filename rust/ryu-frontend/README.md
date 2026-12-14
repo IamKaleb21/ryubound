@@ -15,18 +15,18 @@ cargo build --release
 ```
 
 System SDL3 (≥ 3.2) must be installed; the crate links it dynamically.
-`rust/ryu-frontend/target/` is gitignored.
+The crate is a member of the `rust/` workspace, so the binary lands in `rust/target/` (gitignored).
 
 ## Run
 
 ```sh
-./target/release/ryu-frontend <core.so> <rom.nds>
+../target/release/ryu-frontend <core.so> <rom.nds>
 ```
 
 Example with the local core and a ROM kept outside the repo:
 
 ```sh
-./target/release/ryu-frontend \
+../target/release/ryu-frontend \
   ../../tools/native/linux-x64/melondsds_libretro.so \
   "$HOME/Downloads/Boundless Black 2.nds"
 ```
@@ -34,7 +34,7 @@ Example with the local core and a ROM kept outside the repo:
 Headless (no window, no audio; useful in CI or over SSH):
 
 ```sh
-./target/release/ryu-frontend <core.so> <rom.nds> --headless 600
+../target/release/ryu-frontend <core.so> <rom.nds> --headless 600
 ```
 
 If the window cannot be created the binary prints the SDL error and falls back
@@ -64,7 +64,7 @@ Smoke test against a real save (use a copy: the save is written back on exit):
 
 ```sh
 cp "my game.sav" /tmp/test.sav
-./target/release/ryu-frontend <core.so> <rom.nds> --sav /tmp/test.sav \
+../target/release/ryu-frontend <core.so> <rom.nds> --sav /tmp/test.sav \
   --headless 3000 --tap a:90 --shot /tmp/last.ppm
 ```
 

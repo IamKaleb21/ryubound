@@ -42,7 +42,7 @@ fi
 (cd "$repo/rust/ryu-desktop" && cargo build --release)
 
 mkdir -p "$app_dir" "$bin_dir" "$data/applications" "$data/icons/hicolor/scalable/apps"
-install -m 755 "$repo/rust/ryu-desktop/target/release/ryu-desktop" "$app_dir/ryubound"
+install -m 755 "$repo/rust/target/release/ryu-desktop" "$app_dir/ryubound"
 install -m 644 "$core" "$app_dir/melondsds_libretro.so"
 ln -sf "$app_dir/ryubound" "$bin_dir/ryubound"
 # The menu entry runs the installed binary by its full path, so it works even when ~/.local/bin is not on PATH.

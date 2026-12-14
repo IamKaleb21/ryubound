@@ -1,4 +1,5 @@
 # Build output
+rust/target/
 rust/*/target/
 node_modules/
 *.node
