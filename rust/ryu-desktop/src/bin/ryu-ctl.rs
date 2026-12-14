@@ -1,12 +1,18 @@
-//! Talk to one `ryu-frontend --control <socket>` session: `ryu-ctl <socket> <command…>`.
+//! Talk to one `ryu-desktop --headless --control <socket>` session: `ryu-ctl <socket> <command…>`.
 //!
 //! The command is the words joined by spaces, exactly as `control::parse` reads them; the reply is
 //! one JSON line, printed untouched. Exit status is 1 when the session answered `"ok": false`, so a
 //! shell script can stop on a refused command.
+//!
+//! The control socket is a Unix socket, so this binary has nothing to do on platforms without one:
+//! it prints an error and exits non-zero there.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
+#[cfg(unix)]
 fn main() {
     if let Err(err) = run() {
         eprintln!("ryu-ctl: {err}");
@@ -14,6 +20,7 @@ fn main() {
     }
 }
 
+#[cfg(unix)]
 fn run() -> Result<(), String> {
     let mut argv = std::env::args().skip(1);
     let socket = argv
@@ -48,4 +55,10 @@ fn run() -> Result<(), String> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ryu-ctl: the control socket is a Unix socket, not available on this platform");
+    std::process::exit(2);
 }

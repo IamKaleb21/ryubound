@@ -104,11 +104,6 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Start the background thread. It keeps trying to connect for the life of the program.
-    pub fn spawn(cfg: RelayConfig) -> Relay {
-        Self::spawn_inbox(cfg).0
-    }
-
     /// Start the background thread and also return what the room sends back: the relay's
     /// `snapshot` and `presence` messages, unchanged.
     pub fn spawn_inbox(cfg: RelayConfig) -> (Relay, Receiver<String>) {

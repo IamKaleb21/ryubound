@@ -5,17 +5,25 @@
 //! core) and never looks at the webview: the page's refresh only decides how often it reads the
 //! mailbox.
 //!
-//! Three pieces of the loop live beside this file and hang off this module (the binary's `main` is
-//! the shell's file, and these are the emulator's own): [`audio`] wraps the core's sound in the
-//! queue-fill clock, [`pad`] polls gilrs with souldew's mapping and [`feed`] reads this player's
-//! state for the page and the relay.
+//! The emulator-host modules hang off this one: [`audio`] wraps the core's sound in the queue-fill
+//! clock, [`feed`] reads this player's state for the page and the relay, [`report`] and [`ram`]
+//! read the game out of memory, [`sram`] owns the battery save, [`script`] holds the input script,
+//! [`net`] is the relay client, [`control`] is the closed-loop driver and [`headless`] runs the
+//! emulator without a window. The keyboard and gamepad mappings live in the crate's `input` and
+//! `pad` modules.
 
-#[path = "audio.rs"]
 pub mod audio;
-#[path = "feed.rs"]
+pub mod clock;
+#[cfg(unix)]
+pub mod control;
 pub mod feed;
-#[path = "pad.rs"]
-pub mod pad;
+pub mod headless;
+pub mod net;
+mod ram;
+pub mod report;
+pub mod script;
+mod species;
+pub mod sram;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,11 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use retro_rs::Emulator;
 use retro_rs::input::{Input, Pointer};
-use ryu_frontend::Pusher;
-use ryu_frontend::pad::Hotkey;
 
+use self::audio::Pusher;
 use crate::frame::{self, FORMAT_XRGB8888, Frame, Header};
 use crate::hub::{Controls, Hub};
+use crate::pad::{self, Hotkey};
 
 /// What the emulator thread needs to start.
 pub struct Config {
@@ -38,9 +46,9 @@ pub struct Config {
     pub sav: Option<PathBuf>,
     /// Hold this joypad button for a few frames every `every` frames (the bench's way past the title).
     pub tap: Option<(u32, u64)>,
-    /// A scripted session's input (`ryu_frontend::script`): the same lines `ryu-frontend --script`
-    /// holds, so a walk into the grass can be replayed in the window.
-    pub script: Vec<ryu_frontend::script::Step>,
+    /// A scripted session's input (`script`): the same lines `--headless --script` holds, so a walk
+    /// into the grass can be replayed in the window.
+    pub script: Vec<script::Step>,
     /// The speed the session starts at: 1×, or 2–4× (souldew's turbo) without pressing the pad.
     pub speed: u8,
     /// A savestate to jump to once the core is loaded (a driver's `battle-start.state`), so a check can
@@ -51,10 +59,10 @@ pub struct Config {
     /// This player's name on the relay and in the page's panel.
     pub player: String,
     /// Relay to send this player's state to and receive the room's from (None: play alone).
-    pub relay: Option<ryu_frontend::net::RelayConfig>,
+    pub relay: Option<net::RelayConfig>,
 }
 
-/// Frames a tapped button stays held, as `ryu-frontend --tap` does.
+/// Frames a tapped button stays held, as the old frontend's tap did.
 const TAP_HOLD: u64 = 6;
 
 /// Start the emulator thread; it stops when `running` goes false.
@@ -97,7 +105,7 @@ impl Playback {
                 eprintln!("pause: {}", if self.paused { "paused" } else { "running" });
             }
             Hotkey::Turbo => {
-                self.speed = ryu_frontend::pad::turbo_after_step(self.speed);
+                self.speed = pad::turbo_after_step(self.speed);
                 eprintln!("turbo: {}x", self.speed);
             }
         }
@@ -126,11 +134,11 @@ fn backup_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("RYU_BACKUP_DIR").map(PathBuf::from)
 }
 
-fn relay_from_env(player: &str) -> Option<ryu_frontend::net::RelayConfig> {
+fn relay_from_env(player: &str) -> Option<net::RelayConfig> {
     let url = std::env::var("RYU_RELAY")
         .ok()
         .filter(|url| !url.is_empty())?;
-    Some(ryu_frontend::net::RelayConfig {
+    Some(net::RelayConfig {
         url,
         room: std::env::var("RYU_ROOM").unwrap_or_else(|_| "boundless".into()),
         player: std::env::var("RYU_PLAYER").unwrap_or_else(|_| player.to_string()),
@@ -148,7 +156,7 @@ fn run(
     // A timestamped copy of the save before the session touches it, as the window's frontend does.
     let backup_dir = config.backup_dir.clone().or_else(backup_dir_from_env);
     if let (Some(sav), Some(dir)) = (&config.sav, &backup_dir) {
-        match ryu_frontend::sram::backup(dir, sav) {
+        match sram::backup(dir, sav) {
             Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
             Ok(None) => eprintln!(
                 "backup: {} does not exist yet; nothing to copy",
@@ -158,7 +166,7 @@ fn run(
         }
     }
     if let Some(sav) = &config.sav {
-        match ryu_frontend::sram::load(&mut emu, sav) {
+        match sram::load(&mut emu, sav) {
             Ok(0) => eprintln!(
                 "battery save: {} not found; starting without one",
                 sav.display()
@@ -198,7 +206,7 @@ fn run(
     let mut saver = config
         .sav
         .as_ref()
-        .map(|sav| ryu_frontend::sram::Saver::new(sav, fps).seeded(emu.save_ram()));
+        .map(|sav| sram::Saver::new(sav, fps).seeded(emu.save_ram()));
 
     let relay = config.relay.clone().or_else(|| {
         let from_env = relay_from_env(&config.player);
@@ -237,10 +245,10 @@ fn run(
         let mask = controls.mask()
             | device.mask
             | tap_mask(frames + 1, config.tap)
-            | ryu_frontend::script::mask_at(&config.script, frames + 1);
+            | script::mask_at(&config.script, frames + 1);
         let pointer = controls.touch().map(|point| Pointer(vec![point]));
         let inputs = [Input {
-            joypad: Some(ryu_frontend::input::buttons_from_mask(mask)),
+            joypad: Some(crate::input::buttons_from_mask(mask)),
             pointer,
             ..Input::default()
         }];
@@ -333,7 +341,7 @@ fn run(
     eprintln!("emulator: stopped after {frames} frames");
 }
 
-/// The joypad mask of the bench's periodic tap: `ryu-frontend --tap <button>:<every>`.
+/// The joypad mask of the bench's periodic tap: `<button>:<every>`.
 #[must_use]
 fn tap_mask(frame: u64, tap: Option<(u32, u64)>) -> u16 {
     match tap {
@@ -352,7 +360,7 @@ fn unix_ns(now: SystemTime) -> u64 {
 }
 
 /// The core's fps when it reports something usable, 60 otherwise.
-fn sane_fps(fps: f64) -> f64 {
+pub(crate) fn sane_fps(fps: f64) -> f64 {
     if fps.is_finite() && fps > 1.0 {
         fps
     } else {
@@ -360,11 +368,19 @@ fn sane_fps(fps: f64) -> f64 {
     }
 }
 
+/// DS main RAM seen through the core's memory map, or its system RAM as fallback.
+pub(crate) fn ram_view(emu: &Emulator) -> ram::RamView<'_> {
+    match emu.memory_ref(ram::DS_RAM_START as usize) {
+        Ok(data) if !data.is_empty() => ram::RamView::new(data, ram::RamSource::MemoryMap),
+        _ => ram::RamView::new(emu.system_ram_ref(), ram::RamSource::SystemRam),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const A: u32 = ryu_frontend::input::libretro_id::A;
+    const A: u32 = crate::input::libretro_id::A;
 
     #[test]
     fn the_tap_holds_a_few_frames_each_period() {

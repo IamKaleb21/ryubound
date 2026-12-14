@@ -66,6 +66,7 @@ impl Resampler {
     }
 
     /// Output frames per input frame as it stands.
+    #[cfg(test)]
     #[must_use]
     pub fn ratio(&self) -> f64 {
         self.ratio
@@ -271,7 +272,7 @@ mod tests {
         );
     }
 
-    /// One video tick's worth of the core's samples, as `ryu-frontend`'s loop drains them.
+    /// One video tick's worth of the core's samples, as the emulator loop drains them.
     fn tick_block(fps: f64, sample_rate: f64, produced_ratio: f64) -> Vec<i16> {
         let frames = (sample_rate * produced_ratio / fps).round() as usize;
         vec![0i16; frames * 2]

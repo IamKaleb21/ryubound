@@ -4,15 +4,17 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Ryubound: Boundless Black 2 with friends — the game and the Binder panel in one Tauri 2 window"
+default-run = "ryu-desktop"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 gilrs = "0.11.2"
+memmap2 = "0.9.12"
 retro-rs = { version = "0.7.1", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ryu-core = { version = "0.1.0", path = "../ryu-core" }
-ryu-frontend = { version = "0.1.0", path = "../ryu-frontend" }
 ryu-relay = { version = "0.1.0", path = "../ryu-relay" }
 sdl3 = "0.23"
 serde = { version = "1", features = ["derive"] }
@@ -21,4 +23,4 @@ signal-hook = "0.4.6"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1.54.2", features = ["rt", "net"] }
-tungstenite = "0.30.0"
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }

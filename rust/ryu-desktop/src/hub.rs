@@ -164,15 +164,15 @@ pub struct Controls {
     /// The core's frame size as `width << 16 | height` (the page speaks in those pixels).
     frame: AtomicU32,
     /// Hotkey presses to act on once (T and P are switches, not buttons).
-    switches: Mutex<Vec<ryu_frontend::pad::Hotkey>>,
+    switches: Mutex<Vec<crate::pad::Hotkey>>,
 }
 
-/// The switch a page key carries, as ryu-frontend's keyboard does: `T` turbo, `P` pause.
+/// The switch a page key carries, as the keyboard map does: `T` turbo, `P` pause.
 #[must_use]
-fn switch_of(code: &str) -> Option<ryu_frontend::pad::Hotkey> {
+fn switch_of(code: &str) -> Option<crate::pad::Hotkey> {
     match code {
-        "KeyT" => Some(ryu_frontend::pad::Hotkey::Turbo),
-        "KeyP" => Some(ryu_frontend::pad::Hotkey::Pause),
+        "KeyT" => Some(crate::pad::Hotkey::Turbo),
+        "KeyP" => Some(crate::pad::Hotkey::Pause),
         _ => None,
     }
 }
@@ -202,7 +202,7 @@ impl Controls {
 
     /// The hotkeys pressed since the last call, in press order.
     #[must_use]
-    pub fn take_switches(&self) -> Vec<ryu_frontend::pad::Hotkey> {
+    pub fn take_switches(&self) -> Vec<crate::pad::Hotkey> {
         self.switches
             .lock()
             .map(|mut switches| std::mem::take(&mut *switches))
@@ -331,7 +331,7 @@ mod tests {
         controls.set_key("KeyT", true);
         assert_eq!(
             controls.take_switches(),
-            vec![ryu_frontend::pad::Hotkey::Turbo]
+            vec![crate::pad::Hotkey::Turbo]
         );
         assert!(
             controls.take_switches().is_empty(),
@@ -346,7 +346,7 @@ mod tests {
         controls.set_key("KeyP", true);
         assert_eq!(
             controls.take_switches(),
-            vec![ryu_frontend::pad::Hotkey::Pause]
+            vec![crate::pad::Hotkey::Pause]
         );
         assert_eq!(controls.mask(), 0, "the switches are not game buttons");
     }

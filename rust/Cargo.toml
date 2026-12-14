@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["ryu-core", "ryu-frontend", "ryu-relay", "ryu-desktop"]
+members = ["ryu-core", "ryu-relay", "ryu-desktop"]
 # The rust-anything ports stay standalone: each one is generated, built and gated on its own, with
 # its own lockfile. They must not be members either, because every port enables `global-allocator`
 # by default and a workspace-wide build would unify that feature into the app, registering several

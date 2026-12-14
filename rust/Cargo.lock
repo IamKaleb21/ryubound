@@ -3204,9 +3204,10 @@ name = "ryu-desktop"
 version = "0.1.0"
 dependencies = [
  "gilrs",
+ "memmap2",
  "retro-rs",
+ "rustls",
  "ryu-core",
- "ryu-frontend",
  "ryu-relay",
  "sdl3",
  "serde",
@@ -3216,19 +3217,6 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
- "tungstenite 0.30.0",
-]
-
-[[package]]
-name = "ryu-frontend"
-version = "0.1.0"
-dependencies = [
- "memmap2",
- "retro-rs",
- "rustls",
- "ryu-core",
- "sdl3",
- "serde_json",
  "tungstenite 0.30.0",
 ]
 
