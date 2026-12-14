@@ -1,4 +1,4 @@
-/* ryu — the whole look: the binder (proposal C) around the game screen.
+/* Ryubound — the whole look: the binder (proposal C) around the game screen.
  *
  * EVERY THEME VALUE IS ONE OF THE VARIABLES UNDER :root. Change a value there and the whole window
  * follows: no rule below holds a colour, a radius or a spacing step of its own. The rules further

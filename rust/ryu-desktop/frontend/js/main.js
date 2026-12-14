@@ -6,7 +6,7 @@ addEventListener('unhandledrejection', () => { globalThis.__ryuErrors += 1; });
 // The boot: two screens in one page, the launcher's form and the game with its panel.
 //
 // Query switches, all of them optional:
-//   ?mode=game          open straight on the game (the spike's `ryu <core> <rom> --bench …` run)
+//   ?mode=game          open straight on the game (the spike's `ryubound <core> <rom> --bench …` run)
 //   ?transport=ws|ipc   how frames travel (the game screen uses `ws` in the app)
 //   ?ws_port=&ws_token= the loopback socket the backend opened for this session
 //   ?bench=1            hide the panel and report numbers (what `--bench` measures)

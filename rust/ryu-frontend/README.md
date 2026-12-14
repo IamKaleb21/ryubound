@@ -85,7 +85,7 @@ With `--sav`, the battery save is treated as the player's real save:
   flushed to disk (`fsync`), and the file is then renamed over the save, so a
   crash never leaves a half-written save. A failed write removes its `.tmp`.
 
-The app passes `~/.local/share/ryu/backups` as the backup dir.
+The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 
 The build is a debug build by default; melonDS DS runs much slower unoptimized,
 so use `--release` for playable speed.

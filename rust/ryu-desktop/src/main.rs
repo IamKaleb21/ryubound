@@ -1,9 +1,9 @@
-//! ryu: Boundless Black 2 in one Tauri window — the launcher, the game on a WebGL2 canvas and the
+//! Ryubound: Boundless Black 2 in one Tauri window — the launcher, the game on a WebGL2 canvas and the
 //! room's teams beside it, all of it one HTML page the user can restyle.
 //!
 //! ```text
-//! ryu                         # the launcher: ROM, save, name, room, Play
-//! ryu <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
+//! ryubound                    # the launcher: ROM, save, name, room, Play
+//! ryubound <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
 //!     [--script <file>] [--speed <1|2|3|4>]
 //! ```
 //!
@@ -45,7 +45,7 @@ const AUDIO_QUEUE_SECS: f64 = 0.5;
 const AUDIO_QUEUE: f64 = SAMPLE_RATE * 2.0 * AUDIO_QUEUE_SECS;
 
 /// Window title.
-const TITLE: &str = "ryu";
+const TITLE: &str = "Ryubound";
 
 /// The bench taps A every this many frames, as `ryu-frontend --tap a:90` does.
 const BENCH_TAP: (u32, u64) = (ryu_frontend::input::libretro_id::A, 90);
@@ -58,10 +58,10 @@ const APP_SIZE: (f64, f64) = (1180.0, 840.0);
 
 fn main() -> Result<(), String> {
     // Started from the app menu, nothing printed here reaches a terminal: every line of stderr also
-    // goes to `$XDG_STATE_HOME/ryu/ryu.log`, so a session's problem can be read afterwards.
+    // goes to `$XDG_STATE_HOME/ryubound/ryubound.log`, so a session's problem can be read afterwards.
     match log::install() {
-        Ok(path) => eprintln!("ryu: logging to {}", path.display()),
-        Err(err) => eprintln!("ryu: no log file ({err}); stderr only"),
+        Ok(path) => eprintln!("ryubound: logging to {}", path.display()),
+        Err(err) => eprintln!("ryubound: no log file ({err}); stderr only"),
     }
     let args = parse_args(std::env::args().skip(1))?;
 
@@ -381,7 +381,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         }),
         count => {
             return Err(format!(
-                "usage: ryu [<core.so> <rom.nds> [--sav <file>]] [--transport ipc|ws] \
+                "usage: ryubound [<core.so> <rom.nds> [--sav <file>]] [--transport ipc|ws] \
 [--bench <seconds>] [--png <path>] [--script <file>] [--speed <1|2|3|4>] (got {count} paths)"
             ));
         }
@@ -389,22 +389,22 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     if game.is_none() {
         if bench.is_some() {
             return Err(
-                "--bench needs the core and the ROM: ryu <core.so> <rom.nds> --bench 20".into(),
+                "--bench needs the core and the ROM: ryubound <core.so> <rom.nds> --bench 20".into(),
             );
         }
         if sav.is_some() {
             return Err(
-                "--sav needs the core and the ROM: ryu <core.so> <rom.nds> --sav <file>".into(),
+                "--sav needs the core and the ROM: ryubound <core.so> <rom.nds> --sav <file>".into(),
             );
         }
         if script.is_some() {
             return Err(
-                "--script needs the core and the ROM: ryu <core.so> <rom.nds> --script <file>".into(),
+                "--script needs the core and the ROM: ryubound <core.so> <rom.nds> --script <file>".into(),
             );
         }
         if load_state.is_some() {
             return Err(
-                "--load-state needs the core and the ROM: ryu <core.so> <rom.nds> --load-state <file>"
+                "--load-state needs the core and the ROM: ryubound <core.so> <rom.nds> --load-state <file>"
                     .into(),
             );
         }
@@ -695,7 +695,7 @@ fn quit_on_signals(handle: tauri::AppHandle) -> std::io::Result<()> {
         .name("ryu-signals".into())
         .spawn(move || {
             if let Some(signal) = signals.forever().next() {
-                eprintln!("ryu: signal {signal}, quitting");
+                eprintln!("ryubound: signal {signal}, quitting");
                 handle.exit(0);
             }
         })?;

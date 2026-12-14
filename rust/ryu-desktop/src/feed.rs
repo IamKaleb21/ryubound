@@ -73,7 +73,7 @@ pub struct Feed {
 impl Feed {
     /// Read the ROM for what a state needs, connect the relay when one was configured and start the
     /// reader thread. Every `me` the page is sent is also logged, so an installed session's state
-    /// can be followed in `ryu.log` afterwards.
+    /// can be followed in `ryubound.log` afterwards.
     pub fn new(
         rom: &Path,
         fps: f64,

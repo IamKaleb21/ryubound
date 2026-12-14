@@ -1,11 +1,11 @@
-# ryu
+# Ryubound
 
 Boundless Black 2 in one Tauri 2 window: the launcher, the game on a WebGL2 canvas and the binder
 beside it — your trainer card, your party as sleeves, the fight on screen and the room's pages. No Electron, no Node, no bundler — `cargo build` compiles the backend and embeds
 `frontend/` as the page, and that folder is the whole front end.
 
 ```
- ┌──────────────────────────────┐        ┌── ryu (one process) ──────────────────────────────┐
+ ┌──────────────────────────────┐        ┌── Ryubound (one process) ──────────────────────────────┐
  │ frontend/index.html          │ invoke │ start_game → emu.rs: the core on its own thread    │
  │  style.css   theme variables │ ─────▶ │ stop_game  → running=false, join (the save flushes)│
  │  js/main.js  screens         │ ◀───── │ ws.rs: frames + the room's text messages           │
@@ -21,8 +21,9 @@ cd rust/ryu-desktop
 cargo run --release            # the launcher: ROM, save, name, room, Play
 ```
 
-The core has to be somewhere ryu looks: next to the binary, in `~/.local/share/ryu/`, or, in the
-repository, at `tools/native/linux-x64/melondsds_libretro.so`. The ROM must be Boundless Black 2
+The core has to be somewhere Ryubound looks: next to the binary, in `~/.local/share/ryubound/`,
+in the old `~/.local/share/ryu/`, or, in the repository, at
+`tools/native/linux-x64/melondsds_libretro.so`. The ROM must be Boundless Black 2
 (game code `IMWE`); anything else is refused with the code it found.
 
 The spike's measured mode still works and skips the launcher:
@@ -49,10 +50,16 @@ F1 (or Tab) shows and hides the binder. See [Screen layouts](#screen-layouts).
 
 | what | where |
 | --- | --- |
-| the remembered form | `~/.config/ryu/config.toml` (`$XDG_CONFIG_HOME`) |
-| backups of the save, taken before each session | `~/.local/share/ryu/backups` (`$XDG_DATA_HOME`) |
-| the core, installed | next to the binary in `~/.local/share/ryu/` |
-| the app itself, installed | `rust/packaging/linux/install.sh` puts `ryu` in `~/.local/share/ryu/ryu`, a symlink in `~/.local/bin`, and the menu entry |
+| the remembered form | `~/.config/ryubound/config.toml` (`$XDG_CONFIG_HOME`) |
+| backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
+| the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
+| the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
+| the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
+
+On the first start with no Ryubound config, `~/.config/ryu/config.toml` (the old name) is copied
+to `~/.config/ryubound/config.toml`; the old file is left in place and is no longer read after
+that. Backups taken by the old name stay in `~/.local/share/ryu/backups` — they are never moved or
+deleted; new backups go to `~/.local/share/ryubound/backups`.
 
 `config.toml` is the same TOML the egui launcher wrote — one `key = value` per line, unset paths
 left out:
@@ -190,7 +197,7 @@ CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
 ## Layout
 
 ```
- Ryu frontend (WebKitGTK)                     Rust (one process)
+ Ryubound frontend (WebKitGTK)                Rust (one process)
  ┌──────────────────────────┐   invoke     ┌──────────────────────────────────────────┐
  │ index.html + js/         │ ───────────▶ │ start_game / stop_game / set_key / set_touch │
  │  WebGL2 canvas, panel    │ ◀─────────── │ launcher_info / check_rom / remember      │

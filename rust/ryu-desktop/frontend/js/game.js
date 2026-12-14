@@ -112,7 +112,7 @@ export function createGame({ canvas, stage, onMessage, onError, layout, placehol
     ageSum: 0,
     ageMax: 0,
     renderer: gl ? gl.getParameter(gl.RENDERER) : 'canvas2d',
-    vendor: gl ? gl.getParameter(gl.VENDOR) : 'ryu',
+    vendor: gl ? gl.getParameter(gl.VENDOR) : 'Ryubound',
     version: gl ? gl.getParameter(gl.VERSION) : '2d',
   };
   const debug = gl?.getExtension('WEBGL_debug_renderer_info');

@@ -103,7 +103,7 @@ mod tests {
     }
 
     fn backup(dir: &TempDir) -> PathBuf {
-        dir.file("data/ryu/backups")
+        dir.file("data/ryubound/backups")
     }
 
     #[test]

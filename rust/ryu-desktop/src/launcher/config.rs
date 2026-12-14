@@ -1,4 +1,4 @@
-//! The remembered form, stored in `~/.config/ryu/config.toml`.
+//! The remembered form, stored in `~/.config/ryubound/config.toml`.
 //!
 //! The file is written as the TOML the egui launcher wrote (`toml::to_string_pretty` of this
 //! struct: one `key = value` line per field, a `None` left out), so an existing config keeps
@@ -71,7 +71,7 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where session backups of the save go: `~/.local/share/ryu/backups`.
+/// Where session backups of the save go: `~/.local/share/ryubound/backups`.
 #[must_use]
 pub fn backup_dir() -> PathBuf {
     backup_dir_in(&data_home())
@@ -80,26 +80,73 @@ pub fn backup_dir() -> PathBuf {
 /// `backup_dir` for an explicit data home (testable without touching `$XDG_DATA_HOME`).
 #[must_use]
 pub fn backup_dir_in(data_home: &Path) -> PathBuf {
-    data_home.join("ryu").join("backups")
+    data_home.join("ryubound").join("backups")
 }
 
-/// The config file inside an explicit config home.
+/// The config file inside an explicit config home: `$XDG_CONFIG_HOME/ryubound/config.toml`.
 #[must_use]
 pub fn config_file(config_home: &Path) -> PathBuf {
+    config_home.join("ryubound").join("config.toml")
+}
+
+/// The old config file inside an explicit config home: `$XDG_CONFIG_HOME/ryu/config.toml`.
+#[must_use]
+pub fn legacy_config_file(config_home: &Path) -> PathBuf {
     config_home.join("ryu").join("config.toml")
 }
 
+/// Load the form, copying the old `ryu/config.toml` into `path` on the first start.
+///
+/// Once `path` exists it is the only config read: later edits to the old file are ignored. The old
+/// file is never modified or removed.
+#[must_use]
+pub fn load_migrating(path: &Path, legacy: &Path) -> Config {
+    if path.is_file() {
+        return Config::load_from(path);
+    }
+    if legacy.is_file() {
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("config: cannot create {}: {err}", parent.display());
+            return Config::load_from(legacy);
+        }
+        if let Err(err) = std::fs::copy(legacy, path) {
+            eprintln!(
+                "config: cannot copy {} to {}: {err}",
+                legacy.display(),
+                path.display()
+            );
+            return Config::load_from(legacy);
+        }
+        eprintln!(
+            "config: copied {} to {}",
+            legacy.display(),
+            path.display()
+        );
+        return Config::load_from(path);
+    }
+    Config::default()
+}
+
 impl Config {
-    /// `~/.config/ryu/config.toml` (or under `$XDG_CONFIG_HOME`).
+    /// `~/.config/ryubound/config.toml` (or under `$XDG_CONFIG_HOME`).
     #[must_use]
     pub fn path() -> PathBuf {
         config_file(&config_home())
     }
 
-    /// Load the remembered form; a missing or unreadable file gives the defaults.
+    /// The old `~/.config/ryu/config.toml` (or under `$XDG_CONFIG_HOME`), read once on migration.
+    #[must_use]
+    pub fn legacy_path() -> PathBuf {
+        legacy_config_file(&config_home())
+    }
+
+    /// Load the remembered form; a missing or unreadable file gives the defaults. A first start
+    /// with no Ryubound config copies `~/.config/ryu/config.toml` if it exists.
     #[must_use]
     pub fn load() -> Config {
-        Config::load_from(&Config::path())
+        load_migrating(&Config::path(), &Config::legacy_path())
     }
 
     #[must_use]
@@ -110,7 +157,7 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Save the form, creating `~/.config/ryu` when needed.
+    /// Save the form, creating `~/.config/ryubound` when needed.
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&Config::path())
     }
@@ -294,7 +341,7 @@ mod tests {
     #[test]
     fn a_saved_form_loads_back_unchanged() {
         let dir = TempDir::new("config-roundtrip");
-        let path = dir.file("ryu/config.toml");
+        let path = dir.file("ryubound/config.toml");
         sample().save_to(&path).expect("save");
         assert!(path.exists());
         assert_eq!(Config::load_from(&path), sample());
@@ -338,12 +385,82 @@ mod tests {
     fn the_paths_follow_the_xdg_directories() {
         assert_eq!(
             config_file(Path::new("/xdg/config")),
-            PathBuf::from("/xdg/config/ryu/config.toml")
+            PathBuf::from("/xdg/config/ryubound/config.toml")
         );
         assert_eq!(
             backup_dir_in(Path::new("/xdg/data")),
-            PathBuf::from("/xdg/data/ryu/backups")
+            PathBuf::from("/xdg/data/ryubound/backups")
         );
+        assert_eq!(
+            legacy_config_file(Path::new("/xdg/config")),
+            PathBuf::from("/xdg/config/ryu/config.toml")
+        );
+    }
+
+    #[test]
+    fn the_first_start_copies_the_legacy_config() {
+        let dir = TempDir::new("config-migrate");
+        let new = config_file(&dir.file("config"));
+        let legacy = legacy_config_file(&dir.file("config"));
+        sample().save_to(&legacy).expect("save legacy");
+
+        let loaded = load_migrating(&new, &legacy);
+
+        assert_eq!(loaded, sample());
+        assert!(new.is_file(), "the config was copied to the new place");
+        assert_eq!(
+            std::fs::read_to_string(&new).expect("new"),
+            std::fs::read_to_string(&legacy).expect("legacy")
+        );
+    }
+
+    #[test]
+    fn once_migrated_the_legacy_file_is_ignored() {
+        let dir = TempDir::new("config-migrated-once");
+        let new = config_file(&dir.file("config"));
+        let legacy = legacy_config_file(&dir.file("config"));
+        sample().save_to(&legacy).expect("save legacy");
+        let _ = load_migrating(&new, &legacy);
+        let mut changed = sample();
+        changed.name = "Gary".to_string();
+        changed.save_to(&legacy).expect("change legacy");
+
+        let loaded = load_migrating(&new, &legacy);
+
+        assert_eq!(loaded, sample(), "the migrated copy wins from then on");
+    }
+
+    #[test]
+    fn a_ryubound_config_wins_over_the_legacy_one() {
+        let dir = TempDir::new("config-both");
+        let new = config_file(&dir.file("config"));
+        let legacy = legacy_config_file(&dir.file("config"));
+        sample().save_to(&legacy).expect("save legacy");
+        let mut mine = sample();
+        mine.name = "May".to_string();
+        mine.save_to(&new).expect("save new");
+
+        let loaded = load_migrating(&new, &legacy);
+
+        assert_eq!(loaded.name, "May");
+        assert_eq!(
+            Config::load_from(&legacy).name,
+            "Ash",
+            "the legacy file is never rewritten"
+        );
+    }
+
+    #[test]
+    fn without_either_file_the_defaults_are_used_and_nothing_is_written() {
+        let dir = TempDir::new("config-none");
+        let new = config_file(&dir.file("config"));
+        let legacy = legacy_config_file(&dir.file("config"));
+
+        let loaded = load_migrating(&new, &legacy);
+
+        assert_eq!(loaded, Config::default());
+        assert!(!new.exists(), "no empty config is created");
+        assert!(!legacy.exists());
     }
 
     /// The bytes `toml::to_string_pretty` writes for `sample()`; pinning them keeps the new

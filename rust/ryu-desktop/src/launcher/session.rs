@@ -47,7 +47,7 @@ mod tests {
                 "ws://192.168.1.5:7878/ws".to_string()
             },
             host,
-            backup_dir: PathBuf::from("/data/ryu/backups"),
+            backup_dir: PathBuf::from("/data/ryubound/backups"),
         }
     }
 
@@ -55,7 +55,7 @@ mod tests {
     fn the_session_starts_with_no_bench_tap_and_a_backup_directory() {
         let config = emu_config(&play(true));
         assert_eq!(config.tap, None);
-        assert_eq!(config.backup_dir, Some(PathBuf::from("/data/ryu/backups")));
+        assert_eq!(config.backup_dir, Some(PathBuf::from("/data/ryubound/backups")));
         assert_eq!(config.rom, PathBuf::from("/games/boundless.nds"));
         assert_eq!(config.sav, Some(PathBuf::from("/games/boundless.sav")));
         assert_eq!(config.player, "Misty");

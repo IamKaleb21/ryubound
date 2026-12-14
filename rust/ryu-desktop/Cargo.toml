@@ -3,7 +3,7 @@ name = "ryu-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Tauri 2 spike: Boundless Black 2 on a WebGL2 canvas fed by the Rust backend (ryu)"
+description = "Ryubound: Boundless Black 2 with friends — the game and the Binder panel in one Tauri 2 window"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

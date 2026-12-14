@@ -1,10 +1,11 @@
 //! Everything the app prints to stderr also goes to a small file, so a problem seen in the installed
 //! app can be read afterwards.
 //!
-//! Started from the app menu, ryu's stderr goes nowhere: a panic in a thread, a reader that stops or
+//! Started from the app menu, Ryubound's stderr goes nowhere: a panic in a thread, a reader that stops or
 //! a sound clock that cannot keep up disappear with the terminal that is not there. This module tees
-//! file descriptor 2 into `$XDG_STATE_HOME/ryu/ryu.log` (`~/.local/state/ryu/ryu.log` by default)
-//! and keeps the newest megabyte, leaving the previous one beside it as `ryu.log.1`. stderr still
+//! file descriptor 2 into `$XDG_STATE_HOME/ryubound/ryubound.log` (`~/.local/state/ryubound/ryubound.log`
+//! by default) and keeps the newest megabyte, leaving the previous one beside it as
+//! `ryubound.log.1`. stderr still
 //! receives every byte.
 //!
 //! The redirection itself is Unix (a pipe and `dup2`); elsewhere the app keeps writing to stderr and
@@ -16,12 +17,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// The log file's name inside the state directory's `ryu` folder.
-pub const FILE: &str = "ryu.log";
+/// The log file's name inside the state directory's `ryubound` folder.
+pub const FILE: &str = "ryubound.log";
 /// Most bytes one log holds before it is rotated.
 pub const LIMIT: u64 = 1 << 20;
 
-/// The directory of the log: `$XDG_STATE_HOME/ryu`, else `$HOME/.local/state/ryu`; `None` when
+/// The directory of the log: `$XDG_STATE_HOME/ryubound`, else `$HOME/.local/state/ryubound`; `None` when
 /// neither variable names a place to write.
 #[must_use]
 pub fn dir(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
@@ -32,7 +33,7 @@ pub fn dir(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathB
             home.filter(|value| !value.is_empty())
                 .map(|value| PathBuf::from(value).join(".local/state"))
         })?;
-    Some(state.join("ryu"))
+    Some(state.join("ryubound"))
 }
 
 /// The log file for the running system's environment.
@@ -194,11 +195,11 @@ mod tests {
     fn the_log_lives_in_the_state_directory_or_under_home() {
         assert_eq!(
             dir(Some(OsStr::new("/state")), Some(OsStr::new("/home/ana"))),
-            Some(PathBuf::from("/state/ryu"))
+            Some(PathBuf::from("/state/ryubound"))
         );
         assert_eq!(
             dir(None, Some(OsStr::new("/home/ana"))),
-            Some(PathBuf::from("/home/ana/.local/state/ryu")),
+            Some(PathBuf::from("/home/ana/.local/state/ryubound")),
             "the default the user's log is read from"
         );
         assert_eq!(dir(Some(OsStr::new("")), Some(OsStr::new(""))), None);
@@ -249,6 +250,6 @@ mod tests {
     #[test]
     fn the_default_limit_is_a_megabyte() {
         assert_eq!(LIMIT, 1_048_576);
-        assert_eq!(FILE, "ryu.log");
+        assert_eq!(FILE, "ryubound.log");
     }
 }

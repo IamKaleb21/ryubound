@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=ryu
+Name=Ryubound
 GenericName=Boundless Black 2 with friends
 Comment=Play Boundless Black 2 and see your friends' teams live
-Exec=ryu
-Icon=ryu
+Exec=ryubound
+Icon=ryubound
 Terminal=false
 Categories=Game;Emulator;
 Keywords=pokemon;boundless;nds;nuzlocke;
-StartupWMClass=ryu
+StartupWMClass=ryubound
