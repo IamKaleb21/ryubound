@@ -1,0 +1,23 @@
+# Build output
+rust/*/target/
+node_modules/
+*.node
+
+# rust-anything working files (each crate's own .gitignore covers the rest)
+.rust-anything/
+
+# Never commit games, saves or states: you play your own legally obtained ROM.
+*.nds
+*.sav
+*.dsv
+*.state
+# ...except the tiny synthetic test images battle5-rs generates (gen/fixtures.mjs): no game data in them.
+!rust/battle5-rs/gen/fixtures/*.nds
+
+# The emulator core is installed next to the app, not versioned (see README).
+tools/
+
+# Local agent/editor state
+.atl/
+.engram/
+odd/
