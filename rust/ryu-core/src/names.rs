@@ -893,7 +893,7 @@ fn deaccent(c: char) -> &'static str {
 
 /// The National Dex name keys of every language the games came out in, one per line as
 /// `<number> <key>`, in the order souldew's `gen3SpeciesMap` builds its map (English first, so an
-/// earlier language's spelling wins). Generated from `shared/data/pokeapi.json` (`names.en`, `de`,
+/// earlier language's spelling wins). Generated from `data/source/pokeapi.json` (`names.en`, `de`,
 /// `fr`, `es`, `it`) through [`name_key`].
 const DEX_KEYS: &str = "
 1 BULBASAUR

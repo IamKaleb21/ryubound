@@ -1,7 +1,7 @@
 //! A move by its number: name, type, power and damage class, as a Gen 5 game has them.
 //!
-//! The data is embedded, generated from souldew's own table (`shared/data/moves.json` and
-//! `shared/data/pokeapi.json`, both built from PokéAPI) by `data/gen-moves.mjs` into `data/moves.txt`
+//! The data is embedded, generated from souldew's own table (`data/source/moves.json` and
+//! `data/source/pokeapi.json`, both built from PokéAPI) by `data/gen-moves.mjs` into `data/moves.txt`
 //! – 742 moves, the last one PokéAPI's. Type and power are the ones *Gen 5* uses (72 moves differ
 //! from the newest data: Vine Whip is 35, not 45); the class is Gen 5's own per-move one.
 //!

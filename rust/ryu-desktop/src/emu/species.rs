@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-/// souldew's offset for a hack's own species (`FAKEMON` in `rust/adapter/party5.ts`).
+/// souldew's offset for a hack's own species (`FAKEMON` in `ryu-core`'s `port/party5.rs`).
 pub const FAKEMON: u32 = 20000;
 
 /// Reported species number → name, from the `sp5` table and the ROM's names by game number.

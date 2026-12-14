@@ -254,7 +254,7 @@ impl PartyTracker {
 ///
 /// `name` – the species' name – is not in here: it needs the ROM's own name bank
 /// (`names::species_names`), which the party reader does not hold. The caller that has it sets
-/// `member["name"]` (`ryu-frontend`'s `report.rs` does exactly that).
+/// `member["name"]` (`ryu-desktop`'s `emu/report.rs` does exactly that).
 pub fn party_json(party: &[Mon]) -> Value {
     party
         .iter()

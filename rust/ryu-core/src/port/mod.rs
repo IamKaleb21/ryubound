@@ -8,6 +8,11 @@
 //! [`js`] and [`utf16`] are the one shared copy of the rust-anything glue the ports used. The
 //! recorded `cases.jsonl` fixtures move with their modules and are replayed by the test-only
 //! [`replay`] module.
+//!
+//! The doc comments cite the TypeScript adapters (`rust/adapter/*.ts`) and souldew's JavaScript
+//! (`shared/...`) the ports were generated and checked against. Neither is in the tree any more:
+//! souldew's files are in its repository, and the adapters, the original port crates and the
+//! JavaScript oracle are in this repository's history up to commit 377951e.
 
 pub mod battle5;
 pub mod battle_g5;

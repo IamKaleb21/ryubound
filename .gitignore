@@ -1,11 +1,6 @@
 # Build output
 rust/target/
-rust/*/target/
 node_modules/
-*.node
-
-# rust-anything working files (each crate's own .gitignore covers the rest)
-.rust-anything/
 
 # Never commit games, saves or states: you play your own legally obtained ROM.
 *.nds

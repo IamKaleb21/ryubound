@@ -13,14 +13,14 @@ third-party works.
 
 What came from souldew:
 
-- `shared/` — souldew's JavaScript live parser and game data (Gen 5 party and battle reading,
-  Gen 6/7 reading, Gen 4 save reading, forms, stats, NDS helpers, move and PokéAPI data), used as
-  the test oracle for the Rust ports.
-- `rust/adapter/` — the TypeScript reference of the Gen 5 decoders and the recordings the Rust
-  ports are compared against.
-- `rust/pk5-rs/`, `rust/party5-rs/`, `rust/battle5-rs/`, `rust/battle-g5-rs/` — Rust ports of
-  those TypeScript/JavaScript decoders (via rust-anything), and the game-state reading in
-  `rust/ryu-core/` derived from them.
+- `rust/ryu-core/src/port/` — Rust ports of souldew's Gen 5 party and battle readers (its
+  JavaScript live parser, via rust-anything), and the game-state reading in `rust/ryu-core/`
+  derived from souldew's code.
+- `rust/ryu-core/tests/cases/` — cases recorded from souldew's original readers, replayed as
+  regression tests.
+- `rust/ryu-core/data/source/` — souldew's bundled move and PokéAPI data (see PokeAPI below).
+- Earlier revisions of this repository (up to commit 377951e) also carried souldew's JavaScript
+  and the TypeScript adapters the ports were checked against.
 - Conventions adopted from souldew's player: the gamepad mapping defaults, turbo and pause steps,
   and the save-backup approach.
 
@@ -39,7 +39,8 @@ this work).
 
 - Project: PokeAPI (https://pokeapi.co)
 - Data license: BSD-3-Clause; Pokémon sprites and names belong to their respective owners.
-- Usage: move data is kept in `shared/data/`; sprites are **fetched at runtime** from PokeAPI's
+- Usage: move data is kept in `rust/ryu-core/data/source/` and embedded through
+  `rust/ryu-core/data/*.txt`; sprites are **fetched at runtime** from PokeAPI's
   public sprite tree by National Dex number and are never bundled with or stored in the
   application.
 
@@ -47,8 +48,8 @@ this work).
 
 - Project: rust-anything
 - License: MIT
-- Usage: development tooling that records the JavaScript/TypeScript oracle's behavior and diffs
-  the generated Rust ports against those recordings. It is not part of the runtime.
+- Usage: development tooling that generated the Rust ports in `rust/ryu-core/src/port/` and
+  recorded the cases in `rust/ryu-core/tests/cases/`. It is not part of the build or the runtime.
 
 ## Trademarks and game data
 

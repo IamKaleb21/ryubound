@@ -57,10 +57,9 @@ cargo build --release -p ryu-desktop
 ./target/release/ryu-desktop
 ```
 
-`rust/` is a Cargo workspace (`ryu-core`, `ryu-frontend`, `ryu-relay`, `ryu-desktop`) with one
-`Cargo.lock` and one `target/`; `cargo test --workspace` runs every member's tests. The
-rust-anything ports (`pk5-rs`, `party5-rs`, `battle5-rs`, `battle-g5-rs`) stay outside it: each one
-is built and gated on its own, and the app uses them as plain dependencies.
+`rust/` is a Cargo workspace of three crates (`ryu-core`, `ryu-relay`, `ryu-desktop`) with one
+`Cargo.lock` and one `target/`; `cargo test --workspace` runs every member's tests, including the
+replay of the cases recorded from souldew's original readers.
 
 The core must be next to the binary, in `~/.local/share/ryubound/`, in the old
 `~/.local/share/ryu/`, or — in the repository — at
@@ -126,26 +125,21 @@ The screen-layout details and the panel's message contract are in
 
 ```
 rust/
-  ryu-desktop/   the Tauri 2 app: launcher, game canvas, Binder, local WebSocket transport
+  ryu-desktop/   the Tauri 2 app: launcher, game canvas, Binder, the libretro host (audio,
+                 input, gamepads, saves, relay client) and the headless control driver
   ryu-relay/     the WebSocket relay and the live teams page (embedded in the binary)
-  ryu-frontend/  the libretro frontend library: SDL3 audio, input, gamepads, relay client, saves
-  ryu-core/      game-state reading from the ROM and DS RAM: party, battle, progress, type chart
-  pk5-rs/        Rust port of the Pokémon decryption (napi-rs)
-  party5-rs/     Rust port of the Gen 5 party reader (napi-rs)
-  battle5-rs/    Rust port of the Gen 5 battle-code reader (napi-rs)
-  battle-g5-rs/  Rust port of the Gen 5 battle struct reader (napi-rs)
-  adapter/       the TypeScript side of those ports, compared against the Rust ones
+  ryu-core/      game-state reading from the ROM and DS RAM: party, battle, progress, type chart;
+                 no I/O. `src/port/` holds the Gen 5 readers ported from souldew, and
+                 `tests/cases/` the cases recorded from the originals, replayed by `cargo test`
   packaging/     Linux install script, desktop entry and icon
-  RULES.md       the behavior rules every Rust port must keep
-shared/          souldew's JavaScript, used as the test oracle for the Rust ports
+  RULES.md       the behavior rules the ported readers must keep
 tools/           the local emulator core (gitignored, never versioned)
 ```
 
-`rust/adapter/` holds the TypeScript reference for each port; `rust-anything` records the JS
-oracle's behavior and diffs the Rust port against those recordings (see `rust/RULES.md` for the
-rules the port must keep). `shared/` is souldew's original JavaScript (live save/RAM parsing and
-game data) and is used as the oracle, not shipped as the app's code — the app runs the Rust
-implementation.
+The Gen 5 readers in `ryu-core/src/port/` were generated from souldew's JavaScript with
+rust-anything and checked against recordings of the originals. Those recordings stay as the
+regression suite; the JavaScript and the TypeScript adapters are in the history up to commit
+377951e.
 
 ## Credits
 
@@ -153,11 +147,10 @@ Ryubound descends from [souldew](https://github.com/souldewapp/souldew) (Nuzlock
 tracker with built-in emulators, GPL-3.0, Copyright (C) 2026 souldew contributors). From souldew
 come:
 
-- the JavaScript live parser and game data kept in `shared/` (Gen 5 party and battle reading,
-  Gen 6/7 reading, Gen 4 saves, forms, stats, NDS helpers, move and PokéAPI data);
-- the TypeScript reference in `rust/adapter/` and the Rust ports generated from it
-  (`pk5-rs`, `party5-rs`, `battle5-rs`, `battle-g5-rs`, and the game-state reading in
-  `ryu-core`);
+- the Gen 5 party and battle readers in `rust/ryu-core/src/port/`, ported from souldew's
+  JavaScript live parser, and the rest of the game-state reading in `ryu-core` derived from it
+  (ROM names, types, places, type chart, catch rate, level caps);
+- the move and PokéAPI data in `rust/ryu-core/data/source/`;
 - conventions adopted from its player: the gamepad mapping defaults, turbo and pause steps, and
   the save-backup approach.
 
