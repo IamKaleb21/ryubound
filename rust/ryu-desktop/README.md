@@ -6,7 +6,7 @@ beside it — your trainer card, your party as sleeves, the fight on screen and 
 
 ```
  ┌──────────────────────────────┐        ┌── Ryubound (one process) ──────────────────────────────┐
- │ frontend/index.html          │ invoke │ start_game → emu.rs: the core on its own thread    │
+ │ frontend/index.html          │ invoke │ start_game → emu/: the core on its own thread      │
  │  style.css   theme variables │ ─────▶ │ stop_game  → running=false, join (the save flushes)│
  │  js/main.js  screens         │ ◀───── │ ws.rs: frames + the room's text messages           │
  │  js/game.js  WebGL2 canvas   │  ws    │ hub.rs: a mailbox one frame deep                   │
@@ -38,6 +38,8 @@ cargo run --release -- <core.so> <rom.nds> --sav <copy.sav> --transport ws --ben
 | `--transport ipc\|ws` | how the page takes frames (default `ipc`; the app uses `ws`) |
 | `--bench <seconds>` | tap A every 90 frames, print a line a second, then one `BENCH` line and quit |
 | `--png <file>` | let the page save its own canvas there once, ~10 s in |
+| `--script <file>` | hold buttons over frame ranges (see [Headless and control](#headless-and-control)) |
+| `--load-state <file>` | start from this savestate instead of the game's save |
 
 Controls: arrows move, X = A, Z = B, S = X, A = Y, Q = L, W = R, Enter = Start, Right Shift =
 Select, the mouse on the bottom screen is the touch screen, and a gamepad uses souldew's defaults
@@ -45,6 +47,85 @@ Select, the mouse on the bottom screen is the touch screen, and a gamepad uses s
 
 Layout: F2 opens the screens menu, F3 steps through the layouts, F4 swaps the two screens,
 F1 (or Tab) shows and hides the binder. See [Screen layouts](#screen-layouts).
+
+## Headless and control
+
+`--headless` runs the emulator without a window, the webview or an audio device. It keeps the old
+command-line frontend's shape (`<core.so> <rom.nds>` followed by options) and adds `--headless`:
+
+```sh
+cargo run --release -- --headless <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>] \
+  [--control <socket>] [--script <file>] [--load-state <file>]
+```
+
+| flag | meaning |
+| --- | --- |
+| `--headless` | run without a window; needs the core and the ROM |
+| `--sav <file>` | load this battery save before the first frame and write it back while it changes and on exit (use a copy) |
+| `--backup-dir <dir>` | before loading, copy `--sav` to `<dir>/<save stem>-<YYYYmmdd-HHMMSS>.sav` (UTC), keeping the newest 10 backups per save; off when omitted |
+| `--control <socket>` | answer control commands on this Unix socket instead of running free |
+| `--script <file>` | hold buttons over frame ranges, one step per line (see below); without `--control` the run ends at the script's last frame (300 frames when there is no script) |
+| `--load-state <file>` | load this savestate after the core starts |
+
+### Closed-loop control driver
+
+With `--control <socket>`, the session stays paused between commands, so a person or an agent can
+look at the game (a PNG) and decide the next input from what it sees instead of replaying a blind
+script. Each command is one line on the Unix socket and gets one JSON line back; `ryu-ctl` is the
+small client (it prints the reply untouched and exits 1 when the reply says `"ok": false`):
+
+```sh
+ryu-desktop --headless <core.so> <rom.nds> --sav copy.sav --control /tmp/ryu.sock &
+ryu-ctl /tmp/ryu.sock step 600 a
+ryu-ctl /tmp/ryu.sock tap a
+ryu-ctl /tmp/ryu.sock shot /tmp/frame.png
+ryu-ctl /tmp/ryu.sock state
+ryu-ctl /tmp/ryu.sock ram /tmp/ram.bin
+ryu-ctl /tmp/ryu.sock quit
+```
+
+| command | effect |
+| --- | --- |
+| `step <frames> [buttons…]` | hold the buttons for N emulated frames (`step 30 left+a`); no button is a plain run |
+| `tap <button>` | 6 frames held, 10 released |
+| `shot <png path>` | the game frame as a PNG (never a desktop screenshot) |
+| `state` | contract v2's `me` JSON, read now (see [The messages the binder reads](#the-messages-the-binder-reads)) |
+| `ram <path>` | DS main RAM (4 MB from `0x02000000`) |
+| `save-state <path>` | `retro_serialize` the whole console |
+| `load-state <path>` | `retro_unserialize` it back |
+| `frame` | the frame count |
+| `quit` | write the battery save and stop |
+
+The control socket is a Unix socket: on Windows the `ryu-ctl` binary prints an error and exits
+non-zero. `shot` writes its PNG with a dependency-free encoder, and `--script` takes the same lines
+as the windowed mode:
+
+```text
+# get past the title screen, then walk down for a second
+1-1500   a@90
+1600-1660 down
+```
+
+`<button>@<n>` taps the button for 6 frames every `n` frames inside the range instead of holding
+it; `a`, `b`, `x`, `y`, `l`, `r`, `start`, `select`, `up`, `down`, `left` and `right` are accepted,
+`#` starts a comment and blank lines are ignored.
+
+### Save safety
+
+With `--sav`, the battery save is treated as the player's real save:
+
+* **Backup first.** With `--backup-dir`, the file is copied to
+  `<dir>/<stem>-<YYYYmmdd-HHMMSS>.sav` (UTC timestamp) before it is loaded, and only the newest 10
+  backups of that save are kept. The copy is itself written atomically.
+* **Written while playing.** Every ~5 s of emulated frames (the core's fps × 5) the emulator
+  compares the core's save memory with what it last wrote and writes only if they differ.
+* **Written on exit.** The same check runs at the end, so quitting a session that never saved
+  leaves the file untouched.
+* **Atomic writes.** The bytes go to `<save>.tmp` in the same directory, are flushed to disk
+  (`fsync`), and the file is then renamed over the save, so a crash never leaves a half-written
+  save. A failed write removes its `.tmp`.
+
+The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 
 ## Where things live
 
@@ -61,8 +142,7 @@ to `~/.config/ryubound/config.toml`; the old file is left in place and is no lon
 that. Backups taken by the old name stay in `~/.local/share/ryu/backups` — they are never moved or
 deleted; new backups go to `~/.local/share/ryubound/backups`.
 
-`config.toml` is the same TOML the egui launcher wrote — one `key = value` per line, unset paths
-left out:
+`config.toml` is one `key = value` per line, unset paths left out:
 
 ```toml
 rom = "/games/Boundless Black 2.nds"
@@ -203,12 +283,12 @@ CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
  │  WebGL2 canvas, panel    │ ◀─────────── │ launcher_info / check_rom / remember      │
  │  rAF loop, 1 texture     │   binary ws  │ ws.rs ─┐                                  │
  │  panel from JSON         │ ◀─────────── │        ├─ hub: one-frame mailbox          │
- └──────────────────────────┘   + JSON     │ emu.rs ┘  retro-rs, melonDS DS, 59.826 fps│
-                                           │ audio: ryu-frontend's SDL queue (main)    │
+ └──────────────────────────┘   + JSON     │ emu/   ┘  retro-rs, melonDS DS, 59.826 fps│
+                                           │ audio: emu's SDL queue (main)             │
                                            └──────────────────────────────────────────┘
 ```
 
-- **The core owns a thread and a clock.** `emu.rs` creates the `retro-rs` emulator on its own thread
+- **The core owns a thread and a clock.** `emu/mod.rs` creates the `retro-rs` emulator on its own thread
   and paces itself with the core's fps; it never looks at the webview. Frames go into `hub.rs`, a
   mailbox exactly one frame deep: publishing over a frame nobody took counts it as dropped, so a
   slow page can never make the backend queue or slow down.
@@ -221,7 +301,7 @@ CSP that ever gets added must carry `img-src https://raw.githubusercontent.com`.
   form says so (bound before anything starts, so a busy port is reported), then starts the core
   thread and the socket; `stop_game` sets `running = false` and joins the thread, which is what
   writes the battery save.
-- **Audio lives in Rust.** `ryu-frontend`'s SDL queue is opened on the main thread and the emulator
+- **Audio lives in Rust.** `emu::audio`'s SDL queue is opened on the main thread and the emulator
   thread only holds a `Pusher`; audio never shares the transport being measured and its underruns
   are counters instead of something to listen for.
 

@@ -1,16 +1,17 @@
 //! This player's state for the page and the relay, and the room's back to the page.
 //!
-//! The reading is [`ryu_frontend::report::AsyncReporter`]'s: it runs on its own thread, because the
-//! battle heap's read takes ~50 ms and the emulator thread must never wait for it. This module
-//! decides what to send and when: the `me` message and the relay's `state` only when they change,
-//! and the relay's `snapshot`/`presence` messages untouched.
+//! The reading is [`super::report::AsyncReporter`]'s: it runs on its own thread, because the battle
+//! heap's read takes ~50 ms and the emulator thread must never wait for it. This module decides what
+//! to send and when: the `me` message and the relay's `state` only when they change, and the relay's
+//! `snapshot`/`presence` messages untouched.
 
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use retro_rs::Emulator;
-use ryu_frontend::net::{self, Relay, RelayConfig};
-use ryu_frontend::report::{AsyncReporter, Reporter};
+
+use super::net::{self, Relay, RelayConfig};
+use super::report::{AsyncReporter, Reporter};
 
 use crate::hub::Hub;
 

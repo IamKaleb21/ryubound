@@ -6,7 +6,7 @@ use super::addr;
 use super::config::Config;
 use super::rom;
 
-/// Everything `ryu_frontend::run` needs, decided from the form.
+/// Everything `emu::headless::run` (and the windowed session) needs, decided from the form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Play {
     pub core: PathBuf,

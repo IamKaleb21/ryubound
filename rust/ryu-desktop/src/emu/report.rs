@@ -6,8 +6,8 @@
 //! from the ROM's text archives, so a hack reads with its own names.
 //!
 //! The reading is stateful ([`PartyTracker`] keeps the clone and faint state between reads), which
-//! is why it lives behind [`Reporter`] instead of being a pure function, and why both front ends
-//! share it: the window's own loop and ryu-desktop's emulator thread read the game exactly the same.
+//! is why it lives behind [`Reporter`] instead of being a pure function, and why the page, the relay
+//! and the control driver all read the game exactly the same.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,8 +17,42 @@ use std::time::Instant;
 use retro_rs::Emulator;
 use serde_json::{Value, json};
 
-use crate::net;
-use crate::{checked_zone, ram, ram_view, species, team_summary};
+use super::net;
+use super::{ram, ram_view, species};
+
+/// A zone id the ROM knows, with its place name. Without the ROM's table the id passes as is; with
+/// it, ids the table does not name (boot-time noise, zones with no sign) are dropped.
+fn checked_zone(
+    zone: Option<u16>,
+    places: Option<&ryu_core::places::Places>,
+) -> (Option<u16>, Option<&str>) {
+    match (zone, places) {
+        (Some(z), Some(places)) => match places.name(z) {
+            Some(name) => (Some(z), Some(name)),
+            None => (None, None),
+        },
+        (zone, _) => (zone, None),
+    }
+}
+
+/// One line per read: `#1 BULBA Lv11 33/33, ...`, with `(dead)` on the fallen.
+fn team_summary(team: &[ryu_core::party::Mon]) -> String {
+    team.iter()
+        .map(|m| {
+            let name = if m.nickname.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", m.nickname)
+            };
+            let dead = if m.dead { " (dead)" } else { "" };
+            format!(
+                "#{}{name} Lv{} {}/{}{dead}",
+                m.species, m.level, m.hp, m.max_hp
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Reads this player's state every `every` frames, prints it, and hands it to whoever asks.
 pub struct Reporter {
@@ -130,24 +164,6 @@ impl Reporter {
     #[must_use]
     pub fn every(&self) -> u64 {
         self.every
-    }
-
-    /// Read the game when this frame is due and return the state; `None` when it is not due or when
-    /// no team has been read yet.
-    ///
-    /// The state borrows the place name from the ROM's table, so it is meant to be serialized (or
-    /// sent) right away.
-    pub fn poll<'a>(&'a mut self, emu: &Emulator, frame: u64) -> Option<net::State<'a>> {
-        if !self.due(frame) {
-            return None;
-        }
-        self.read(ram_view(emu), frame)
-    }
-
-    /// Whether `frame` is one this reporter reads on.
-    #[must_use]
-    pub fn due(&self, frame: u64) -> bool {
-        frame.is_multiple_of(self.every)
     }
 
     /// Read the game now, whatever the frame: the control driver's `state` command asks on demand.
@@ -519,12 +535,6 @@ impl AsyncReporter {
         })
     }
 
-    /// Emulated frames between two reads.
-    #[must_use]
-    pub fn every(&self) -> u64 {
-        self.due.every
-    }
-
     /// Send a RAM copy to the reader when this frame is due. Call it only after a frame was stepped,
     /// so a paused loop never re-reads the game.
     pub fn read(&mut self, emu: &Emulator, frame: u64) {
@@ -885,6 +895,49 @@ mod tests {
         assert_eq!(
             cap_json(b"IMWE", Some(200)),
             json!({ "boss": "Champion", "level": 74 })
+        );
+    }
+
+    #[test]
+    fn checked_zone_passes_ids_without_a_table() {
+        assert_eq!(checked_zone(Some(443), None), (Some(443), None));
+        assert_eq!(checked_zone(None, None), (None, None));
+    }
+
+    #[test]
+    #[ignore = "needs the ROM: RYU_ROM=<Boundless Black 2.nds>"]
+    fn checked_zone_drops_ids_the_rom_does_not_name() {
+        let rom = std::env::var("RYU_ROM").expect("RYU_ROM");
+        let places =
+            ryu_core::places::Places::from_file(std::path::Path::new(&rom)).expect("places");
+        assert_eq!(
+            checked_zone(Some(443), Some(&places)),
+            (Some(443), Some("Pueblo Ocre"))
+        );
+        assert_eq!(
+            checked_zone(Some(37980), Some(&places)),
+            (None, None),
+            "boot-time noise"
+        );
+    }
+
+    #[test]
+    fn team_summary_marks_the_dead() {
+        let mon = |species, nickname: &str, hp, dead| ryu_core::party::Mon {
+            key: String::new(),
+            species,
+            nickname: nickname.into(),
+            level: 7,
+            hp,
+            max_hp: 22,
+            is_egg: false,
+            item: None,
+            dead,
+            ..Default::default()
+        };
+        assert_eq!(
+            team_summary(&[mon(1, "BULBA", 22, false), mon(887, "", 0, true)]),
+            "#1 BULBA Lv7 22/22, #887 Lv7 0/22 (dead)"
         );
     }
 }

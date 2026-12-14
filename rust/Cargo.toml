@@ -1,5 +1,3 @@
 [workspace]
 resolver = "3"
-members = ["ryu-core", "ryu-frontend", "ryu-relay", "ryu-desktop"]
-# The souldew ports are plain modules in ryu-core now, so no crate is excluded from the workspace.
-exclude = []
+members = ["ryu-core", "ryu-relay", "ryu-desktop"]

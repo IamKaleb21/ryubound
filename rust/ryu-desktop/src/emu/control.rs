@@ -2,7 +2,7 @@
 //! an agent can look at the game (a PNG) and decide the next input from what it sees, instead of
 //! replaying a blind script.
 //!
-//! `ryu-frontend <core> <rom> --sav <copy> --control <socket>` stays paused between commands and
+//! `ryu-desktop --headless <core> <rom> --sav <copy> --control <socket>` stays paused between commands and
 //! answers each on its own line (`ryu-ctl <socket> <command...>` prints the JSON reply):
 //!
 //! ```text
@@ -23,10 +23,15 @@ use std::path::{Path, PathBuf};
 
 use retro_rs::Emulator;
 use retro_rs::input::Input;
+use retro_rs::libretro::retro_pixel_format::{
+    self, RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565, RETRO_PIXEL_FORMAT_XRGB8888,
+};
 use serde_json::{Value, json};
 
-use crate::report::Reporter;
-use crate::{input, net, png, ram_view};
+use super::report::Reporter;
+use super::{net, ram, ram_view, script, sram};
+use crate::input;
+use crate::png;
 
 /// Frames a `tap` holds its button, and then leaves it released.
 const TAP_HOLD: u64 = 6;
@@ -78,7 +83,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let mut buttons = 0u16;
             for spec in words {
                 for one in spec.split('+') {
-                    let id = crate::script::button_id(one)
+                    let id = script::button_id(one)
                         .ok_or_else(|| format!("step: unknown button {one:?}"))?;
                     buttons |= 1 << id;
                 }
@@ -90,7 +95,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             if words.next().is_some() {
                 return Err("tap takes one button".to_string());
             }
-            let id = crate::script::button_id(one)
+            let id = script::button_id(one)
                 .ok_or_else(|| format!("tap: unknown button {one:?}"))?;
             Ok(Command::Tap { button: id })
         }
@@ -117,6 +122,65 @@ fn no_more<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<(), String> {
 /// Why a command could not run, in the words the reply carries.
 type Failure = String;
 
+/// Convert the core framebuffer into ARGB8888 pixels.
+fn convert(
+    src: &[u8],
+    pitch: usize,
+    width: usize,
+    height: usize,
+    format: retro_pixel_format,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let bytes_per_pixel = if format == RETRO_PIXEL_FORMAT_XRGB8888 {
+        4
+    } else {
+        2
+    };
+    for y in 0..height {
+        let start = y * pitch;
+        let Some(row) = src.get(start..start + width * bytes_per_pixel) else {
+            break;
+        };
+        if bytes_per_pixel == 4 {
+            let (pixels4, _) = row.as_chunks::<4>();
+            for px in pixels4 {
+                let value = u32::from_le_bytes(*px);
+                out.push(0xFF00_0000 | (value & 0x00FF_FFFF));
+            }
+        } else {
+            let (pixels2, _) = row.as_chunks::<2>();
+            for px in pixels2 {
+                let value = u16::from_le_bytes(*px);
+                out.push(match format {
+                    RETRO_PIXEL_FORMAT_RGB565 => argb8888(
+                        u32::from((value >> 11) & 0x1F),
+                        u32::from((value >> 5) & 0x3F),
+                        u32::from(value & 0x1F),
+                    ),
+                    RETRO_PIXEL_FORMAT_0RGB1555 => argb8888(
+                        u32::from((value >> 10) & 0x1F),
+                        u32::from((value >> 5) & 0x1F),
+                        u32::from(value & 0x1F),
+                    ),
+                    _ => 0xFF00_0000,
+                });
+            }
+        }
+    }
+}
+
+/// Expand 5- and 6-bit channels to 8 bits and pack an opaque ARGB8888 pixel.
+fn argb8888(r: u32, g: u32, b: u32) -> u32 {
+    fn expand5(value: u32) -> u32 {
+        (value << 3) | (value >> 2)
+    }
+    fn expand6(value: u32) -> u32 {
+        (value << 2) | (value >> 4)
+    }
+    0xFF00_0000 | (expand5(r) << 16) | (expand6(g) << 8) | expand5(b)
+}
+
 /// Everything one control session owns.
 pub struct Session {
     pub frame: u64,
@@ -131,7 +195,7 @@ impl Session {
         &mut self,
         command: Command,
         emu: &mut Emulator,
-        saver: &mut Option<crate::sram::Saver>,
+        saver: &mut Option<sram::Saver>,
     ) -> Value {
         let result = match command {
             Command::Step { frames, buttons } => self.step(emu, saver, frames, buttons),
@@ -170,7 +234,7 @@ impl Session {
     fn step(
         &mut self,
         emu: &mut Emulator,
-        saver: &mut Option<crate::sram::Saver>,
+        saver: &mut Option<sram::Saver>,
         frames: u64,
         buttons: u16,
     ) -> Result<Value, Failure> {
@@ -199,7 +263,7 @@ impl Session {
         let pitch = emu.framebuffer_pitch();
         let format = emu.pixel_format();
         let mut pixels = Vec::with_capacity(width * height);
-        emu.peek_framebuffer(|src| crate::convert(src, pitch, width, height, format, &mut pixels))
+        emu.peek_framebuffer(|src| convert(src, pitch, width, height, format, &mut pixels))
             .map_err(|err| format!("no frame to save: {err:?}"))?;
         let bytes = png::encode(&pixels, width, height);
         std::fs::write(path, &bytes)
@@ -228,8 +292,8 @@ impl Session {
         let view = ram_view(emu);
         let bytes = view
             .bytes_at(
-                crate::ram::DS_RAM_START,
-                (crate::ram::DS_RAM_END - crate::ram::DS_RAM_START) as usize,
+                ram::DS_RAM_START,
+                (ram::DS_RAM_END - ram::DS_RAM_START) as usize,
             )
             .unwrap_or_default()
             .to_vec();
@@ -266,7 +330,7 @@ pub fn serve(
     emu: &mut Emulator,
     socket: &Path,
     reporter: Reporter,
-    mut saver: Option<crate::sram::Saver>,
+    mut saver: Option<sram::Saver>,
 ) -> Result<(), String> {
     // A stale socket file from a killed session would refuse the bind.
     let _ = std::fs::remove_file(socket);
@@ -298,7 +362,7 @@ fn talk(
     stream: &UnixStream,
     session: &mut Session,
     emu: &mut Emulator,
-    saver: &mut Option<crate::sram::Saver>,
+    saver: &mut Option<sram::Saver>,
 ) -> Result<(), String> {
     let mut writer = stream.try_clone().map_err(|err| format!("control: {err}"))?;
     let reader = BufReader::new(stream);
@@ -400,5 +464,41 @@ mod tests {
                 .map(|line| parse(line))
                 .collect();
         assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+    }
+
+    #[test]
+    fn rgb565_converts_to_opaque_argb() {
+        use retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_RGB565;
+        // 0xF800 = pure red, 0x07E0 = pure green, 0x001F = pure blue.
+        let src: Vec<u8> = [0xF800u16, 0x07E0, 0x001F, 0xFFFF]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        convert(&src, 8, 4, 1, RETRO_PIXEL_FORMAT_RGB565, &mut out);
+        assert_eq!(
+            out,
+            vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF]
+        );
+    }
+
+    #[test]
+    fn rgb565_honours_row_pitch() {
+        use retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_RGB565;
+        // One row of two pixels padded to a 8-byte pitch.
+        let src = [0x00u8, 0xF8, 0xFF, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD];
+        let mut out = Vec::new();
+        convert(&src, 8, 2, 1, RETRO_PIXEL_FORMAT_RGB565, &mut out);
+        assert_eq!(out, vec![0xFFFF_0000, 0xFFFF_FFFF]);
+    }
+
+    #[test]
+    fn xrgb8888_converts_to_argb() {
+        use retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_XRGB8888;
+        // XRGB8888 little-endian bytes are B, G, R, X.
+        let src = [0x11u8, 0x22, 0x33, 0x00];
+        let mut out = Vec::new();
+        convert(&src, 4, 1, 1, RETRO_PIXEL_FORMAT_XRGB8888, &mut out);
+        assert_eq!(out, vec![0xFF33_2211]);
     }
 }

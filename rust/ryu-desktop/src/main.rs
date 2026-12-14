@@ -4,12 +4,16 @@
 //! ```text
 //! ryubound                    # the launcher: ROM, save, name, room, Play
 //! ryubound <core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] [--bench <secs>] [--png <path>]
-//!     [--script <file>] [--speed <1|2|3|4>]
+//!     [--script <file>] [--speed <1|2|3|4>] [--load-state <file>]
+//! ryubound --headless <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>]
+//!     [--control <socket>] [--script <file>] [--load-state <file>]
 //! ```
 //!
 //! Two paths open the window straight on the game with that core and ROM: that is the spike's mode
 //! (and what `--bench` and `--png` use), and it skips the launcher entirely. With no paths the
 //! window opens on the launcher, which starts and stops sessions through the page's commands.
+//! `--headless` runs the emulator without a window, the webview or an audio device: the closed-loop
+//! control driver (`--control <socket>` + `ryu-ctl`) and scripted runs (`--script <file>`).
 
 mod emu;
 mod frame;
@@ -17,6 +21,7 @@ mod hub;
 mod input;
 mod launcher;
 mod log;
+mod pad;
 mod png;
 mod stats;
 mod ws;
@@ -38,7 +43,8 @@ use stats::{BenchLine, Report};
 const SAMPLE_RATE: f64 = 32728.0;
 
 /// Seconds of stereo samples the audio thread may hold: slack for a busy webview before it plays
-/// silence (0.5 s is what `ryu-frontend` keeps; a miss shows up as an `audio_underruns` tick).
+/// silence (0.5 s keeps the audio clock's target fill in the middle; a miss shows up as an
+/// `audio_underruns` tick).
 const AUDIO_QUEUE_SECS: f64 = 0.5;
 
 /// The queue length in samples at [`SAMPLE_RATE`].
@@ -47,8 +53,8 @@ const AUDIO_QUEUE: f64 = SAMPLE_RATE * 2.0 * AUDIO_QUEUE_SECS;
 /// Window title.
 const TITLE: &str = "Ryubound";
 
-/// The bench taps A every this many frames, as `ryu-frontend --tap a:90` does.
-const BENCH_TAP: (u32, u64) = (ryu_frontend::input::libretro_id::A, 90);
+/// The bench taps A every this many frames, as the old frontend's `--tap a:90` did.
+const BENCH_TAP: (u32, u64) = (input::libretro_id::A, 90);
 
 /// The page when a game is already running (`--bench`, `--png`, or two paths on the command line).
 const GAME_SIZE: (f64, f64) = (780.0, 980.0);
@@ -64,16 +70,19 @@ fn main() -> Result<(), String> {
         Err(err) => eprintln!("ryubound: no log file ({err}); stderr only"),
     }
     let args = parse_args(std::env::args().skip(1))?;
+    if args.headless {
+        return run_headless(&args);
+    }
 
     // SDL audio lives on the main thread; an emulator thread only ever holds a queue writer.
-    let player = match ryu_frontend::AudioPlayer::open(SAMPLE_RATE, AUDIO_QUEUE as usize) {
+    let player = match emu::audio::AudioPlayer::open(SAMPLE_RATE, AUDIO_QUEUE as usize) {
         Ok(player) => Some(player),
         Err(err) => {
             eprintln!("audio disabled: {err}");
             None
         }
     };
-    let audio = player.as_ref().map(ryu_frontend::AudioPlayer::pusher);
+    let audio = player.as_ref().map(emu::audio::AudioPlayer::pusher);
 
     let app = Arc::new(App {
         audio,
@@ -174,7 +183,7 @@ fn main() -> Result<(), String> {
 /// Everything the commands and the reporter share.
 struct App {
     /// The audio queue of this process: a clone goes to whichever emulator thread runs.
-    audio: Option<ryu_frontend::Pusher>,
+    audio: Option<emu::audio::Pusher>,
     /// The game that is running, if any (the launcher starts and stops these).
     session: Mutex<Option<Session>>,
     /// The port of the relay this process hosts, once a room was created. The relay thread lives
@@ -292,12 +301,18 @@ struct Args {
     bench: Option<u64>,
     /// Let the page save its canvas here once (a PNG in the run's scratch directory).
     png: Option<PathBuf>,
-    /// A scripted session's input, as `ryu-frontend --script` reads it (a walk into the grass).
+    /// A scripted session's input, as `--headless --script` reads it (a walk into the grass).
     script: Option<PathBuf>,
     /// The speed the session starts at: 1× by default, 4× for a turbo run.
     speed: u8,
     /// Start from this savestate instead of the game's save (a driver's `battle-start.state`).
     load_state: Option<PathBuf>,
+    /// Run without a window: the closed-loop driver or a scripted headless run.
+    headless: bool,
+    /// Headless only: where timestamped backups of `--sav` go before the session.
+    backup_dir: Option<PathBuf>,
+    /// Headless only: answer control commands on this Unix socket.
+    control: Option<PathBuf>,
 }
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -309,12 +324,28 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut script = None;
     let mut speed = 1;
     let mut load_state = None;
+    let mut headless = false;
+    let mut backup_dir = None;
+    let mut control = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--sav" => {
                 sav = Some(PathBuf::from(
                     argv.next()
                         .ok_or_else(|| "--sav needs a path".to_string())?,
+                ));
+            }
+            "--headless" => headless = true,
+            "--backup-dir" => {
+                backup_dir = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--backup-dir needs a path".to_string())?,
+                ));
+            }
+            "--control" => {
+                control = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| "--control needs a socket path".to_string())?,
                 ));
             }
             "--png" => {
@@ -381,12 +412,20 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         }),
         count => {
             return Err(format!(
-                "usage: ryubound [<core.so> <rom.nds> [--sav <file>]] [--transport ipc|ws] \
-[--bench <seconds>] [--png <path>] [--script <file>] [--speed <1|2|3|4>] (got {count} paths)"
+                "usage: ryubound [<core.so> <rom.nds> [--sav <file>] [--transport ipc|ws] \
+[--bench <seconds>] [--png <path>] [--script <file>] [--speed <1|2|3|4>] [--load-state <file>]] \
+[--headless <core.so> <rom.nds> [--sav <file>] [--backup-dir <dir>] [--control <socket>] \
+[--script <file>] [--load-state <file>]] (got {count} paths)"
             ));
         }
     };
     if game.is_none() {
+        if headless {
+            return Err(
+                "--headless needs the core and the ROM: ryubound --headless <core.so> <rom.nds>"
+                    .into(),
+            );
+        }
         if bench.is_some() {
             return Err(
                 "--bench needs the core and the ROM: ryubound <core.so> <rom.nds> --bench 20".into(),
@@ -408,6 +447,34 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                     .into(),
             );
         }
+        if backup_dir.is_some() {
+            return Err(
+                "--backup-dir needs --headless and the core and the ROM: ryubound --headless <core.so> <rom.nds> --backup-dir <dir>"
+                    .into(),
+            );
+        }
+        if control.is_some() {
+            return Err(
+                "--control needs --headless and the core and the ROM: ryubound --headless <core.so> <rom.nds> --control <socket>"
+                    .into(),
+            );
+        }
+    } else {
+        if headless && bench.is_some() {
+            return Err("--bench needs the window and cannot run with --headless".into());
+        }
+        if !headless && backup_dir.is_some() {
+            return Err(
+                "--backup-dir is a --headless option: ryubound --headless <core.so> <rom.nds> --backup-dir <dir>"
+                    .into(),
+            );
+        }
+        if !headless && control.is_some() {
+            return Err(
+                "--control is a --headless option: ryubound --headless <core.so> <rom.nds> --control <socket>"
+                    .into(),
+            );
+        }
     }
     Ok(Args {
         game,
@@ -417,18 +484,39 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         script,
         speed,
         load_state,
+        headless,
+        backup_dir,
+        control,
     })
+}
+
+/// Run the emulator without a window: the closed-loop driver or a scripted headless run.
+fn run_headless(args: &Args) -> Result<(), String> {
+    let game = args
+        .game
+        .as_ref()
+        .ok_or("--headless needs the core and the ROM: ryubound --headless <core.so> <rom.nds>")?;
+    let config = emu::headless::Config {
+        core: game.core.clone(),
+        rom: game.rom.clone(),
+        sav: game.sav.clone(),
+        backup_dir: args.backup_dir.clone(),
+        load_state: args.load_state.clone(),
+        script: script_steps(args)?,
+        control: args.control.clone(),
+    };
+    emu::headless::run(&config)
 }
 
 /// The scripted presses of this run, parsed once at start so a bad line is refused before the core
 /// loads.
-fn script_steps(args: &Args) -> Result<Vec<ryu_frontend::script::Step>, String> {
+fn script_steps(args: &Args) -> Result<Vec<emu::script::Step>, String> {
     let Some(path) = &args.script else {
         return Ok(Vec::new());
     };
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    ryu_frontend::script::parse(&text)
+    emu::script::parse(&text)
         .map_err(|err| format!("{}: {err}", path.display()))
         .inspect(|steps| eprintln!("script: {} steps from {}", steps.len(), path.display()))
 }
@@ -727,7 +815,7 @@ fn report(state: Arc<App>, handle: tauri::AppHandle, bench: u64) {
         let report = state.report.lock().ok().and_then(|last| last.clone());
         tick += 1;
 
-        let audio = state.audio.as_ref().map(ryu_frontend::Pusher::counters);
+        let audio = state.audio.as_ref().map(emu::audio::Pusher::counters);
         if let Some(report) = &report
             && !shown_renderer
         {
@@ -815,7 +903,7 @@ impl App {
 fn summarize(
     state: &App,
     counters: &hub::Counters,
-    audio: Option<ryu_frontend::AudioCounters>,
+    audio: Option<emu::audio::AudioCounters>,
     report: Option<&Report>,
     ticks: u64,
     emu_rate: f64,
@@ -878,6 +966,9 @@ mod tests {
             script: None,
             speed: 1,
             load_state: None,
+            headless: false,
+            backup_dir: None,
+            control: None,
         }
     }
 
@@ -986,6 +1077,61 @@ mod tests {
         assert!(args(&["c.so"]).is_err(), "one path is neither mode");
         assert!(args(&["a", "b", "c"]).is_err());
         assert!(args(&["a", "b", "--nope"]).is_err());
+    }
+
+    #[test]
+    fn headless_takes_the_old_frontend_command_shape() {
+        let parsed = args(&[
+            "--headless",
+            "c.so",
+            "r.nds",
+            "--sav",
+            "s.sav",
+            "--backup-dir",
+            "backups",
+            "--control",
+            "/tmp/s.sock",
+            "--script",
+            "grass.txt",
+            "--load-state",
+            "b.state",
+        ])
+        .expect("the headless command shape parses");
+        let game = parsed.game.as_ref().expect("a game");
+        assert_eq!(game.core, PathBuf::from("c.so"));
+        assert_eq!(game.rom, PathBuf::from("r.nds"));
+        assert_eq!(game.sav, Some(PathBuf::from("s.sav")));
+        assert!(parsed.headless);
+        assert_eq!(parsed.backup_dir, Some(PathBuf::from("backups")));
+        assert_eq!(parsed.control, Some(PathBuf::from("/tmp/s.sock")));
+        assert_eq!(parsed.script, Some(PathBuf::from("grass.txt")));
+        assert_eq!(parsed.load_state, Some(PathBuf::from("b.state")));
+        let plain = args(&["--headless", "c.so", "r.nds"]).expect("plain headless");
+        assert!(plain.headless);
+        assert_eq!(plain.backup_dir, None);
+        assert_eq!(plain.control, None);
+        assert!(args(&["--headless", "c.so"]).is_err(), "needs the ROM too");
+        assert!(args(&["--headless"]).is_err(), "needs the core and the ROM");
+        assert!(
+            args(&["c.so", "r.nds", "--control", "/tmp/s.sock"]).is_err(),
+            "--control is headless only"
+        );
+        assert!(
+            args(&["c.so", "r.nds", "--backup-dir", "backups"]).is_err(),
+            "--backup-dir is headless only"
+        );
+        assert!(
+            args(&["c.so", "r.nds", "--headless", "--bench", "20"]).is_err(),
+            "the bench needs the window"
+        );
+        assert!(
+            args(&["--headless", "c.so", "r.nds", "--control"]).is_err(),
+            "missing control socket"
+        );
+        assert!(
+            args(&["--headless", "c.so", "r.nds", "--backup-dir"]).is_err(),
+            "missing backup dir"
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub fn emu_config(play: &Play) -> emu::Config {
         load_state: None,
         backup_dir: Some(play.backup_dir.clone()),
         player: play.name.clone(),
-        relay: Some(ryu_frontend::net::RelayConfig {
+        relay: Some(crate::emu::net::RelayConfig {
             url: play.relay_url.clone(),
             room: addr::ROOM.to_string(),
             player: play.name.clone(),
