@@ -3,7 +3,7 @@
 //! Black/White and Black 2/White 2 load their battle overlay (overlay 93, 167) over the field's code for
 //! each battle, so the bytes of the battle code stand at the overlay's RAM address while a battle runs and
 //! the field's code is back when it ends (souldew `shared/live/battle5.mjs`, `codeFlag`). Where that code
-//! is in this ROM comes from the ROM's own ARM9 overlay table – the gated `battle5-rs` port finds it, which
+//! is in this ROM comes from the ROM's own ARM9 overlay table – the `port::battle5` module finds it, which
 //! is how a hack with its own game code and shifted overlays (Boundless Black 2: `IMWE`, overlay 167
 //! unchanged at `0x021998C0`, flag word `0x021B5138`) answers correctly where the English addresses.json
 //! address alone would not.
@@ -39,11 +39,11 @@ impl BattleFlag {
     /// Locate the battle flag from the ROM's own bytes. `None` for another game, or where its overlays
     /// give no single answer.
     pub fn from_rom(rom: &[u8]) -> Option<Self> {
-        let found = battle5_rs::port::gen5_battle_code(rom)?;
+        let found = crate::port::battle5::gen5_battle_code(rom)?;
         Self::from_json(&found)
     }
 
-    /// One `battle5_rs` answer (`{ addr, at, bytes, overlay, family }`) as plain fields. A number the
+    /// One `port::battle5` answer (`{ addr, at, bytes, overlay, family }`) as plain fields. A number the
     /// answer cannot hold, or a byte list that is not bytes, is no flag.
     fn from_json(v: &Value) -> Option<Self> {
         let at = v["at"].as_f64().filter(|n| n.fract() == 0.0)? as u32;
@@ -79,10 +79,10 @@ pub fn in_battle(ram: &[u8], flag: &BattleFlag) -> Option<bool> {
 mod tests {
     use super::*;
 
-    /// The synthetic ROMs `rust/battle5-rs/gen/fixtures.mjs` builds (the same ones its recording uses).
-    const B2W2: &[u8] = include_bytes!("../../battle5-rs/gen/fixtures/b2w2-plain.nds");
-    const BW: &[u8] = include_bytes!("../../battle5-rs/gen/fixtures/bw-plain.nds");
-    const OTHER_GAME: &[u8] = include_bytes!("../../battle5-rs/gen/fixtures/other-game.nds");
+    /// The synthetic ROMs `rust/ryu-core/tests/fixtures/battle5` holds (the same ones the recording uses).
+    const B2W2: &[u8] = include_bytes!("../tests/fixtures/battle5/b2w2-plain.nds");
+    const BW: &[u8] = include_bytes!("../tests/fixtures/battle5/bw-plain.nds");
+    const OTHER_GAME: &[u8] = include_bytes!("../tests/fixtures/battle5/other-game.nds");
 
     /// Main RAM with `bytes` standing at `at`.
     fn ram_with(at: u32, bytes: &[u8]) -> Vec<u8> {

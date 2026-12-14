@@ -1,6 +1,9 @@
 //! The Rust port of `rust/adapter/battle5.ts` – souldew's Gen 5 battle-flag locator
 //! (`shared/live/battle5.mjs` `gen5BattleCode`), with the ROM as the bytes the adapter hands it.
 //!
+//! Ported from souldew (https://github.com/souldewapp/souldew), GPL-3.0.
+//! Original file: `rust/battle5-rs/src/port.rs`.
+//!
 //! A Black/White or Black 2/White 2 ROM loads its battle overlay (overlay 93, 167) over the field's code
 //! for each battle, so the bytes of the battle's own code stand at the overlay's RAM address while a battle
 //! runs, and the field's code is back when it ends. Where those bytes are in this ROM comes from the ROM's
@@ -303,9 +306,9 @@ mod tests {
         gen5_battle_code(bytes).unwrap_or(Value::Null)
     }
 
-    const B2W2_PLAIN: &[u8] = include_bytes!("../gen/fixtures/b2w2-plain.nds");
-    const B2W2_BLZ: &[u8] = include_bytes!("../gen/fixtures/b2w2-blz.nds");
-    const BW_PLAIN: &[u8] = include_bytes!("../gen/fixtures/bw-plain.nds");
+    const B2W2_PLAIN: &[u8] = include_bytes!("../../tests/fixtures/battle5/b2w2-plain.nds");
+    const B2W2_BLZ: &[u8] = include_bytes!("../../tests/fixtures/battle5/b2w2-blz.nds");
+    const BW_PLAIN: &[u8] = include_bytes!("../../tests/fixtures/battle5/bw-plain.nds");
 
     #[test]
     fn locates_the_battle_code_of_a_synthetic_rom() {
@@ -338,10 +341,10 @@ mod tests {
             "flag offset 0"
         );
         // Boundless Black 2's own code, read as its base game (hackprofiles.mjs `baseCodeOf`).
-        let hack = fixture(include_bytes!("../gen/fixtures/boundless-code.nds"));
+        let hack = fixture(include_bytes!("../../tests/fixtures/battle5/boundless-code.nds"));
         assert_eq!(hack["family"], Value::from("b2w2"));
         assert_eq!(
-            fixture(include_bytes!("../gen/fixtures/other-game.nds")),
+            fixture(include_bytes!("../../tests/fixtures/battle5/other-game.nds")),
             Value::Null
         );
     }
@@ -349,22 +352,22 @@ mod tests {
     #[test]
     fn no_answer_is_none() {
         for (name, bytes) in [
-            ("tiny.nds", &include_bytes!("../gen/fixtures/tiny.nds")[..]),
+            ("tiny.nds", &include_bytes!("../../tests/fixtures/battle5/tiny.nds")[..]),
             (
                 "no-answer.nds",
-                &include_bytes!("../gen/fixtures/no-answer.nds")[..],
+                &include_bytes!("../../tests/fixtures/battle5/no-answer.nds")[..],
             ),
             (
                 "two-places.nds",
-                &include_bytes!("../gen/fixtures/two-places.nds")[..],
+                &include_bytes!("../../tests/fixtures/battle5/two-places.nds")[..],
             ),
             (
                 "out-of-ram.nds",
-                &include_bytes!("../gen/fixtures/out-of-ram.nds")[..],
+                &include_bytes!("../../tests/fixtures/battle5/out-of-ram.nds")[..],
             ),
             (
                 "bad-header.nds",
-                &include_bytes!("../gen/fixtures/bad-header.nds")[..],
+                &include_bytes!("../../tests/fixtures/battle5/bad-header.nds")[..],
             ),
             ("empty", &[][..]),
         ] {
@@ -374,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_packed_overlay_that_does_not_decompress_is_skipped() {
-        let out = fixture(include_bytes!("../gen/fixtures/bad-blz.nds"));
+        let out = fixture(include_bytes!("../../tests/fixtures/battle5/bad-blz.nds"));
         assert_eq!(
             out["overlay"],
             Value::from(167u32),

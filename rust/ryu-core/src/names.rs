@@ -410,7 +410,7 @@ fn is_species_bank(names: &[String]) -> bool {
         })
 }
 
-/// The table `party5-rs` needs to read a hack's team (souldew's `sp5`, `LiveTables.withSpecies`):
+/// The table `port::party5` needs to read a hack's team (souldew's `sp5`, `LiveTables.withSpecies`):
 /// `{"map": [game number → National Dex, 0 for a slot with no Pokémon], "fake": {"<number>": "<name>"}
 /// | null, "max": <highest species number>, "items": [item number → name] | null}`.
 ///
@@ -4149,8 +4149,8 @@ mod tests {
         let keys: Vec<&str> = table.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["map", "fake", "max", "items"]);
         assert!(species_table_from_names(&[]).is_err(), "a ROM without names has no table");
-        // The gated port takes it as its `sp5` (a window with no team reads as none).
-        let read = party5_rs::port::read_party5("00".repeat(8), Some(json!({ "sp5": table })));
+        // The `port::party5` reader takes it as its `sp5` (a window with no team reads as none).
+        let read = crate::port::party5::read_party5("00".repeat(8), Some(json!({ "sp5": table })));
         assert!(matches!(read, Ok(None)), "the party port takes the table: {read:?}");
     }
 

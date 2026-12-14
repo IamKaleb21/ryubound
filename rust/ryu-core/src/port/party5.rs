@@ -1,12 +1,15 @@
 //! The Rust port of `rust/adapter/party5.ts`, which restates souldew's Gen 5 party reading
 //! (`shared/live/parse.mjs:911–1160`) and its faint confirmation (`parse.mjs:2906–2943`).
 //!
+//! Ported from souldew (https://github.com/souldewapp/souldew), GPL-3.0.
+//! Original file: `rust/party5-rs/src/port.rs`.
+//!
 //! Bytes cross as lowercase hex; tables and session state cross as plain JSON. The original readers
 //! take a `read(addr, len)` closure and a mutable `state`; here one RAM window starts at the
 //! PartyCore header, and `confirmFaints` takes and returns its state explicitly.
 //!
-//! `decrypt_bytes` and its helpers are copied from the gated `pk5-rs` port: the crates are
-//! standalone, so the PK4/PK5 crypto lives here too.
+//! `decrypt_bytes` and its helpers are souldew's PK4/PK5 crypto (the former Pk5 port): this module
+//! carries its own copy of the decryption.
 
 #![forbid(unsafe_code)]
 
@@ -315,8 +318,8 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
         Value::String(format!("{pid:08x}-{tid}-{sid}")),
     );
     out.insert("pid".to_string(), Value::from(pid));
-    out.insert("species".to_string(), crate::js::number(species));
-    out.insert("nickname".to_string(), crate::js::utf16_string(&units));
+    out.insert("species".to_string(), crate::port::js::number(species));
+    out.insert("nickname".to_string(), crate::port::js::utf16_string(&units));
     out.insert("isEgg".to_string(), Value::Bool(is_egg));
     out.insert("item".to_string(), Value::from(item));
     if let Some(s) = sp5 {
@@ -350,7 +353,7 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
             0 => Value::String("M".to_string()),
             1 => Value::String("F".to_string()),
             2 => Value::String("-".to_string()),
-            _ => crate::js::undefined(),
+            _ => crate::port::js::undefined(),
         },
     );
     let ot_id = (u32::from(sid) << 16) | u32::from(tid);
@@ -359,15 +362,15 @@ fn pk_mon5(raw: &[u8], tables: Option<&Value>) -> Result<Option<Value>, String> 
     out.insert(
         "status".to_string(),
         match d.get(0x88) {
-            Some(s) => crate::js::number(gen5_status(f64::from(*s))?),
-            None => crate::js::number(0.0),
+            Some(s) => crate::port::js::number(gen5_status(f64::from(*s))?),
+            None => crate::port::js::number(0.0),
         },
     );
     out.insert(
         "level".to_string(),
         match d.get(0x8c) {
             Some(l) => Value::from(*l),
-            None => crate::js::undefined(),
+            None => crate::port::js::undefined(),
         },
     );
     out.insert("hp".to_string(), Value::from(u16_at_js(&d, 0x8e)));
@@ -476,7 +479,7 @@ fn moves_joined(m: &Value) -> String {
             .iter()
             .map(|v| {
                 v.as_f64()
-                    .map(crate::js::number_to_string)
+                    .map(crate::port::js::number_to_string)
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>()
@@ -533,7 +536,7 @@ fn same_clone(a: &Value, b: &Value) -> bool {
 
 /// `cloneFp` (`parse.mjs:1535`): what tells two readings of a clone apart once they play.
 fn clone_fp(m: &Value) -> Value {
-    let member = |k: &str| field(m, k).unwrap_or_else(crate::js::undefined);
+    let member = |k: &str| field(m, k).unwrap_or_else(crate::port::js::undefined);
     let mut out = Map::new();
     for k in ["hp", "maxHp", "level", "status", "item"] {
         out.insert(k.to_string(), member(k));
@@ -878,7 +881,7 @@ fn with_hp(m: &Value, hp: f64) -> Value {
     match m {
         Value::Object(o) => {
             let mut copy = o.clone();
-            copy.insert("hp".to_string(), crate::js::number(hp));
+            copy.insert("hp".to_string(), crate::port::js::number(hp));
             Value::Object(copy)
         }
         other => other.clone(),
@@ -919,8 +922,8 @@ pub fn confirm_faints(party: Vec<Value>, prev: Value, held: bool) -> Result<Valu
         if !down {
             next_hp.insert(
                 id,
-                hp.map(crate::js::number)
-                    .unwrap_or_else(crate::js::undefined),
+                hp.map(crate::port::js::number)
+                    .unwrap_or_else(crate::port::js::undefined),
             );
             out.push(m.clone());
             continue;
@@ -945,7 +948,7 @@ pub fn confirm_faints(party: Vec<Value>, prev: Value, held: bool) -> Result<Valu
         } else {
             push_zero(&mut next_zero, &id);
         }
-        next_hp.insert(id.clone(), crate::js::number(was));
+        next_hp.insert(id.clone(), crate::port::js::number(was));
         let max = max_hp.unwrap_or(f64::NAN);
         out.push(with_hp(m, js_min(was, max)));
     }
@@ -1049,7 +1052,7 @@ pub fn settled(party: Vec<Value>, prev: Value) -> Result<Value, String> {
 /// `${m.<field>}`: a number the way JS prints it, `undefined` for anything else.
 fn js_number_field(v: &Value, k: &str) -> String {
     match get(v, k).and_then(Value::as_f64) {
-        Some(n) => crate::js::number_to_string(n),
+        Some(n) => crate::port::js::number_to_string(n),
         None => "undefined".to_string(),
     }
 }
@@ -1189,7 +1192,7 @@ mod tests {
         assert!(decrypt_bytes(&enc).1, "the builder makes a valid checksum");
         let out = parse_mon5(to_hex(&enc), None).unwrap().unwrap();
         assert_eq!(out["species"], 25);
-        assert_eq!(out["level"], crate::js::undefined());
+        assert_eq!(out["level"], crate::port::js::undefined());
         assert_eq!(out["hp"], 0);
         assert_eq!(out["maxHp"], 0);
         assert_eq!(out["status"], 0);

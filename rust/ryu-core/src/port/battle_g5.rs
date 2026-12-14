@@ -2,9 +2,12 @@
 //! (`shared/live/parse.mjs`: the battle's own structs ~2508–2552, the battle orders ~2588–2676,
 //! the heap copies' selection ~2244–2286 and the assembled battle ~2358–2417).
 //!
+//! Ported from souldew (https://github.com/souldewapp/souldew), GPL-3.0.
+//! Original file: `rust/battle-g5-rs/src/port.rs`.
+//!
 //! The original reads through a `read(addr, len)` closure, a mutable per-session state, the save
 //! party and `LiveTables`. Here one main-RAM window crosses as lowercase hex plus the address it
-//! starts at, the party copies arrive already decoded (the gated `party5-rs` port), and session
+//! starts at, the party copies arrive already decoded (the `party5` module), and session
 //! state crosses as plain JSON. Strings, objects and numbers are `serde_json::Value`s.
 
 #![forbid(unsafe_code)]
@@ -748,6 +751,10 @@ fn hp_of(hps: &[(i64, i64)], m: &Mon) -> i64 {
 }
 
 /// Port of `battle5Fight` (`rust/adapter/battleg5.ts`): the Gen 5 battle as `battleDS` assembles it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the JS export takes nine arguments; the port keeps its signature"
+)]
 pub fn battle5_fight(
     heap_hex: String,
     base: f64,

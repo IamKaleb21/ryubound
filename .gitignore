@@ -12,8 +12,8 @@ node_modules/
 *.sav
 *.dsv
 *.state
-# ...except the tiny synthetic test images battle5-rs generates (gen/fixtures.mjs): no game data in them.
-!rust/battle5-rs/gen/fixtures/*.nds
+# ...except the tiny synthetic test images under rust/ryu-core/tests/fixtures/battle5: no game data in them.
+!rust/ryu-core/tests/fixtures/battle5/*.nds
 
 # The emulator core is installed next to the app, not versioned (see README).
 tools/

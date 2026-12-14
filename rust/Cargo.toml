@@ -1,9 +1,5 @@
 [workspace]
 resolver = "3"
 members = ["ryu-core", "ryu-frontend", "ryu-relay", "ryu-desktop"]
-# The rust-anything ports stay standalone: each one is generated, built and gated on its own, with
-# its own lockfile. They must not be members either, because every port enables `global-allocator`
-# by default and a workspace-wide build would unify that feature into the app, registering several
-# `#[global_allocator]`s in one binary. The app builds them as plain dependencies, with the features
-# `ryu-core/Cargo.toml` asks for.
-exclude = ["pk5-rs", "party5-rs", "battle5-rs", "battle-g5-rs"]
+# The souldew ports are plain modules in ryu-core now, so no crate is excluded from the workspace.
+exclude = []

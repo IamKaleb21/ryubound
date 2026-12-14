@@ -1,6 +1,6 @@
 //! The player's team and its deaths, read from the Gen 5 PartyCore in DS main RAM.
 //!
-//! Decoding and faint confirmation come from the gated `party5-rs` port of souldew
+//! Decoding and faint confirmation come from the `port::party5` module (souldew's port)
 //! (`readPartyCore` and `confirmFaints`); this module only adds the Nuzlocke rule that a confirmed
 //! death stays a death, even after a Pokémon Center heals the Pokémon.
 //!
@@ -191,13 +191,13 @@ impl PartyTracker {
     /// Read the team out of a PartyCore window. `None` when the window holds no valid team, or while
     /// a clone new in the team waits one poll (souldew's `{ torn: true }`).
     pub fn update(&mut self, core: &[u8]) -> Result<Option<Vec<Mon>>, String> {
-        let Some(party) = party5_rs::port::read_party5(hex(core), self.tables.clone())? else {
+        let Some(party) = crate::port::party5::read_party5(hex(core), self.tables.clone())? else {
             return Ok(None);
         };
         // A clone in the team is two Pokémon from then on: key them apart before any faint is
         // confirmed, the order souldew's reader uses (`keyClones` inside `readLiveParty`, then
         // `confirmFaints` in the live loop).
-        let keyed = party5_rs::port::key_clones(party, std::mem::take(&mut self.clones))?;
+        let keyed = crate::port::party5::key_clones(party, std::mem::take(&mut self.clones))?;
         self.clones = json!({
             "clones": keyed["clones"],
             "clonesPending": keyed["clonesPending"],
@@ -209,13 +209,13 @@ impl PartyTracker {
         // `readLiveParty` calls it right after `keyClones`, before the faint check). Until then the read is
         // torn and the caller keeps the team it showed – a read torn in a way the checks above miss must not
         // reach a partner as the mon's level.
-        let settled = party5_rs::port::settled(party.clone(), std::mem::take(&mut self.settled))?;
+        let settled = crate::port::party5::settled(party.clone(), std::mem::take(&mut self.settled))?;
         self.settled = json!({ "stats": settled["stats"], "pending": settled["pending"] });
         if settled["settled"] != json!(true) {
             return Ok(None);
         }
         let prev = std::mem::take(&mut self.faints);
-        let out = party5_rs::port::confirm_faints(party, prev, false)?;
+        let out = crate::port::party5::confirm_faints(party, prev, false)?;
         let team = out["party"]
             .as_array()
             .ok_or("confirmFaints returned no party")?
@@ -436,8 +436,8 @@ fn int_field(v: &Value, name: &str, max: f64) -> Result<u64, String> {
 mod tests {
     use super::*;
 
-    /// Test-only copy of `encryptPK4` (the gated port lives in `pk5-rs`; linking both napi crates
-    /// here would clash on their global allocator).
+    /// Test-only copy of `encryptPK4` (`port::party5` decrypts on its own, so the old Pk5 port
+    /// is gone).
     fn encrypt(plain: &[u8]) -> Vec<u8> {
         const ROWS: [[usize; 4]; 24] = [
             [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 3, 1, 2], [0, 2, 3, 1], [0, 3, 2, 1],
@@ -559,12 +559,12 @@ mod tests {
         let tables = json!({ "sp5": { "map": map, "max": 1, "items": items } });
         let mut held = bulba(33);
         held[0x0A] = 4;
-        let one = party5_rs::port::parse_mon5(hex(&encrypt(&held)), Some(tables.clone()))
+        let one = crate::port::party5::parse_mon5(hex(&encrypt(&held)), Some(tables.clone()))
             .expect("parse")
             .expect("one mon");
         assert_eq!(one["itemOwn"], json!(true));
         assert_eq!(one["itemName"], json!("Poké Ball"), "an array is indexed by item number");
-        let party = party5_rs::port::read_party5(hex(&core(&[held])), Some(tables.clone()))
+        let party = crate::port::party5::read_party5(hex(&core(&[held])), Some(tables.clone()))
             .expect("read")
             .expect("party");
         assert_eq!(party[0]["itemName"], json!("Poké Ball"));
@@ -572,7 +572,7 @@ mod tests {
         for item in [0u8, 5, 6, 7] {
             let mut m = bulba(33);
             m[0x0A] = item;
-            let out = party5_rs::port::parse_mon5(hex(&encrypt(&m)), Some(tables.clone()))
+            let out = crate::port::party5::parse_mon5(hex(&encrypt(&m)), Some(tables.clone()))
                 .expect("parse")
                 .expect("mon");
             assert!(out.get("itemName").is_none(), "item {item} names nothing");
@@ -590,12 +590,12 @@ mod tests {
         m[0x44..0x48].copy_from_slice(&[0x42, 0x32, 0x41, 0x01]);
         let mon = hex(&encrypt(&m));
         // souldew's cap (298) when the table gives none: the hack's 299 is dropped
-        let out = party5_rs::port::parse_mon5(mon.clone(), Some(json!({ "sp5": sp5 })))
+        let out = crate::port::party5::parse_mon5(mon.clone(), Some(json!({ "sp5": sp5 })))
             .expect("parse")
             .expect("mon");
         assert!(out["summary"].get("ability").is_none(), "default cap 298");
         // the ROM's ability-bank size lifts the cap past 298
-        let out = party5_rs::port::parse_mon5(
+        let out = crate::port::party5::parse_mon5(
             mon.clone(),
             Some(json!({ "sp5": sp5, "maxAbility": 413 })),
         )
@@ -603,7 +603,7 @@ mod tests {
         .expect("mon");
         assert_eq!(out["summary"]["ability"], json!(299));
         // a table cap below the ability drops it again
-        let out = party5_rs::port::parse_mon5(
+        let out = crate::port::party5::parse_mon5(
             mon,
             Some(json!({ "sp5": sp5, "maxAbility": 298 })),
         )
@@ -633,7 +633,7 @@ mod tests {
             .expect("a named item") as u8;
         let mut held = plain_mon(0x1111_2222, 1, 11, 33, 33, "BULBA");
         held[0x0A] = item_id;
-        let mon = party5_rs::port::parse_mon5(
+        let mon = crate::port::party5::parse_mon5(
             hex(&encrypt(&held)),
             Some(json!({ "sp5": table })),
         )

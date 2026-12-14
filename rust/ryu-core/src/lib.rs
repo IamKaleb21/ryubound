@@ -1,6 +1,6 @@
 //! Game-state reading for ryu: what the frontend sends to the relay, read from DS main RAM and the ROM.
 //!
-//! - [`party`]: the player's team and confirmed faints (wraps the gated `party5-rs` port).
+//! - [`party`]: the player's team and confirmed faints (uses the [`port::party5`] module).
 //! - [`progress`]: badges and current zone.
 //! - [`names`]: species names read from the ROM's own text archives.
 //! - [`places`]: zone (place) names read from the ROM's own zone and text tables.
@@ -12,6 +12,7 @@
 //!   the data souldew bundles (PokéAPI) as the fallback.
 //! - [`catch`]: the chance one ball catches a wild Pokémon.
 //! - [`caps`]: Boundless Black 2's level caps.
+//! - [`port`]: the souldew Gen 5 party and battle readers, as plain modules.
 
 pub mod battle;
 pub mod caps;
@@ -22,5 +23,6 @@ pub mod moves;
 pub mod names;
 pub mod party;
 pub mod places;
+pub mod port;
 pub mod progress;
 pub mod types;

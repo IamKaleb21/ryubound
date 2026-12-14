@@ -2,7 +2,7 @@
 //! gender, shininess, HP, status, moves) and which of the player's team is out.
 //!
 //! The reading is souldew's Gen 5 path (`shared/live/parse.mjs`: the battle's own structs, the two
-//! battle orders, the heap's party copies), ported in the gated `battle-g5-rs` crate. This module
+//! battle orders, the heap's party copies), ported in the `port::battle_g5` module. This module
 //! finds the RAM windows the port needs, turns its answer into the relay's `fight` object, and reads
 //! the battle's team-order pointer arrays itself too: the game moves the mon that switches in to the
 //! front of one array (`address - 0x0C` pointers), so the active slot follows a mid-battle switch
@@ -107,7 +107,7 @@ impl Fight {
         })
     }
 
-    /// One `battle-g5-rs` battle answer as plain fields. `None` for an answer that is no battle.
+    /// One `port::battle_g5` battle answer as plain fields. `None` for an answer that is no battle.
     fn from_battle(v: &Value) -> Option<Self> {
         let kind = match v["kind"].as_str()? {
             "wild" => Kind::Wild,
@@ -158,7 +158,7 @@ impl Fight {
 }
 
 impl Active {
-    /// One `battle5-rs` active entry (`{index, hp, maxHp, status}`) as plain fields; `None` when the
+    /// One `port::battle_g5` active entry (`{index, hp, maxHp, status}`) as plain fields; `None` when the
     /// game did not give the HP (an unknown stays unknown, never a zero the page would draw).
     fn from_battle(v: &Value) -> Option<Self> {
         Some(Self {
@@ -246,7 +246,7 @@ fn u8_field(v: &Value, name: &str) -> Option<u8> {
 /// one-shot; a caller that polls should keep a reader instead.
 #[derive(Debug)]
 pub struct FightReader {
-    /// `{ "sp5": ... }`, the hack's species table for `party5-rs` (`None` for retail numbers).
+    /// `{ "sp5": ... }`, the hack's species table for `port::party5` (`None` for retail numbers).
     tables: Option<Value>,
     /// The National Dex number → the number this game gives it (a hack numbers its own Pokémon its own
     /// way): the battle structs hold the *game's* number, the party and the battle's copies the National
@@ -294,7 +294,7 @@ impl FightReader {
         let heap = hex(heap_bytes);
         let party5 = party_json(party);
         let copies = self.copies(ram)?;
-        let enemy = battle_g5_rs::port::battle5_enemy(
+        let enemy = crate::port::battle_g5::battle5_enemy(
             party5.clone(),
             copies.clone(),
             Some(json!({ "seen": self.seen, "stale": self.stale })),
@@ -322,7 +322,7 @@ impl FightReader {
         // fainted, measured: fight-B on Route 19).
         let mut mons = struct_scan_mons(&foe, &self.game_numbers);
         mons.extend(struct_scan_mons(&party5, &self.game_numbers));
-        let structs = battle_g5_rs::port::battle5_structs(
+        let structs = crate::port::battle_g5::battle5_structs(
             heap.clone(),
             HEAP_START as f64,
             mons,
@@ -334,7 +334,7 @@ impl FightReader {
         self.structs = json!({ "byPid": structs["byPid"] });
         let structs_json = structs["structs"].as_array().cloned().unwrap_or_default();
 
-        let battle = battle_g5_rs::port::battle5_fight(
+        let battle = crate::port::battle_g5::battle5_fight(
             heap,
             HEAP_START as f64,
             party5,
@@ -443,7 +443,7 @@ impl FightReader {
                 let end = o + 8 + PK5_LEN * count as usize;
                 if let Some(mons) = ram
                     .get(o..end)
-                    .and_then(|w| party5_rs::port::read_party5(hex(w), self.tables.clone()).ok())
+                    .and_then(|w| crate::port::party5::read_party5(hex(w), self.tables.clone()).ok())
                     .flatten()
                 {
                     out.push(json!({ "addr": DS_RAM_START + o as u32, "mons": mons }));
@@ -462,7 +462,7 @@ pub fn read_fight(ram: &[u8], species: Option<Value>, party: &[Mon]) -> Option<F
 }
 
 /// The save party as the port's `Mon5` needs it (the fields the battle reader looks at). The
-/// PID is the key's first part (`<pid hex>-<tid>-<sid>` from `party5-rs`); a key without one is
+/// PID is the key's first part (`<pid hex>-<tid>-<sid>` from `port::party5`); a key without one is
 /// no party member, and that read claims nothing.
 fn party_json(party: &[Mon]) -> Vec<Value> {
     party
@@ -486,7 +486,7 @@ fn party_json(party: &[Mon]) -> Vec<Value> {
         .collect()
 }
 
-/// The PID of a party member, out of its key (`<pid hex>-<tid>-<sid>` from `party5-rs`): the battle
+/// The PID of a party member, out of its key (`<pid hex>-<tid>-<sid>` from `port::party5`): the battle
 /// reader tells a mon by it.
 fn pid_of(m: &Mon) -> Option<u64> {
     u64::from_str_radix(m.key.split('-').next()?, 16).ok()
@@ -1320,12 +1320,12 @@ mod tests {
                 let owned_end = o + 0x618;
                 if let Some(win) = ram.get(o..owned_end.min(ram.len())) {
                     let tables = reader.tables.clone();
-                    let owned = party5_rs::port::owned_copy5(hex(win), tables).ok()?;
+                    let owned = crate::port::party5::owned_copy5(hex(win), tables).ok()?;
                     if owned["owned"].as_bool() == Some(true)
                         && let Some(mons) = ram
                             .get(o..o + 8 + PK5_LEN * count as usize)
                             .and_then(|w| {
-                                party5_rs::port::read_party5(hex(w), reader.tables.clone()).ok()
+                                crate::port::party5::read_party5(hex(w), reader.tables.clone()).ok()
                             })
                             .flatten()
                     {
