@@ -8,6 +8,18 @@ use super::protocol::WriteJob;
 use super::validate;
 use crate::emu::ram::{self, PartyLayout, RamSource, RamView};
 
+/// The ROM's zone-name table (the reporter's `Places`): a zone id is in the field only when the
+/// table names it.
+pub trait ZoneTable {
+    fn names(&self, zone: u16) -> bool;
+}
+
+impl ZoneTable for ryu_core::places::Places {
+    fn names(&self, zone: u16) -> bool {
+        self.name(zone).is_some()
+    }
+}
+
 /// Access to DS main RAM for one verified write (the emulator, or a test's fake RAM).
 pub trait RamAccess {
     fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String>;
@@ -51,22 +63,60 @@ pub fn party_pids(ram: &[u8], layout: PartyLayout) -> Option<Vec<u32>> {
     dump.slots[..active].iter().map(|slot| pid_of(slot)).collect()
 }
 
-/// The per-frame state signature: readable party (pointer and count), known battle off, and a
-/// set-up overworld zone.
-///
-/// Part B replaces this single function with the positive in-field RAM signal; `safe_to_write` and
-/// `StableGate` both read it.
+/// Boundless Black 2 (`IMWE`) is the only ROM trades support until another layout is measured.
+const TRADE_GAME_CODE: &[u8] = b"IMWE";
+/// Overlay 80 signature in DS main RAM while the field is loaded.
+const OVERLAY80_AT: u32 = 0x021E_A860;
+const OVERLAY80_SIG: [u8; 32] = [
+    0x01, 0x60, 0x70, 0x47, 0x00, 0x4B, 0x18, 0x47, 0x61, 0xA8, 0x1E, 0x02, 0x70, 0xB5, 0x84,
+    0xB0, 0x05, 0x1C, 0x29, 0x89, 0x1D, 0x48, 0x60, 0xF6, 0xDB, 0xF8, 0x04, 0x1C, 0xA8, 0x69,
+    0x2C, 0xF6,
+];
+/// X-menu marker byte: `0x16` while the X menu is open.
+const X_MENU_AT: u32 = 0x0223_3B0C;
+const X_MENU_OPEN: u8 = 0x16;
+/// Overlay 165 signature (party menu).
+const PARTY_OVERLAY_AT: u32 = 0x0219_9A00;
+const PARTY_OVERLAY_SIG: [u8; 32] = [
+    0xF8, 0xB5, 0x0D, 0x1C, 0x06, 0x1C, 0x28, 0x68, 0x14, 0x1C, 0x00, 0x28, 0x02, 0xD0, 0x01,
+    0x28, 0x14, 0xD0, 0x1A, 0xE0, 0x03, 0x22, 0x01, 0x20, 0x17, 0x21, 0x12, 0x04, 0x01, 0x27,
+    0xA0, 0xF6,
+];
+/// Overlay 142 signature (bag).
+const BAG_OVERLAY_AT: u32 = 0x0219_98C0;
+const BAG_OVERLAY_SIG: [u8; 32] = [
+    0x02, 0x1C, 0x04, 0x48, 0x04, 0x4B, 0x11, 0x50, 0x23, 0x21, 0x89, 0x01, 0x50, 0x58, 0x09,
+    0x1D, 0x51, 0x58, 0x18, 0x47, 0xFC, 0x04, 0x00, 0x00, 0xB5, 0xDE, 0x03, 0x02, 0x02, 0x4A,
+    0x03, 0x49,
+];
+
+/// The per-frame state signature: a readable party (pointer and count), the positive in-field
+/// signal (overlay 80 loaded, battle off, outer zone named by the ROM table, no X/party/bag menu),
+/// and the zone id. `StableGate` and `safe_to_write` both read it; any other game code is refused.
 pub(super) fn frame_state(
     ram: &[u8],
     layout: PartyLayout,
     game_code: &[u8],
     battle: Option<&ryu_core::battle::BattleFlag>,
+    zones: Option<&dyn ZoneTable>,
 ) -> Result<(u32, u32, u16), String> {
+    if game_code != TRADE_GAME_CODE {
+        return Err(format!(
+            "trades are only supported on Boundless Black 2 (IMWE), not {:?}",
+            String::from_utf8_lossy(game_code)
+        ));
+    }
     let view = RamView::new(ram, RamSource::MemoryMap);
     let dump = ram::read_party(&view, layout)
         .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
     if !(1..=6).contains(&dump.count) {
         return Err(format!("the party count {} is not usable", dump.count));
+    }
+    let overlay80 = view
+        .bytes_at(OVERLAY80_AT, 32)
+        .ok_or("the field overlay signature is outside main RAM")?;
+    if overlay80 != OVERLAY80_SIG {
+        return Err("the game is not in the field (overlay 80 is not loaded)".to_string());
     }
     let flag = battle.ok_or("the battle state is unknown for this ROM")?;
     match ryu_core::battle::in_battle(ram, flag) {
@@ -74,8 +124,33 @@ pub(super) fn frame_state(
         Some(true) => return Err("the game is in a battle".to_string()),
         None => return Err("the game's battle state is not readable".to_string()),
     }
+    let x_menu = view
+        .bytes_at(X_MENU_AT, 1)
+        .and_then(|bytes| bytes.first().copied())
+        .ok_or("the X-menu marker is outside main RAM")?;
+    if x_menu == X_MENU_OPEN {
+        return Err("a menu is open (X menu)".to_string());
+    }
+    let party = view
+        .bytes_at(PARTY_OVERLAY_AT, 32)
+        .ok_or("the party-menu overlay is outside main RAM")?;
+    if party == PARTY_OVERLAY_SIG {
+        return Err("a menu is open (party menu)".to_string());
+    }
+    let bag = view
+        .bytes_at(BAG_OVERLAY_AT, 32)
+        .ok_or("the bag overlay is outside main RAM")?;
+    if bag == BAG_OVERLAY_SIG {
+        return Err("a menu is open (bag)".to_string());
+    }
     let zone = ryu_core::progress::zone(ram, game_code)
         .ok_or("the game is not in the overworld yet")?;
+    let zones = zones.ok_or("the ROM's zone table is not readable")?;
+    if !zones.names(zone) {
+        return Err(format!(
+            "zone {zone} is not named by the ROM's zone table (not in the field)"
+        ));
+    }
     Ok((dump.ptr, dump.count, zone))
 }
 
@@ -85,8 +160,9 @@ pub fn safe_to_write(
     layout: PartyLayout,
     game_code: &[u8],
     battle: Option<&ryu_core::battle::BattleFlag>,
+    zones: Option<&dyn ZoneTable>,
 ) -> Result<(), String> {
-    frame_state(ram, layout, game_code, battle).map(|_| ())
+    frame_state(ram, layout, game_code, battle, zones).map(|_| ())
 }
 
 /// Decide whether a confirmed trade may be written now.
@@ -95,16 +171,22 @@ pub fn plan_write(
     layout: PartyLayout,
     game_code: &[u8],
     battle: Option<&ryu_core::battle::BattleFlag>,
+    zones: Option<&dyn ZoneTable>,
     job: &WriteJob,
     tables: Option<&Value>,
 ) -> Plan {
     if let Err(err) = validate::validate_received(&job.received_bytes, job.received_pid, tables) {
         return Plan::Refuse(format!("the received Pokémon is not usable: {err}"));
     }
+    if game_code != TRADE_GAME_CODE {
+        return Plan::Refuse(
+            "trades are only supported on Boundless Black 2 (IMWE)".to_string(),
+        );
+    }
     if battle.is_none() {
         return Plan::Refuse("cannot tell whether the game is in a battle".to_string());
     }
-    if let Err(reason) = safe_to_write(ram, layout, game_code, battle) {
+    if let Err(reason) = safe_to_write(ram, layout, game_code, battle, zones) {
         return Plan::Wait(reason);
     }
     let view = RamView::new(ram, RamSource::MemoryMap);
@@ -186,19 +268,93 @@ pub fn execute<R: RamAccess>(
     Ok(())
 }
 
-/// True when the party holds the received PID and not the given PID: the state a battery save
-/// may commit. Part B replaces this single function with the check against the flushed `.sav`.
-pub fn save_eligible(ram: &[u8], layout: PartyLayout, entry: &Entry) -> Result<bool, String> {
-    let view = RamView::new(ram, RamSource::MemoryMap);
-    let dump = ram::read_party(&view, layout)
-        .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
-    if !(1..=6).contains(&dump.count) {
-        return Ok(false);
+/// The result of checking a flushed battery save for one journal entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveVerdict {
+    /// Both save bodies agree and the received PID is in the party or boxes and the given PID is in
+    /// neither.
+    Eligible,
+    /// The save is settled but does not yet have the traded state (for example the given PID is
+    /// still present).
+    Ineligible,
+    /// The canonical body and its mirror do not agree yet (or the file is too short): wait.
+    NotSettled,
+}
+
+/// Check the battery save bytes the `Saver` just wrote: require the canonical body and its mirror
+/// at +0xC5000 to agree on the party region, then look for the received PID and the given PID in
+/// the canonical party and boxes (empty records with all-zero PID and checksum skipped). This is
+/// the single Part B replacement point for verifying `saved` against the flushed `.sav`.
+pub fn save_eligible(save: &[u8], entry: &Entry) -> SaveVerdict {
+    const PARTY_REGION_START: usize = 0x18E00;
+    const PARTY_REGION_END: usize = 0x19330;
+    const MIRROR: usize = 0xC5000;
+    const PARTY_SLOTS: usize = 0x18E08;
+    const PARTY_SLOT_LEN: usize = 220;
+    const BOXES_START: usize = 0x400;
+    const BOX_STRIDE: usize = 0x1000;
+    const BOX_COUNT: usize = 24;
+    const BOX_SLOTS: usize = 30;
+    const BOX_SLOT_LEN: usize = 136;
+
+    let Some(canonical) = save.get(PARTY_REGION_START..PARTY_REGION_END) else {
+        return SaveVerdict::NotSettled;
+    };
+    let Some(mirrored) = save.get(MIRROR + PARTY_REGION_START..MIRROR + PARTY_REGION_END) else {
+        return SaveVerdict::NotSettled;
+    };
+    if canonical != mirrored {
+        return SaveVerdict::NotSettled;
     }
-    let active = usize::try_from(dump.count).unwrap_or(0).min(ram::PARTY_SLOT_COUNT);
-    let holds_given = (0..active).any(|i| pid_of(&dump.slots[i]) == Some(entry.given_pid));
-    let holds_received = (0..active).any(|i| pid_of(&dump.slots[i]) == Some(entry.received_pid));
-    Ok(holds_received && !holds_given)
+    let count = u32::from_le_bytes([
+        save[0x18E04],
+        save[0x18E05],
+        save[0x18E06],
+        save[0x18E07],
+    ]);
+    let Ok(count) = usize::try_from(count) else {
+        return SaveVerdict::NotSettled;
+    };
+    if count > 6 {
+        return SaveVerdict::NotSettled;
+    }
+
+    fn record_pid(record: &[u8]) -> Option<u32> {
+        let bytes = record.get(0..8)?;
+        let pid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let checksum = u16::from_le_bytes([bytes[6], bytes[7]]);
+        (pid != 0 || checksum != 0).then_some(pid)
+    }
+
+    let mut holds_given = false;
+    let mut holds_received = false;
+    for i in 0..count.min(6) {
+        let at = PARTY_SLOTS + i * PARTY_SLOT_LEN;
+        let Some(record) = save.get(at..at + PARTY_SLOT_LEN) else {
+            return SaveVerdict::NotSettled;
+        };
+        if let Some(pid) = record_pid(record) {
+            holds_given |= pid == entry.given_pid;
+            holds_received |= pid == entry.received_pid;
+        }
+    }
+    for box_index in 0..BOX_COUNT {
+        for slot in 0..BOX_SLOTS {
+            let at = BOXES_START + box_index * BOX_STRIDE + slot * BOX_SLOT_LEN;
+            let Some(record) = save.get(at..at + BOX_SLOT_LEN) else {
+                return SaveVerdict::NotSettled;
+            };
+            if let Some(pid) = record_pid(record) {
+                holds_given |= pid == entry.given_pid;
+                holds_received |= pid == entry.received_pid;
+            }
+        }
+    }
+    if holds_received && !holds_given {
+        SaveVerdict::Eligible
+    } else {
+        SaveVerdict::Ineligible
+    }
 }
 
 /// If an unsaved journal entry applies to this party, the write that restores the one-for-one
@@ -254,6 +410,24 @@ mod tests {
     const BATTLE_AT: u32 = 0x0230_0000;
     const ZONE_COPY: u32 = 0x5232C;
     const PARTY_CORE: u32 = 0x19720;
+    const OVERLAY80_AT: u32 = 0x021EA860;
+    const OVERLAY80_SIG: [u8; 32] = [
+        0x01, 0x60, 0x70, 0x47, 0x00, 0x4B, 0x18, 0x47, 0x61, 0xA8, 0x1E, 0x02, 0x70, 0xB5, 0x84,
+        0xB0, 0x05, 0x1C, 0x29, 0x89, 0x1D, 0x48, 0x60, 0xF6, 0xDB, 0xF8, 0x04, 0x1C, 0xA8, 0x69,
+        0x2C, 0xF6,
+    ];
+
+    struct FakeZones(&'static [u16]);
+
+    impl ZoneTable for FakeZones {
+        fn names(&self, zone: u16) -> bool {
+            self.0.contains(&zone)
+        }
+    }
+
+    fn zones() -> FakeZones {
+        FakeZones(&[443])
+    }
 
     fn layout() -> PartyLayout {
         ram::layout_for_game_code(GAME_CODE)
@@ -292,6 +466,9 @@ mod tests {
         // The zone header copy with a non-zero zone id after it: the field is set up.
         let zone_id = PTR + ZONE_COPY + 0x30;
         ram_bytes[off(zone_id)..off(zone_id) + 2].copy_from_slice(&443u16.to_le_bytes());
+        // The field overlay 80 signature is loaded.
+        let o80 = off(OVERLAY80_AT);
+        ram_bytes[o80..o80 + 32].copy_from_slice(&OVERLAY80_SIG);
         // Leave the field bytes at the battle flag address different from the battle code.
         let at = off(BATTLE_AT);
         ram_bytes[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
@@ -318,7 +495,7 @@ mod tests {
         let good = safe_ram(&[0x1111, 0x2222]);
         let flag = battle_flag();
         assert_eq!(
-            safe_to_write(&good, layout(), GAME_CODE, Some(&flag)),
+            safe_to_write(&good, layout(), GAME_CODE, Some(&flag), Some(&zones())),
             Ok(())
         );
 
@@ -327,19 +504,19 @@ mod tests {
         let at = off(BATTLE_AT);
         in_battle[at..at + 4].copy_from_slice(&flag.bytes);
         assert!(
-            safe_to_write(&in_battle, layout(), GAME_CODE, Some(&flag)).is_err(),
+            safe_to_write(&in_battle, layout(), GAME_CODE, Some(&flag), Some(&zones())).is_err(),
             "in battle"
         );
 
         // Unknown battle state cannot be called safe.
-        assert!(safe_to_write(&good, layout(), GAME_CODE, None).is_err());
+        assert!(safe_to_write(&good, layout(), GAME_CODE, None, Some(&zones())).is_err());
 
         // No overworld zone: the field was never set up.
         let mut boot = good.clone();
         let zone_id = off(PTR + ZONE_COPY + 0x30);
         boot[zone_id..zone_id + 2].copy_from_slice(&0u16.to_le_bytes());
         assert!(
-            safe_to_write(&boot, layout(), GAME_CODE, Some(&flag)).is_err(),
+            safe_to_write(&boot, layout(), GAME_CODE, Some(&flag), Some(&zones())).is_err(),
             "not in the overworld"
         );
 
@@ -347,7 +524,7 @@ mod tests {
         let mut no_ptr = good.clone();
         let ptr_at = off(ram::PARTY_PTR_ADDR);
         no_ptr[ptr_at..ptr_at + 4].copy_from_slice(&0x0100_0000u32.to_le_bytes());
-        assert!(safe_to_write(&no_ptr, layout(), GAME_CODE, Some(&flag)).is_err());
+        assert!(safe_to_write(&no_ptr, layout(), GAME_CODE, Some(&flag), Some(&zones())).is_err());
     }
 
     #[test]
@@ -359,6 +536,7 @@ mod tests {
             layout(),
             GAME_CODE,
             Some(&battle_flag()),
+            Some(&zones()),
             &job,
             None,
         ) else {
@@ -383,6 +561,7 @@ mod tests {
                 layout(),
                 GAME_CODE,
                 Some(&battle_flag()),
+                Some(&zones()),
                 &write_job,
                 None
             ),
@@ -398,6 +577,7 @@ mod tests {
                 layout(),
                 GAME_CODE,
                 Some(&battle_flag()),
+                Some(&zones()),
                 &empty_job,
                 None
             ),
@@ -418,6 +598,7 @@ mod tests {
                 layout(),
                 GAME_CODE,
                 Some(&flag),
+                Some(&zones()),
                 &job,
                 None
             ),
@@ -436,6 +617,7 @@ mod tests {
                 layout(),
                 GAME_CODE,
                 Some(&battle_flag()),
+                Some(&zones()),
                 &job,
                 None
             ),
@@ -485,6 +667,7 @@ mod tests {
             path: "/games/copy.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         };
         let entry = Entry::prepared(&job, save);
 

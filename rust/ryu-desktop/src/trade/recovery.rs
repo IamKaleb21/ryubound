@@ -126,6 +126,7 @@ mod tests {
             path: "/games/copy.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         }
     }
 
@@ -162,6 +163,7 @@ mod tests {
             path: "/games/other.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         };
         let entries = vec![saved, entry("other", other)];
         assert!(recovery_trades(&entries, &identity(), &[0x2222], None).is_empty());

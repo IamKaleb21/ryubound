@@ -275,6 +275,7 @@ mod tests {
             path: "/games/copy.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         }
     }
 

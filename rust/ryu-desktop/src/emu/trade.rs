@@ -16,7 +16,7 @@ use super::report;
 use super::{ram_view, write_ram};
 use crate::hub::Hub;
 use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
-use crate::trade::executor::{self, Plan, RamAccess};
+use crate::trade::executor::{self, Plan, RamAccess, SaveVerdict, ZoneTable};
 use crate::trade::identity::{self, SaveIdentity, entries_for_save};
 use crate::trade::journal::{Entry, Journal, JournalPhase};
 use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView, WriteJob};
@@ -47,6 +47,7 @@ pub struct TradeRuntime {
     game_code: Vec<u8>,
     battle: Option<ryu_core::battle::BattleFlag>,
     tables: Option<Value>,
+    places: Option<ryu_core::places::Places>,
     save_path: Option<PathBuf>,
     identity: Option<SaveIdentity>,
     recovery_done: bool,
@@ -75,6 +76,10 @@ impl TradeRuntime {
         let tables = ryu_core::names::species_table(rom)
             .ok()
             .map(|sp5| json!({ "sp5": sp5 }));
+        let places = ryu_core::places::Places::from_file(rom).ok();
+        if places.is_none() {
+            eprintln!("trade: no zone-name table from the ROM; trading is disabled");
+        }
         let mut engine = Engine::new(tables.clone());
         if let Ok(entries) = journal.entries() {
             engine.note_journaled(entries.into_iter().map(|entry| entry.id));
@@ -89,6 +94,7 @@ impl TradeRuntime {
             game_code,
             battle,
             tables,
+            places,
             save_path,
             identity: None,
             recovery_done: false,
@@ -132,12 +138,14 @@ impl TradeRuntime {
         let effects = self.engine.tick(now);
         self.apply_effects(emu, hub, effects, now);
 
+        let zones = self.places.as_ref().map(|p| p as &dyn ZoneTable);
         let stable = self.stable.observe(
             frame,
             ram_view(emu).data,
             self.layout,
             &self.game_code,
             self.battle.as_ref(),
+            zones,
         );
         if stable {
             if self.enforcer.due(frame) {
@@ -160,6 +168,18 @@ impl TradeRuntime {
         refresh
     }
 
+    /// The battery save file the `Saver` just wrote, or `None` when unreadable.
+    fn read_save_file(&self) -> Option<Vec<u8>> {
+        let path = self.save_path.as_ref()?;
+        match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                eprintln!("trade: cannot read {} for the save check: {err}", path.display());
+                None
+            }
+        }
+    }
+
     /// A battery-save write reached disk: record which unsaved entries of this save are in the
     /// right party state now, and let the settle window decide later whether the save is final.
     pub fn on_battery_save(&mut self, emu: &Emulator, frame: u64) {
@@ -175,15 +195,22 @@ impl TradeRuntime {
             Some(identity) => entries_for_save(&entries, identity),
             None => Vec::new(),
         };
+        let save_bytes = self.read_save_file();
         let mut eligible = Vec::new();
         for entry in entries
             .into_iter()
             .filter(|entry| entry.phase != JournalPhase::Saved)
         {
-            match executor::save_eligible(ram_view(emu).data, self.layout, &entry) {
-                Ok(true) => eligible.push(entry.id),
-                Ok(false) => {}
-                Err(err) => eprintln!("trade: cannot check {} on save: {err}", entry.id),
+            let Some(bytes) = save_bytes.as_ref() else {
+                break;
+            };
+            match executor::save_eligible(bytes, &entry) {
+                SaveVerdict::Eligible => eligible.push(entry.id),
+                SaveVerdict::Ineligible => {}
+                SaveVerdict::NotSettled => eprintln!(
+                    "trade: {} waits: the flushed save's party mirror does not agree yet",
+                    entry.id
+                ),
             }
         }
         eprintln!(
@@ -204,16 +231,23 @@ impl TradeRuntime {
                 return;
             }
         };
+        let save_bytes = self.read_save_file();
         for id in ids {
             let Some(entry) = entries.iter().find(|entry| {
                 entry.id == id
                     && entry.phase != JournalPhase::Saved
-                    && identity.as_ref().is_none_or(|identity| entry.save == *identity)
+                    && identity
+                        .as_ref()
+                        .is_none_or(|identity| identity.matches(&entry.save))
             }) else {
                 continue;
             };
-            match executor::save_eligible(ram_view(emu).data, self.layout, entry) {
-                Ok(true) => match self.journal.mark(&id, JournalPhase::Saved) {
+            let Some(bytes) = save_bytes.as_ref() else {
+                eprintln!("trade: {id} not marked saved: the save file is not readable");
+                continue;
+            };
+            match executor::save_eligible(bytes, entry) {
+                SaveVerdict::Eligible => match self.journal.mark(&id, JournalPhase::Saved) {
                     Ok(()) => {
                         let effects = self.engine.mark_saved(&id);
                         self.apply_effects(emu, hub, effects, self.started.elapsed());
@@ -221,10 +255,12 @@ impl TradeRuntime {
                     }
                     Err(err) => eprintln!("trade: cannot mark {id} saved: {err}"),
                 },
-                Ok(false) => eprintln!(
-                    "trade: {id} not marked saved: the party no longer holds the received Pokémon"
+                SaveVerdict::Ineligible => eprintln!(
+                    "trade: {id} not marked saved: the flushed save does not hold the received PID without the given one"
                 ),
-                Err(err) => eprintln!("trade: cannot check {id} on settle: {err}"),
+                SaveVerdict::NotSettled => eprintln!(
+                    "trade: {id} not marked saved: the flushed save's party mirror does not agree yet"
+                ),
             }
         }
     }
@@ -233,12 +269,8 @@ impl TradeRuntime {
     /// `identity::save_identity` with the trainer block.
     fn current_identity(&mut self, emu: &Emulator) -> Option<SaveIdentity> {
         if self.identity.is_none() {
-            self.identity = identity::save_identity(
-                self.save_path.as_deref(),
-                ram_view(emu).data,
-                self.layout,
-                self.tables.as_ref(),
-            );
+            self.identity =
+                identity::save_identity(self.save_path.as_deref(), ram_view(emu).data);
         }
         self.identity.clone()
     }
@@ -451,6 +483,7 @@ impl TradeRuntime {
                     self.layout,
                     &self.game_code,
                     self.battle.as_ref(),
+                    self.places.as_ref().map(|p| p as &dyn ZoneTable),
                     &job,
                     self.tables.as_ref(),
                 )
@@ -493,7 +526,7 @@ impl TradeRuntime {
                         }
                     };
                     if entry.phase != JournalPhase::Prepared
-                        || entry.save != *save_identity
+                        || !save_identity.matches(&entry.save)
                         || entry.partner != job.partner
                         || entry.slot != job.slot
                         || entry.given_pid != job.given_pid

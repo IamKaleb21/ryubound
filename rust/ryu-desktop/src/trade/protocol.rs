@@ -1320,6 +1320,7 @@ mod tests {
             path: "/games/copy.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         };
         assert!(
             journal.latest(&job.id).expect("latest").is_none(),
@@ -1345,6 +1346,7 @@ mod tests {
             path: "/games/copy.sav".into(),
             tid: 7,
             sid: 9,
+            name: "Kaehre".into(),
         };
 
         // Proposer prepares and acks the partner's data, but the partner has not prepared/acked
@@ -1390,6 +1392,7 @@ mod tests {
                     path: "/games/copy.sav".into(),
                     tid: 7,
                     sid: 9,
+                    name: "Kaehre".into(),
                 },
             ))
             .expect("durable");

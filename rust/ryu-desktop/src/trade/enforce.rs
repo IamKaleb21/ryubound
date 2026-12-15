@@ -38,8 +38,9 @@ impl StableGate {
         layout: PartyLayout,
         game_code: &[u8],
         battle: Option<&ryu_core::battle::BattleFlag>,
+        zones: Option<&dyn super::executor::ZoneTable>,
     ) -> bool {
-        let Ok(signature) = super::executor::frame_state(ram, layout, game_code, battle) else {
+        let Ok(signature) = super::executor::frame_state(ram, layout, game_code, battle, zones) else {
             self.signature = None;
             return false;
         };
@@ -114,7 +115,7 @@ impl SaveGate {
 mod tests {
     use super::*;
     use crate::emu::ram;
-    use crate::trade::executor::{self, reconcile_plan};
+    use crate::trade::executor::{self, ZoneTable, reconcile_plan};
     use crate::trade::journal::{Entry, JournalPhase};
     use crate::trade::test_support::slot_bytes;
 
@@ -123,6 +124,37 @@ mod tests {
     const PTR_B: u32 = 0x0224_0000;
     const ZONE_COPY: u32 = 0x5232C;
     const BATTLE_AT: u32 = 0x0230_0000;
+    const OVERLAY80_AT: u32 = 0x021EA860;
+    const X_MENU_AT: u32 = 0x02233B0C;
+    const PARTY_OVERLAY_AT: u32 = 0x02199A00;
+    const BAG_OVERLAY_AT: u32 = 0x021998C0;
+    const PARTY_SIG: [u8; 32] = [
+        0xF8, 0xB5, 0x0D, 0x1C, 0x06, 0x1C, 0x28, 0x68, 0x14, 0x1C, 0x00, 0x28, 0x02, 0xD0, 0x01,
+        0x28, 0x14, 0xD0, 0x1A, 0xE0, 0x03, 0x22, 0x01, 0x20, 0x17, 0x21, 0x12, 0x04, 0x01, 0x27,
+        0xA0, 0xF6,
+    ];
+    const BAG_SIG: [u8; 32] = [
+        0x02, 0x1C, 0x04, 0x48, 0x04, 0x4B, 0x11, 0x50, 0x23, 0x21, 0x89, 0x01, 0x50, 0x58, 0x09,
+        0x1D, 0x51, 0x58, 0x18, 0x47, 0xFC, 0x04, 0x00, 0x00, 0xB5, 0xDE, 0x03, 0x02, 0x02, 0x4A,
+        0x03, 0x49,
+    ];
+    const OVERLAY80_SIG: [u8; 32] = [
+        0x01, 0x60, 0x70, 0x47, 0x00, 0x4B, 0x18, 0x47, 0x61, 0xA8, 0x1E, 0x02, 0x70, 0xB5, 0x84,
+        0xB0, 0x05, 0x1C, 0x29, 0x89, 0x1D, 0x48, 0x60, 0xF6, 0xDB, 0xF8, 0x04, 0x1C, 0xA8, 0x69,
+        0x2C, 0xF6,
+    ];
+
+    struct FakeZones(&'static [u16]);
+
+    impl ZoneTable for FakeZones {
+        fn names(&self, zone: u16) -> bool {
+            self.0.contains(&zone)
+        }
+    }
+
+    fn zones() -> FakeZones {
+        FakeZones(&[443, 444])
+    }
 
     fn layout() -> PartyLayout {
         ram::layout_for_game_code(GAME_CODE)
@@ -162,6 +194,8 @@ mod tests {
             ram_bytes[off(addr)..off(addr) + 220].copy_from_slice(&bytes);
         }
         put16(&mut ram_bytes, ptr + ZONE_COPY + 0x30, zone);
+        let o80 = off(OVERLAY80_AT);
+        ram_bytes[o80..o80 + 32].copy_from_slice(&OVERLAY80_SIG);
         ram_bytes
     }
 
@@ -182,18 +216,154 @@ mod tests {
     }
 
     #[test]
+    fn the_in_field_rule_accepts_the_field() {
+        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        assert_eq!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_title_garbage_zone() {
+        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 2697);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err(),
+            "a zone the ROM table does not name is the title, not the field"
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_battle() {
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let flag = battle_flag();
+        let at = off(BATTLE_AT);
+        ram_bytes[at..at + 4].copy_from_slice(&flag.bytes);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&flag),
+                Some(&zones())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_the_x_menu() {
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        ram_bytes[off(X_MENU_AT)] = 0x16;
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err(),
+            "the X menu marker is not the field"
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_the_party_menu() {
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let at = off(PARTY_OVERLAY_AT);
+        ram_bytes[at..at + 32].copy_from_slice(&PARTY_SIG);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err(),
+            "overlay 165 is the party menu"
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_the_bag() {
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let at = off(BAG_OVERLAY_AT);
+        ram_bytes[at..at + 32].copy_from_slice(&BAG_SIG);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err(),
+            "overlay 142 is the bag"
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_without_the_overlay80_signature() {
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let at = off(OVERLAY80_AT);
+        ram_bytes[at..at + 32].fill(0);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_in_field_rule_refuses_other_game_codes() {
+        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        assert!(
+            executor::safe_to_write(
+                &ram_bytes,
+                layout(),
+                b"IREO",
+                Some(&battle_flag()),
+                Some(&zones())
+            )
+            .is_err(),
+            "trades are off on any other game code"
+        );
+    }
+
+    #[test]
     fn stable_gate_waits_for_the_settling_time_and_resets_on_battle() {
         let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
         let flag = battle_flag();
         let mut gate = StableGate::new();
-        assert!(!gate.observe(0, &ram_bytes, layout(), GAME_CODE, Some(&flag)));
+        assert!(!gate.observe(0, &ram_bytes, layout(), GAME_CODE, Some(&flag), Some(&zones())));
         assert!(
             !gate.observe(
                 STABLE_FRAMES - 1,
                 &ram_bytes,
                 layout(),
                 GAME_CODE,
-                Some(&flag)
+                Some(&flag),
+                Some(&zones())
             ),
             "one frame short of the settling time"
         );
@@ -202,7 +372,8 @@ mod tests {
             &ram_bytes,
             layout(),
             GAME_CODE,
-            Some(&flag)
+            Some(&flag),
+            Some(&zones())
         ));
 
         // A battle frame resets the whole window.
@@ -214,21 +385,24 @@ mod tests {
             &in_battle,
             layout(),
             GAME_CODE,
-            Some(&flag)
+            Some(&flag),
+            Some(&zones())
         ));
         assert!(!gate.observe(
             STABLE_FRAMES + 20,
             &ram_bytes,
             layout(),
             GAME_CODE,
-            Some(&flag)
+            Some(&flag),
+            Some(&zones())
         ));
         assert!(gate.observe(
             2 * STABLE_FRAMES + 20,
             &ram_bytes,
             layout(),
             GAME_CODE,
-            Some(&flag)
+            Some(&flag),
+            Some(&zones())
         ));
     }
 
@@ -241,7 +415,7 @@ mod tests {
         let zone_444 = safe_ram(PTR_A, &[0x1111, 0x2222], 444);
         for frame in [&ptr_a, &ptr_b, &count_three, &zone_444] {
             assert!(
-                executor::safe_to_write(frame, layout(), GAME_CODE, Some(&flag)).is_ok(),
+                executor::safe_to_write(frame, layout(), GAME_CODE, Some(&flag), Some(&zones())).is_ok(),
                 "each single frame is readable and not in battle"
             );
         }
@@ -256,7 +430,7 @@ mod tests {
             let mut ever_stable = false;
             for frame in 0..STABLE_FRAMES * 4 {
                 let ram_bytes = frames[((frame / 60) as usize) % frames.len()];
-                if gate.observe(frame, ram_bytes, layout(), GAME_CODE, Some(&flag)) {
+                if gate.observe(frame, ram_bytes, layout(), GAME_CODE, Some(&flag), Some(&zones())) {
                     ever_stable = true;
                 }
             }
@@ -267,38 +441,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn save_eligibility_requires_the_received_pid_and_not_the_given_one() {
-        let entry = entry(0x1111, 0x9999);
-        let holds_given = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
-        assert!(
-            !executor::save_eligible(&holds_given, layout(), &entry).expect("readable"),
-            "the party still holds the given PID: never mark saved"
-        );
-        let holds_both = safe_ram(PTR_A, &[0x1111, 0x9999], 443);
-        assert!(
-            !executor::save_eligible(&holds_both, layout(), &entry).expect("readable"),
-            "the given PID is still there"
-        );
-        let holds_received = safe_ram(PTR_A, &[0x9999, 0x2222], 443);
-        assert!(
-            executor::save_eligible(&holds_received, layout(), &entry).expect("readable"),
-            "received present, given gone"
-        );
-        let holds_neither = safe_ram(PTR_A, &[0x2222, 0x3333], 443);
-        assert!(!executor::save_eligible(&holds_neither, layout(), &entry).expect("readable"));
+    fn write_record(save: &mut [u8], off: usize, len: usize, pid: u32) {
+        let rec = &mut save[off..off + len];
+        if pid == 0 {
+            rec.fill(0);
+        } else {
+            rec[0..4].copy_from_slice(&pid.to_le_bytes());
+            rec[6..8].copy_from_slice(&1u16.to_le_bytes());
+        }
+    }
+
+    /// A synthetic 1 MiB `.sav` with the canonical body and its +0xC5000 mirror.
+    fn save_with(party: &[u32], boxes: &[(usize, usize, u32)]) -> Vec<u8> {
+        let mut save = vec![0u8; 0x100000];
+        save[0x18E00..0x18E04].copy_from_slice(&6u32.to_le_bytes());
+        save[0x18E04..0x18E08].copy_from_slice(&(party.len() as u32).to_le_bytes());
+        for (i, pid) in party.iter().enumerate() {
+            write_record(&mut save, 0x18E08 + i * 220, 220, *pid);
+        }
+        for &(bx, slot, pid) in boxes {
+            write_record(&mut save, 0x400 + bx * 0x1000 + slot * 136, 136, pid);
+        }
+        let region = save[0x18E00..0x19330].to_vec();
+        save[0xC5000 + 0x18E00..0xC5000 + 0x19330].copy_from_slice(&region);
+        save
     }
 
     #[test]
-    fn a_prepared_entry_is_enforced_without_any_partner_message() {
-        let mut entry = entry(0x1111, 0x9999);
-        entry.phase = JournalPhase::Prepared;
-        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
-        let plan = reconcile_plan(&ram_bytes, layout(), &entry, None)
-            .expect("no error")
-            .expect("a prepared entry is completed by enforcement alone");
-        assert_eq!(plan.addr, PTR_A + layout().slots_offset);
-        assert_eq!(plan.bytes, slot_bytes(0x9999, 25));
+    fn save_check_marks_saved_when_received_is_in_the_party() {
+        let save = save_with(&[0x9999, 0x2222], &[]);
+        assert_eq!(
+            executor::save_eligible(&save, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Eligible
+        );
+    }
+
+    #[test]
+    fn save_check_marks_saved_when_received_is_only_in_a_box() {
+        let save = save_with(&[0x2222], &[(3, 7, 0x9999)]);
+        assert_eq!(
+            executor::save_eligible(&save, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Eligible
+        );
+    }
+
+    #[test]
+    fn save_check_refuses_when_the_given_pid_is_still_present() {
+        let in_party = save_with(&[0x1111, 0x9999], &[]);
+        assert_eq!(
+            executor::save_eligible(&in_party, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Ineligible
+        );
+        let in_box = save_with(&[0x9999], &[(0, 0, 0x1111)]);
+        assert_eq!(
+            executor::save_eligible(&in_box, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Ineligible
+        );
+        let absent = save_with(&[0x2222], &[]);
+        assert_eq!(
+            executor::save_eligible(&absent, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Ineligible,
+            "received PID missing"
+        );
+    }
+
+    #[test]
+    fn save_check_waits_when_the_party_mirror_disagrees() {
+        let mut save = save_with(&[0x9999], &[]);
+        save[0xC5000 + 0x18E08] ^= 0x01;
+        assert_eq!(
+            executor::save_eligible(&save, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::NotSettled
+        );
+    }
+
+    #[test]
+    fn save_check_ignores_empty_records() {
+        let save = save_with(&[0, 0x9999, 0, 0, 0, 0], &[]);
+        assert_eq!(
+            executor::save_eligible(&save, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Eligible,
+            "all-zero PID and checksum records are empty, not Pokémon"
+        );
+        let only_empty = save_with(&[0, 0, 0, 0, 0, 0], &[]);
+        assert_eq!(
+            executor::save_eligible(&only_empty, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::Ineligible
+        );
     }
 
     #[test]
@@ -328,15 +557,6 @@ mod tests {
             gate.settle(200 + SAVE_SETTLE_FRAMES),
             vec!["t2".to_string()]
         );
-    }
-
-    #[test]
-    fn saved_is_still_refused_at_settle_time_if_the_party_reverted() {
-        // The gate only hands back candidates; the runtime's save_eligible re-check refuses a
-        // party that went back to the given PID after the save write.
-        let entry = entry(0x1111, 0x9999);
-        let reverted = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
-        assert!(!executor::save_eligible(&reverted, layout(), &entry).expect("readable"));
     }
 
     #[test]
