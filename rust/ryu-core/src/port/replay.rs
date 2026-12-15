@@ -325,6 +325,15 @@ fn call_battle_g5(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
 // ---- the tests ------------------------------------------------------------------------------
 
 #[test]
+fn the_comparison_keeps_key_order_and_values() {
+    let parse = |s: &str| serde_json::from_str::<Value>(s).expect("JSON");
+    let original = parse(r#"{"a":1,"b":2}"#);
+    assert!(same(&original, &parse(r#"{"a":1.0,"b":2}"#)), "JS has one number type");
+    assert!(!same(&original, &parse(r#"{"b":2,"a":1}"#)), "key order is part of the value");
+    assert!(!same(&original, &parse(r#"{"a":1,"b":3}"#)), "a changed value");
+}
+
+#[test]
 fn party5_cases_match_the_recording() {
     run_cases("party5", 362, 4, call_party5);
 }

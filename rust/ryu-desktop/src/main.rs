@@ -294,6 +294,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut png = None;
     let mut script = None;
     let mut speed = 1;
+    let mut speed_given = false;
     let mut load_state = None;
     let mut headless = false;
     let mut backup_dir = None;
@@ -332,6 +333,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                 ));
             }
             "--speed" => {
+                speed_given = true;
                 let value = argv
                     .next()
                     .ok_or_else(|| "--speed needs 1, 2, 3 or 4".to_string())?;
@@ -423,6 +425,12 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     } else {
         if headless && bench.is_some() {
             return Err("--bench needs the window and cannot run with --headless".into());
+        }
+        if headless && png.is_some() {
+            return Err("--png saves the window's canvas and cannot run with --headless".into());
+        }
+        if headless && speed_given {
+            return Err("--speed paces the window's game and cannot run with --headless".into());
         }
         if !headless && backup_dir.is_some() {
             return Err(
@@ -925,6 +933,18 @@ mod tests {
         let parsed = args(&[]).expect("args");
         assert_eq!(parsed.game, None);
         assert_eq!(parsed.png, None, "the launcher takes no picture of its own");
+    }
+
+    #[test]
+    fn headless_rejects_window_only_options() {
+        // The headless runner has no page to save a canvas from and no pacing switch: an option it
+        // would ignore is refused, as the old frontend refused them.
+        for (flag, value) in [("--png", "wanted.png"), ("--speed", "4")] {
+            assert!(
+                args(&["--headless", "c.so", "r.nds", flag, value]).is_err(),
+                "{flag} must not be silently ignored"
+            );
+        }
     }
 
     #[test]

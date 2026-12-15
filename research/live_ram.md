@@ -9,7 +9,8 @@ Researched 2026-10-17. The goal is to read the party (species, nickname, level, 
 - **[community]**: a third-party tool or script uses the value. It has not been checked against a decomp.
 - **[inferred]**: reasoning without a direct primary source.
 
-Machine-readable data is in `shared/data/`:
+Machine-readable data was kept in souldew's `shared/data/` (these datasets were never carried into
+Ryubound; they live in souldew's repository):
 
 | File | Content |
 |---|---|

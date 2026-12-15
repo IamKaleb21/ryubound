@@ -3,7 +3,7 @@
 Small WebSocket relay for Boundless Black 2 sessions: every player pushes their team as opaque JSON, the relay keeps
 the last state per player per room, and one static page shows all the teams of a room side by side.
 
-Standalone crate (edition 2024, no workspace). GPL-3.0-or-later.
+A member of the `rust/` Cargo workspace (edition 2024). GPL-3.0-or-later.
 
 ## Run
 
