@@ -1263,9 +1263,13 @@ impl Engine {
 
     /// Confirmed trades waiting for a safe moment to write.
     pub fn pending_writes(&self) -> Vec<WriteJob> {
+        // The visible phase is not the write permission: only a committed trade (the partner
+        // acked our data, so it is prepared too) is written; an in-doubt one also shows as confirmed.
         self.trades
             .iter()
-            .filter(|trade| trade.phase == Phase::Confirmed)
+            .filter(|trade| {
+                trade.phase == Phase::Confirmed && trade.own_committed && !trade.own_aborted
+            })
             .filter_map(write_job)
             .collect()
     }
@@ -1748,6 +1752,12 @@ mod tests {
             .expect("the page hears about the wait");
         assert_eq!(view.phase, Phase::Confirmed, "data was exchanged: no Confirm button any more");
         assert_eq!(view.error.as_deref(), Some("Waiting for ana to finish the trade"));
+        // Shown as confirmed, but in doubt: nothing may be written until the trade is committed.
+        assert!(
+            proposer.pending_writes().is_empty(),
+            "an in-doubt trade is not a write job: {:?}",
+            proposer.pending_writes().len()
+        );
     }
 
     #[test]
