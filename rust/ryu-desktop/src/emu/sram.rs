@@ -205,12 +205,12 @@ impl Saver {
         &self.path
     }
 
-    /// Periodic hook of the frame loops: write only when the save changed.
-    pub fn tick(&mut self, emu: &Emulator, frame: u64) -> Result<(), String> {
+    /// Periodic hook of the frame loops: write only when the save changed; `true` when it wrote.
+    pub fn tick(&mut self, emu: &Emulator, frame: u64) -> Result<bool, String> {
         if frame.is_multiple_of(self.every) {
-            self.flush(emu)?;
+            return self.flush(emu);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Write the save now if it differs from what was last written.

@@ -308,7 +308,7 @@ impl Reporter {
 
 /// The in-battle flag of this ROM. The ROM is memory-mapped, so only the header, the overlay
 /// table and the overlays are read from disk, not the whole cartridge.
-fn battle_flag(rom: &Path) -> Option<ryu_core::battle::BattleFlag> {
+pub(crate) fn battle_flag(rom: &Path) -> Option<ryu_core::battle::BattleFlag> {
     let file = std::fs::File::open(rom).ok()?;
     // SAFETY: the mapping is read-only and dropped before this function returns; ryu never writes
     // the ROM, and a file changed by another program meanwhile can only make the search fail,
@@ -495,9 +495,14 @@ impl Due {
 pub struct AsyncReporter {
     due: Due,
     /// RAM copies for the reader; a copy is dropped while the reader is still busy with the last.
-    copies: SyncSender<(Vec<u8>, u64)>,
+    /// The flag says the reader must forget its kept team and battle notes before this copy.
+    copies: SyncSender<(Vec<u8>, u64, bool)>,
     /// Set once the reader thread was found gone, so the loop logs it once, not every two seconds.
     stopped: bool,
+    /// A refresh was asked for: read as soon as possible even if the interval has not elapsed.
+    force: bool,
+    /// The next copy sent must make the reader call `Reporter::forget` first.
+    forget: bool,
 }
 
 impl AsyncReporter {
@@ -506,12 +511,15 @@ impl AsyncReporter {
     where
         F: FnMut(&net::State<'_>) + Send + 'static,
     {
-        let (copies, copies_rx) = mpsc::sync_channel::<(Vec<u8>, u64)>(1);
+        let (copies, copies_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(1);
         let due = Due::new(reporter.every());
         std::thread::Builder::new()
             .name("ryu-reader".into())
             .spawn(move || {
-                while let Ok((copy, frame)) = copies_rx.recv() {
+                while let Ok((copy, frame, forget)) = copies_rx.recv() {
+                    if forget {
+                        reporter.forget();
+                    }
                     // The state borrows the reporter, so the sink runs inside the guard: a panic in
                     // the read (or in the sink) is logged and the next copy still reads.
                     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -532,13 +540,16 @@ impl AsyncReporter {
             due,
             copies,
             stopped: false,
+            force: false,
+            forget: false,
         })
     }
 
     /// Send a RAM copy to the reader when this frame is due. Call it only after a frame was stepped,
     /// so a paused loop never re-reads the game.
     pub fn read(&mut self, emu: &Emulator, frame: u64) {
-        if !self.due.due(frame) {
+        let due = self.due.due(frame);
+        if !due && !self.force {
             return;
         }
         let started = Instant::now();
@@ -547,8 +558,14 @@ impl AsyncReporter {
         if spent.as_millis() >= 5 {
             eprintln!("reader: RAM copy took {:.1} ms", spent.as_secs_f64() * 1000.0);
         }
-        match self.copies.try_send((copy, frame)) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
+        match self.copies.try_send((copy, frame, self.forget)) {
+            Ok(()) => {
+                self.force = false;
+                self.forget = false;
+            }
+            Err(TrySendError::Full(_)) => {
+                // Keep the refresh request for the next call.
+            }
             Err(TrySendError::Disconnected(_)) => {
                 if !self.stopped {
                     self.stopped = true;
@@ -556,6 +573,12 @@ impl AsyncReporter {
                 }
             }
         }
+    }
+
+    /// Make the reader forget its kept team and read the game at once (after a RAM write).
+    pub fn forget(&mut self) {
+        self.forget = true;
+        self.force = true;
     }
 }
 
@@ -569,7 +592,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// The 4-byte game code from the `.nds` header (offset 0x0C).
-fn game_code(rom: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn game_code(rom: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut header = [0u8; 0x10];
     std::fs::File::open(rom)

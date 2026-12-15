@@ -19,11 +19,12 @@ pub mod control;
 pub mod feed;
 pub mod headless;
 pub mod net;
-mod ram;
+pub(crate) mod ram;
 pub mod report;
 pub mod script;
 mod species;
 pub mod sram;
+pub mod trade;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +61,8 @@ pub struct Config {
     pub player: String,
     /// Relay to send this player's state to and receive the room's from (None: play alone).
     pub relay: Option<net::RelayConfig>,
+    /// Page trade actions for the windowed session (`Session::start` fills this).
+    pub trade: Option<crate::trade::Inbox>,
 }
 
 /// Frames a tapped button stays held, as the old frontend's tap did.
@@ -75,7 +78,7 @@ pub fn spawn(
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("ryu-emu".into())
-        .spawn(move || run(&config, &hub, &controls, audio.as_ref(), &running))
+        .spawn(move || run(config, &hub, &controls, audio.as_ref(), &running))
         .expect("spawn the emulator thread")
 }
 
@@ -146,7 +149,7 @@ fn relay_from_env(player: &str) -> Option<net::RelayConfig> {
 }
 
 fn run(
-    config: &Config,
+    mut config: Config,
     hub: &Hub,
     controls: &Controls,
     audio: Option<&Pusher>,
@@ -223,6 +226,15 @@ fn run(
             None
         }
     };
+    let relay_sender = feed.as_ref().and_then(feed::Feed::relay_sender);
+    let mut trade = config.trade.take().map(|inbox| {
+        trade::TradeRuntime::new(
+            &config.rom,
+            Some(inbox),
+            relay_sender,
+            crate::trade::journal::Journal::new(crate::launcher::config::trades_file()),
+        )
+    });
 
     let mut gamepads = pad::Gamepads::open();
     let mut aural = audio::Aural::new(audio.cloned(), sample_rate);
@@ -255,6 +267,7 @@ fn run(
         // None while paused; N frames per displayed one at N× (souldew's turbo steps 2/3/4).
         let steps = playback.frames_per_tick();
 
+        let mut save_written = false;
         for _ in 0..steps {
             emu.run(&inputs);
             frames += 1;
@@ -263,10 +276,12 @@ fn run(
             if !playback.silent() {
                 aural.collect(&samples);
             }
-            if let Some(saver) = saver.as_mut()
-                && let Err(err) = saver.tick(&emu, frames)
-            {
-                eprintln!("battery save: {err}");
+            if let Some(saver) = saver.as_mut() {
+                match saver.tick(&emu, frames) {
+                    Ok(true) => save_written = true,
+                    Ok(false) => {}
+                    Err(err) => eprintln!("battery save: {err}"),
+                }
             }
         }
 
@@ -297,11 +312,12 @@ fn run(
             aural.play();
         }
 
+        let mut relay_trades = Vec::new();
         if let Some(feed) = feed.as_mut() {
             if steps > 0 {
                 feed.read(&emu, frames, hub);
             }
-            feed.pump(
+            relay_trades = feed.pump(
                 hub,
                 feed::Status {
                     paused: playback.paused,
@@ -309,6 +325,16 @@ fn run(
                     pad: gamepads.name(),
                 },
             );
+        }
+        let mut refresh = false;
+        if let Some(trade) = trade.as_mut() {
+            refresh = trade.pump(&mut emu, &mut feed, hub, relay_trades, frames);
+        }
+        if refresh && let Some(feed) = feed.as_mut() {
+            feed.read(&emu, frames, hub);
+        }
+        if save_written && let Some(trade) = trade.as_mut() {
+            trade.on_save_written(hub);
         }
         if last_clock_log.elapsed() >= audio::REPORT_EVERY {
             last_clock_log = Instant::now();
@@ -330,7 +356,12 @@ fn run(
 
     if let Some(saver) = saver.as_mut() {
         match saver.flush(&emu) {
-            Ok(true) => eprintln!("battery save: written on exit"),
+            Ok(true) => {
+                eprintln!("battery save: written on exit");
+                if let Some(trade) = trade.as_mut() {
+                    trade.on_save_written(hub);
+                }
+            }
             Ok(false) => eprintln!("battery save: unchanged; nothing written"),
             Err(err) => eprintln!("battery save: {err}"),
         }

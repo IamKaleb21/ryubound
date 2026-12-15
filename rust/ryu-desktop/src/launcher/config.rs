@@ -83,6 +83,18 @@ pub fn backup_dir_in(data_home: &Path) -> PathBuf {
     data_home.join("ryubound").join("backups")
 }
 
+/// The trade journal: `$XDG_DATA_HOME/ryubound/trades.jsonl`.
+#[must_use]
+pub fn trades_file() -> PathBuf {
+    trades_file_in(&data_home())
+}
+
+/// `trades_file` for an explicit data home (testable without touching `$XDG_DATA_HOME`).
+#[must_use]
+pub fn trades_file_in(data_home: &Path) -> PathBuf {
+    data_home.join("ryubound").join("trades.jsonl")
+}
+
 /// The config file inside an explicit config home: `$XDG_CONFIG_HOME/ryubound/config.toml`.
 #[must_use]
 pub fn config_file(config_home: &Path) -> PathBuf {
@@ -390,6 +402,10 @@ mod tests {
         assert_eq!(
             backup_dir_in(Path::new("/xdg/data")),
             PathBuf::from("/xdg/data/ryubound/backups")
+        );
+        assert_eq!(
+            trades_file_in(Path::new("/xdg/data")),
+            PathBuf::from("/xdg/data/ryubound/trades.jsonl")
         );
         assert_eq!(
             legacy_config_file(Path::new("/xdg/config")),

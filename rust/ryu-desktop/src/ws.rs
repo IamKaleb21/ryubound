@@ -71,6 +71,7 @@ fn accept_loop(listener: &TcpListener, hub: &Arc<Hub>, running: &Arc<AtomicBool>
         }) {
             Ok(socket) => {
                 eprintln!("ws: page connected");
+                hub.page_connected();
                 write_frames(socket, hub, running);
                 eprintln!("ws: page disconnected");
                 return;

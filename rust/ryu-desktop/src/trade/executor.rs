@@ -1,0 +1,514 @@
+//! The pure write and reconcile plans: the safe-state gate, the own-slot check, the journal-before-
+//! write ordering and the verified read-back. The emulator thread turns these into RAM writes.
+
+use serde_json::Value;
+
+use super::journal::{Entry, Journal, JournalPhase};
+use super::protocol::WriteJob;
+use super::validate;
+use crate::emu::ram::{self, PartyLayout, RamSource, RamView};
+
+/// Access to DS main RAM for one verified write (the emulator, or a test's fake RAM).
+pub trait RamAccess {
+    fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String>;
+    fn read(&self, addr: u32, len: usize) -> Option<Vec<u8>>;
+}
+
+/// One exact primary-slot write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritePlan {
+    pub addr: u32,
+    pub slot: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// What to do with a confirmed trade right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Safe to write now.
+    Ready(WritePlan),
+    /// Not safe yet (battle, not in the overworld, party not readable); try again later.
+    Wait(String),
+    /// This trade cannot be written safely; fail it with this error.
+    Refuse(String),
+}
+
+/// The PID at the front of a raw party slot.
+pub fn pid_of(slot: &[u8]) -> Option<u32> {
+    let bytes = slot.get(0..4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The write gate: readable party, overworld (field set up), and known not to be in a battle.
+pub fn safe_to_write(
+    ram: &[u8],
+    layout: PartyLayout,
+    game_code: &[u8],
+    battle: Option<&ryu_core::battle::BattleFlag>,
+) -> Result<(), String> {
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = ram::read_party(&view, layout)
+        .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
+    if !(1..=6).contains(&dump.count) {
+        return Err(format!("the party count {} is not usable", dump.count));
+    }
+    let flag = battle.ok_or("the battle state is unknown for this ROM")?;
+    match ryu_core::battle::in_battle(ram, flag) {
+        Some(false) => {}
+        Some(true) => return Err("the game is in a battle".to_string()),
+        None => return Err("the game's battle state is not readable".to_string()),
+    }
+    if ryu_core::progress::zone(ram, game_code).is_none() {
+        return Err("the game is not in the overworld yet".to_string());
+    }
+    Ok(())
+}
+
+/// Decide whether a confirmed trade may be written now.
+pub fn plan_write(
+    ram: &[u8],
+    layout: PartyLayout,
+    game_code: &[u8],
+    battle: Option<&ryu_core::battle::BattleFlag>,
+    job: &WriteJob,
+    tables: Option<&Value>,
+) -> Plan {
+    if let Err(err) = validate::validate_received(&job.received_bytes, job.received_pid, tables) {
+        return Plan::Refuse(format!("the received Pokémon is not usable: {err}"));
+    }
+    if battle.is_none() {
+        return Plan::Refuse("cannot tell whether the game is in a battle".to_string());
+    }
+    if let Err(reason) = safe_to_write(ram, layout, game_code, battle) {
+        return Plan::Wait(reason);
+    }
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let Ok(dump) = ram::read_party(&view, layout) else {
+        return Plan::Wait("the party is not readable".to_string());
+    };
+    let slot = usize::from(job.slot);
+    if slot >= ram::PARTY_SLOT_COUNT || u32::try_from(slot).is_ok_and(|s| s >= dump.count) {
+        return Plan::Refuse(format!(
+            "your offered Pokémon is no longer in slot {}",
+            job.slot
+        ));
+    }
+    let held = dump.slots[slot];
+    if pid_of(&held) != Some(job.given_pid) {
+        return Plan::Refuse(format!(
+            "your offered Pokémon is no longer in slot {}",
+            job.slot
+        ));
+    }
+    let Some(addr) = dump
+        .ptr
+        .checked_add(layout.slots_offset)
+        .and_then(|base| base.checked_add(u32::from(job.slot) * ram::PARTY_SLOT_LEN as u32))
+    else {
+        return Plan::Refuse("the party slot address overflows".to_string());
+    };
+    Plan::Ready(WritePlan {
+        addr,
+        slot: job.slot,
+        bytes: job.received_bytes.to_vec(),
+    })
+}
+
+/// Journal the trade, write the bytes, read them back, then mark the journal written.
+pub fn execute<R: RamAccess>(
+    journal: &Journal,
+    entry: &Entry,
+    plan: &WritePlan,
+    ram: &mut R,
+) -> Result<(), String> {
+    journal.ensure(entry)?;
+    ram.write(plan.addr, &plan.bytes)?;
+    let back = ram
+        .read(plan.addr, plan.bytes.len())
+        .ok_or_else(|| format!("the written slot at 0x{:08X} could not be read back", plan.addr))?;
+    if back != plan.bytes {
+        return Err(format!(
+            "the written slot at 0x{:08X} did not read back as written",
+            plan.addr
+        ));
+    }
+    journal.mark(&entry.id, JournalPhase::Written)?;
+    Ok(())
+}
+
+/// If an unsaved journal entry applies to this party, the write that restores the one-for-one
+/// trade: the party holds the given PID, does not hold the received PID, and the received bytes are
+/// valid. Any other state returns `None` without touching the party.
+pub fn reconcile_plan(
+    ram: &[u8],
+    layout: PartyLayout,
+    entry: &Entry,
+    tables: Option<&Value>,
+) -> Result<Option<WritePlan>, String> {
+    if entry.phase == JournalPhase::Saved {
+        return Ok(None);
+    }
+    let bytes = super::slot_from_hex(&entry.received_bytes)?;
+    validate::validate_received(&bytes, entry.received_pid, tables)?;
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = ram::read_party(&view, layout)
+        .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
+    if !(1..=6).contains(&dump.count) {
+        return Ok(None);
+    }
+    let active = usize::try_from(dump.count).unwrap_or(0).min(ram::PARTY_SLOT_COUNT);
+    let given_slot = (0..active)
+        .find(|&i| pid_of(&dump.slots[i]) == Some(entry.given_pid));
+    let Some(slot) = given_slot else {
+        return Ok(None);
+    };
+    if (0..active).any(|i| pid_of(&dump.slots[i]) == Some(entry.received_pid)) {
+        return Ok(None);
+    }
+    let addr = dump
+        .ptr
+        .checked_add(layout.slots_offset)
+        .and_then(|base| base.checked_add(slot as u32 * ram::PARTY_SLOT_LEN as u32))
+        .ok_or_else(|| "the party slot address overflows".to_string())?;
+    Ok(Some(WritePlan {
+        addr,
+        slot: slot as u8,
+        bytes: bytes.to_vec(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::scratch::TempDir;
+    use crate::trade::hex_encode;
+    use crate::trade::test_support::slot_bytes;
+
+    const GAME_CODE: &[u8] = b"IMWE";
+    const PTR: u32 = 0x0220_0000;
+    const BATTLE_AT: u32 = 0x0230_0000;
+    const ZONE_COPY: u32 = 0x5232C;
+    const PARTY_CORE: u32 = 0x19720;
+
+    fn layout() -> PartyLayout {
+        ram::layout_for_game_code(GAME_CODE)
+    }
+
+    fn battle_flag() -> ryu_core::battle::BattleFlag {
+        ryu_core::battle::BattleFlag {
+            addr: BATTLE_AT,
+            at: BATTLE_AT,
+            bytes: vec![1, 2, 3, 4],
+            overlay: 167,
+            family: "b2w2".into(),
+        }
+    }
+
+    fn off(addr: u32) -> usize {
+        (addr - ram::DS_RAM_START) as usize
+    }
+
+    /// Synthetic main RAM: pointer, overworld zone header, safe battle bytes, and a party of
+    /// `slots` raw records.
+    fn safe_ram(slots: &[u32]) -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; (ram::DS_RAM_END - ram::DS_RAM_START) as usize];
+        let put32 = |ram: &mut Vec<u8>, addr: u32, v: u32| {
+            ram[off(addr)..off(addr) + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put32(&mut ram_bytes, ram::PARTY_PTR_ADDR, PTR);
+        let count = PTR + layout().count_offset;
+        put32(&mut ram_bytes, count, slots.len() as u32);
+        let slots_base = PTR + layout().slots_offset;
+        for (i, pid) in slots.iter().enumerate() {
+            let bytes = slot_bytes(*pid, 25);
+            let addr = slots_base + i as u32 * ram::PARTY_SLOT_LEN as u32;
+            ram_bytes[off(addr)..off(addr) + 220].copy_from_slice(&bytes);
+        }
+        // The zone header copy with a non-zero zone id after it: the field is set up.
+        let zone_id = PTR + ZONE_COPY + 0x30;
+        ram_bytes[off(zone_id)..off(zone_id) + 2].copy_from_slice(&443u16.to_le_bytes());
+        // Leave the field bytes at the battle flag address different from the battle code.
+        let at = off(BATTLE_AT);
+        ram_bytes[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let _ = PARTY_CORE;
+        ram_bytes
+    }
+
+    fn job(pid_give: u32, pid_get: u32, slot: u8) -> WriteJob {
+        WriteJob {
+            id: "t1".into(),
+            partner: "ana".into(),
+            slot,
+            given_pid: pid_give,
+            given_bytes: slot_bytes(pid_give, 25),
+            received_pid: pid_get,
+            received_bytes: slot_bytes(pid_get, 25),
+        }
+    }
+
+    #[test]
+    fn the_safe_gate_accepts_the_overworld_and_refuses_battle_or_unset_field() {
+        let good = safe_ram(&[0x1111, 0x2222]);
+        let flag = battle_flag();
+        assert_eq!(
+            safe_to_write(&good, layout(), GAME_CODE, Some(&flag)),
+            Ok(())
+        );
+
+        // In battle: the battle code stands at its address.
+        let mut in_battle = good.clone();
+        let at = off(BATTLE_AT);
+        in_battle[at..at + 4].copy_from_slice(&flag.bytes);
+        assert!(
+            safe_to_write(&in_battle, layout(), GAME_CODE, Some(&flag)).is_err(),
+            "in battle"
+        );
+
+        // Unknown battle state cannot be called safe.
+        assert!(safe_to_write(&good, layout(), GAME_CODE, None).is_err());
+
+        // No overworld zone: the field was never set up.
+        let mut boot = good.clone();
+        let zone_id = off(PTR + ZONE_COPY + 0x30);
+        boot[zone_id..zone_id + 2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(
+            safe_to_write(&boot, layout(), GAME_CODE, Some(&flag)).is_err(),
+            "not in the overworld"
+        );
+
+        // Invalid party pointer.
+        let mut no_ptr = good.clone();
+        let ptr_at = off(ram::PARTY_PTR_ADDR);
+        no_ptr[ptr_at..ptr_at + 4].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        assert!(safe_to_write(&no_ptr, layout(), GAME_CODE, Some(&flag)).is_err());
+    }
+
+    #[test]
+    fn a_ready_plan_writes_only_the_primary_slot_of_the_offered_pokemon() {
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let job = job(0x1111, 0x2222, 0);
+        let Plan::Ready(plan) = plan_write(
+            &ram_bytes,
+            layout(),
+            GAME_CODE,
+            Some(&battle_flag()),
+            &job,
+            None,
+        ) else {
+            panic!("expected a ready plan");
+        };
+        assert_eq!(
+            plan.addr,
+            PTR + layout().slots_offset,
+            "primary slot 0 only (no shadow copy)"
+        );
+        assert_eq!(plan.bytes, slot_bytes(0x2222, 25));
+        assert_eq!(plan.slot, 0);
+    }
+
+    #[test]
+    fn a_changed_own_slot_refuses_the_write() {
+        let ram_bytes = safe_ram(&[0x3333, 0x2222]);
+        let write_job = job(0x1111, 0x2222, 0);
+        assert!(matches!(
+            plan_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                &write_job,
+                None
+            ),
+            Plan::Refuse(_)
+        ));
+
+        // An empty/out-of-party slot is also a refusal once the overworld is running.
+        let ram_bytes = safe_ram(&[0x1111]);
+        let empty_job = job(0x1111, 0x2222, 4);
+        assert!(matches!(
+            plan_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                &empty_job,
+                None
+            ),
+            Plan::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn a_battle_waits_instead_of_writing() {
+        let mut ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let flag = battle_flag();
+        let at = off(BATTLE_AT);
+        ram_bytes[at..at + 4].copy_from_slice(&flag.bytes);
+        let job = job(0x1111, 0x2222, 0);
+        assert!(matches!(
+            plan_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&flag),
+                &job,
+                None
+            ),
+            Plan::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_received_bytes_refuse_the_write() {
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let mut job = job(0x1111, 0x2222, 0);
+        job.received_bytes[50] ^= 0xff;
+        assert!(matches!(
+            plan_write(
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&battle_flag()),
+                &job,
+                None
+            ),
+            Plan::Refuse(_)
+        ));
+    }
+
+    /// Fake main RAM that records whether the journal already held the pending entry when the
+    /// write happened.
+    struct FakeRam {
+        ram: Vec<u8>,
+        journal: Journal,
+        phase_at_write: Option<JournalPhase>,
+    }
+
+    impl RamAccess for FakeRam {
+        fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+            self.phase_at_write = self
+                .journal
+                .entries()?
+                .into_iter()
+                .find(|e| e.id == "t1")
+                .map(|e| e.phase);
+            let start = off(addr);
+            self.ram[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn read(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
+            let start = off(addr);
+            self.ram.get(start..start + len).map(<[u8]>::to_vec)
+        }
+    }
+
+    #[test]
+    fn the_journal_is_appended_before_the_ram_write_and_marked_after_verify() {
+        let dir = TempDir::new("executor-order");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let job = job(0x1111, 0x2222, 0);
+        let plan = WritePlan {
+            addr: PTR + layout().slots_offset,
+            slot: 0,
+            bytes: job.received_bytes.to_vec(),
+        };
+        let entry = Entry::pending(&job);
+        let mut fake = FakeRam {
+            ram: ram_bytes,
+            journal: journal.clone(),
+            phase_at_write: None,
+        };
+        execute(&journal, &entry, &plan, &mut fake).expect("execute");
+
+        assert_eq!(
+            fake.phase_at_write,
+            Some(JournalPhase::Pending),
+            "the journal line existed before the RAM write"
+        );
+        assert_eq!(
+            &fake.ram[off(plan.addr)..off(plan.addr) + 220],
+            job.received_bytes.as_slice(),
+            "the bytes are in RAM"
+        );
+        let latest = journal.entries().expect("entries").pop().expect("entry");
+        assert_eq!(latest.phase, JournalPhase::Written);
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_written_blocks_the_ram_write() {
+        let dir = TempDir::new("executor-readonly");
+        // A directory where the journal file should be: opening it for append fails.
+        let path = dir.file("trades.jsonl");
+        std::fs::create_dir(&path).expect("dir");
+        let journal = Journal::new(&path);
+        let job = job(0x1111, 0x2222, 0);
+        let plan = WritePlan {
+            addr: PTR + layout().slots_offset,
+            slot: 0,
+            bytes: job.received_bytes.to_vec(),
+        };
+        let mut fake = FakeRam {
+            ram: safe_ram(&[0x1111, 0x2222]),
+            journal: journal.clone(),
+            phase_at_write: None,
+        };
+        let before = fake.ram.clone();
+        assert!(execute(&journal, &Entry::pending(&job), &plan, &mut fake).is_err());
+        assert_eq!(fake.phase_at_write, None, "the RAM write never happened");
+        assert_eq!(fake.ram, before);
+    }
+
+    fn entry_with(slot_given: u32, slot_received: u32, phase: JournalPhase) -> Entry {
+        Entry {
+            id: "old".into(),
+            partner: "ana".into(),
+            slot: 0,
+            given_pid: slot_given,
+            given_bytes: hex_encode(&slot_bytes(slot_given, 25)),
+            received_pid: slot_received,
+            received_bytes: hex_encode(&slot_bytes(slot_received, 25)),
+            phase,
+        }
+    }
+
+    #[test]
+    fn reconcile_reapplies_the_received_bytes_when_given_is_present_and_received_absent() {
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let entry = entry_with(0x1111, 0x9999, JournalPhase::Written);
+        let plan = reconcile_plan(&ram_bytes, layout(), &entry, None)
+            .expect("no error")
+            .expect("a plan");
+        assert_eq!(plan.addr, PTR + layout().slots_offset);
+        assert_eq!(plan.bytes, slot_bytes(0x9999, 25));
+
+        // Also a pending entry (journal written before the RAM write) is re-applied.
+        let pending = entry_with(0x1111, 0x9999, JournalPhase::Pending);
+        assert!(reconcile_plan(&ram_bytes, layout(), &pending, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn reconcile_leaves_alone_a_saved_trade_or_a_party_without_given_or_with_received() {
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+
+        // Already saved: never touched.
+        let saved = entry_with(0x1111, 0x9999, JournalPhase::Saved);
+        assert!(reconcile_plan(&ram_bytes, layout(), &saved, None).unwrap().is_none());
+
+        // The given PID is no longer in the party: the trade was applied (or the mon moved).
+        let absent = entry_with(0x7777, 0x9999, JournalPhase::Written);
+        assert!(reconcile_plan(&ram_bytes, layout(), &absent, None).unwrap().is_none());
+
+        // The party already holds the received PID: never duplicate it.
+        let already = entry_with(0x1111, 0x2222, JournalPhase::Written);
+        assert!(reconcile_plan(&ram_bytes, layout(), &already, None).unwrap().is_none());
+
+        // Invalid received bytes: refused with an error, never written.
+        let mut broken = entry_with(0x1111, 0x9999, JournalPhase::Written);
+        let mut bytes = slot_bytes(0x9999, 25);
+        bytes[100] ^= 0xff;
+        broken.received_bytes = hex_encode(&bytes);
+        assert!(reconcile_plan(&ram_bytes, layout(), &broken, None).is_err());
+    }
+}

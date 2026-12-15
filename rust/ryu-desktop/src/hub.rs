@@ -30,6 +30,8 @@ struct State {
     dropped: u64,
     taken: u64,
     stopped: bool,
+    /// How many pages have connected to this session's socket.
+    pages: u64,
 }
 
 /// How many page messages may wait for the socket before the oldest is dropped. A status change and
@@ -106,6 +108,19 @@ impl Hub {
         let frame = state.latest.take()?;
         state.taken += 1;
         Some(Event::Frame(frame))
+    }
+
+    /// The page connected: the emulator publishes the current trades once for the new page.
+    pub fn page_connected(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.pages += 1;
+        }
+    }
+
+    /// How many pages have connected so far.
+    #[must_use]
+    pub fn page_count(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.pages)
     }
 
     /// No more frames are coming: every waiter returns `None`.
@@ -384,6 +399,16 @@ mod tests {
             }
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn page_connections_are_counted_without_touching_the_mailbox() {
+        let hub = Hub::new();
+        assert_eq!(hub.page_count(), 0);
+        hub.page_connected();
+        hub.page_connected();
+        assert_eq!(hub.page_count(), 2);
+        assert!(hub.next_event(Duration::from_millis(10)).is_none());
     }
 
     #[test]

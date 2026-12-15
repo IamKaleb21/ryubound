@@ -7,10 +7,12 @@
 
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
 use retro_rs::Emulator;
+use serde_json::Value;
 
-use super::net::{self, Relay, RelayConfig};
+use super::net::{self, Direct, Relay, RelayConfig};
 use super::report::{AsyncReporter, Reporter};
 
 use crate::hub::Hub;
@@ -54,11 +56,24 @@ fn changed(last: &mut Option<String>, message: String) -> Option<String> {
     Some(message)
 }
 
-/// Hand every relay text that arrived to the page, unchanged.
-fn drain(inbox: &Receiver<String>, hub: &Hub) {
-    while let Ok(text) = inbox.try_recv() {
+/// Hand every text the reader produced to the page, unchanged.
+fn drain(out: &Receiver<String>, hub: &Hub) {
+    while let Ok(text) = out.try_recv() {
         hub.publish_text(text);
     }
+}
+
+/// Route the relay texts that arrived: trade envelopes (`from`/`undelivered` carrying `{trade}`)
+/// come back for the trade engine; everything else goes to the page unchanged.
+fn route_relay(inbox: &Receiver<String>, hub: &Hub) -> Vec<String> {
+    let mut trades = Vec::new();
+    while let Ok(text) = inbox.try_recv() {
+        match net::classify_incoming(&text) {
+            net::Incoming::Trade(_) => trades.push(text),
+            net::Incoming::Page(text) => hub.publish_text(text),
+        }
+    }
+    trades
 }
 
 /// The state feed of one session: the reader thread reads the game out of a RAM copy, and the
@@ -69,6 +84,10 @@ pub struct Feed {
     out: Receiver<String>,
     inbox: Option<Receiver<String>>,
     status: LastStatus,
+    /// The relay's direct sender for `to` messages (None in a solo session).
+    relay: Option<Direct>,
+    /// The latest party array the reader decoded (the entries of `me.party`).
+    latest_party: Arc<Mutex<Option<Value>>>,
 }
 
 impl Feed {
@@ -94,11 +113,17 @@ impl Feed {
             }
             None => (None, None),
         };
+        let relay_direct = relay.as_ref().map(Relay::direct);
         eprintln!("feed: reading the game every {every} frames as {player}");
         let (out_tx, out) = mpsc::channel();
         let mut last_me: Option<String> = None;
         let mut relay = relay;
+        let latest_party = Arc::new(Mutex::new(None::<Value>));
+        let reader_party = Arc::clone(&latest_party);
         let reader = AsyncReporter::spawn(reporter, move |state| {
+            if let Ok(mut latest) = reader_party.lock() {
+                *latest = Some(state.party.clone());
+            }
             if let Some(message) = changed(&mut last_me, net::me_message(state)) {
                 eprintln!("feed: {message}");
                 let _ = out_tx.send(message);
@@ -113,7 +138,29 @@ impl Feed {
             out,
             inbox,
             status: LastStatus::default(),
+            relay: relay_direct,
+            latest_party,
         })
+    }
+
+    /// The relay's direct sender for `to` trade messages, if a relay is configured.
+    #[must_use]
+    pub fn relay_sender(&self) -> Option<Direct> {
+        self.relay.clone()
+    }
+
+    /// The latest party entries the reader decoded, as `me.party` builds them.
+    #[must_use]
+    pub fn latest_party(&self) -> Option<Value> {
+        self.latest_party
+            .lock()
+            .ok()
+            .and_then(|party| party.clone())
+    }
+
+    /// Tell the reader to forget its kept team and read the game as soon as possible.
+    pub fn forget(&mut self) {
+        self.reader.forget();
     }
 
     /// One tick of the loop: when a read is due, copy main RAM for the reader. Called only when a
@@ -122,16 +169,18 @@ impl Feed {
         self.reader.read(emu, frame);
     }
 
-    /// Every tick: the reader's and the relay's messages to the page, and the playback switches
-    /// when they change.
-    pub fn pump(&mut self, hub: &Hub, status: Status<'_>) {
+    /// Every tick: the reader's and the relay's messages to the page, the playback switches when
+    /// they change, and the relay trade texts back to the trade engine.
+    pub fn pump(&mut self, hub: &Hub, status: Status<'_>) -> Vec<String> {
         drain(&self.out, hub);
-        if let Some(inbox) = &self.inbox {
-            drain(inbox, hub);
-        }
+        let trades = self
+            .inbox
+            .as_ref()
+            .map_or_else(Vec::new, |inbox| route_relay(inbox, hub));
         if let Some(message) = self.status.changed(status) {
             hub.publish_text(message);
         }
+        trades
     }
 }
 
@@ -202,6 +251,27 @@ mod tests {
             "a new team"
         );
         assert_eq!(last.as_deref(), Some(r#"{"type":"me","party":[1]}"#));
+    }
+
+    #[test]
+    fn a_trade_envelope_goes_to_the_trade_engine_not_the_page() {
+        let hub = Hub::new();
+        let (tx, rx) = mpsc::channel();
+        tx.send(r#"{"type":"from","player":"ana","body":{"trade":{"kind":"offer","id":"t1"}}}"#.into())
+            .expect("send");
+        tx.send(r#"{"type":"presence","room":"r","online":["ana"]}"#.into())
+            .expect("send");
+        let trades = route_relay(&rx, &hub);
+        assert_eq!(trades.len(), 1);
+        assert!(trades[0].contains(r#""kind":"offer""#));
+        match hub.next_event(Duration::from_millis(10)) {
+            Some(crate::hub::Event::Text(text)) => {
+                assert_eq!(text, r#"{"type":"presence","room":"r","online":["ana"]}"#)
+            }
+            other => panic!("expected the presence for the page, got {other:?}"),
+        }
+        assert!(hub.next_event(Duration::from_millis(10)).is_none());
+        drop(tx);
     }
 
     #[test]

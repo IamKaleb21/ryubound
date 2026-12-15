@@ -26,6 +26,7 @@ pub fn emu_config(play: &Play) -> emu::Config {
             room: addr::ROOM.to_string(),
             player: play.name.clone(),
         }),
+        trade: None,
     }
 }
 

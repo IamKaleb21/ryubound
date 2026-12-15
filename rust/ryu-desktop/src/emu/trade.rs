@@ -1,0 +1,426 @@
+//! The emulator thread's side of trading: page actions, relay messages, the journal, the
+//! safe-state write executor and the session-start reconcile. All RAM reads and writes go through
+//! the same [`ram_view`] and [`write_ram`] the rest of the emulator uses.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use retro_rs::Emulator;
+use serde_json::{Value, json};
+
+use super::feed::Feed;
+use super::net::{self, Direct, RelayTrade};
+use super::ram::{self, PartyLayout};
+use super::report;
+use super::{ram_view, write_ram};
+use crate::hub::Hub;
+use crate::trade::executor::{self, Plan, RamAccess};
+use crate::trade::journal::{Entry, Journal, JournalPhase};
+use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView};
+
+/// Access to real DS main RAM through the core's memory map / system RAM.
+struct RealRam<'a> {
+    emu: &'a mut Emulator,
+}
+
+impl RamAccess for RealRam<'_> {
+    fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        write_ram(self.emu, addr, bytes)
+    }
+
+    fn read(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        ram_view(self.emu).bytes_at(addr, len).map(<[u8]>::to_vec)
+    }
+}
+
+/// Everything trading needs on the emulator thread for one session.
+pub struct TradeRuntime {
+    engine: Engine,
+    journal: Journal,
+    inbox: Option<crate::trade::Inbox>,
+    relay: Option<Direct>,
+    layout: PartyLayout,
+    game_code: Vec<u8>,
+    battle: Option<ryu_core::battle::BattleFlag>,
+    tables: Option<Value>,
+    reconciled: bool,
+    pages_seen: u64,
+    started: Instant,
+}
+
+impl TradeRuntime {
+    /// Build the runtime for one session: the ROM decides the party layout, the battle flag and the
+    /// species table received records are validated with.
+    #[must_use]
+    pub fn new(
+        rom: &Path,
+        inbox: Option<crate::trade::Inbox>,
+        relay: Option<Direct>,
+        journal: Journal,
+    ) -> TradeRuntime {
+        let game_code = report::game_code(rom).unwrap_or_default();
+        let layout = ram::layout_for_game_code(&game_code);
+        let battle = report::battle_flag(rom);
+        let tables = ryu_core::names::species_table(rom)
+            .ok()
+            .map(|sp5| json!({ "sp5": sp5 }));
+        eprintln!("trade: journal at {}", journal.path().display());
+        TradeRuntime {
+            engine: Engine::new(tables.clone()),
+            journal,
+            inbox,
+            relay,
+            layout,
+            game_code,
+            battle,
+            tables,
+            reconciled: false,
+            pages_seen: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// One tick of the emulator loop: take relay trade texts and page actions, tick the protocol,
+    /// reconcile once in the overworld, write confirmed trades when safe, and send the page the
+    /// trades snapshot when it connects. Returns `true` when the reporter should re-read the game.
+    pub fn pump(
+        &mut self,
+        emu: &mut Emulator,
+        feed: &mut Option<Feed>,
+        hub: &Hub,
+        relay_texts: Vec<String>,
+        _frame: u64,
+    ) -> bool {
+        let now = self.started.elapsed();
+        let mut refresh = false;
+
+        for text in relay_texts {
+            if let net::Incoming::Trade(trade) = net::classify_incoming(&text) {
+                self.handle_relay(trade, hub, now);
+            }
+        }
+        if let Some(inbox) = &self.inbox {
+            for action in inbox.actions() {
+                let effects = self.handle_action(action, emu, feed.as_ref(), now);
+                self.publish(hub, effects);
+            }
+        }
+        let effects = self.engine.tick(now);
+        self.publish(hub, effects);
+
+        if !self.reconciled
+            && executor::safe_to_write(
+                ram_view(emu).data,
+                self.layout,
+                &self.game_code,
+                self.battle.as_ref(),
+            )
+            .is_ok()
+        {
+            self.reconciled = true;
+            refresh |= self.reconcile(emu, feed);
+        }
+        refresh |= self.execute_confirmed(emu, feed, hub, now);
+
+        let pages = hub.page_count();
+        if pages != self.pages_seen {
+            self.pages_seen = pages;
+            let trades: Vec<Value> = self.engine.views().iter().map(TradeView::json).collect();
+            hub.publish_text(json!({ "type": "trades", "trades": trades }).to_string());
+        }
+        refresh
+    }
+
+    /// A saved battery save reached disk: every written journal entry is now saved.
+    pub fn on_save_written(&mut self, hub: &Hub) {
+        let ids = match self.journal.mark_written_saved() {
+            Ok(ids) => ids,
+            Err(err) => {
+                eprintln!("trade: cannot mark the journal saved: {err}");
+                return;
+            }
+        };
+        for id in &ids {
+            let effects = self.engine.mark_saved(id);
+            self.publish(hub, effects);
+        }
+        if !ids.is_empty() {
+            eprintln!("trade: saved {}", ids.join(", "));
+        }
+    }
+
+    fn handle_relay(&mut self, trade: RelayTrade, hub: &Hub, now: Duration) {
+        match trade {
+            RelayTrade::From { from, body } => {
+                let effects = self.engine.receive(&from, &body, now);
+                self.publish(hub, effects);
+            }
+            RelayTrade::Undelivered { player, body } => {
+                // A lost `to` message is tolerated: the protocol resends until an ack or the
+                // bounded timeout.
+                eprintln!("trade: the relay could not deliver to {player}: {body}");
+            }
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        action: Action,
+        emu: &Emulator,
+        feed: Option<&Feed>,
+        now: Duration,
+    ) -> Vec<Effect> {
+        match action {
+            Action::Offer { id, to, slot } => match self.mon_at(emu, feed, slot) {
+                Ok(mon) => match self.engine.offer(id.clone(), to.clone(), mon, now) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        eprintln!("trade: offer {id} refused: {err}");
+                        Vec::new()
+                    }
+                },
+                Err(err) => self.engine.offer_failed(id, to, err, now),
+            },
+            Action::Answer { id, slot } => match slot {
+                Some(slot) => match self.mon_at(emu, feed, slot) {
+                    Ok(mon) => match self.engine.answer(&id, mon, now) {
+                        Ok(effects) => effects,
+                        Err(err) => {
+                            eprintln!("trade: answer {id} ignored: {err}");
+                            Vec::new()
+                        }
+                    },
+                    Err(err) => self.engine.fail(&id, err, now),
+                },
+                None => match self.engine.decline(&id, now) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        eprintln!("trade: decline {id} ignored: {err}");
+                        Vec::new()
+                    }
+                },
+            },
+            Action::Confirm { id } => match self.engine.confirm(&id, now) {
+                Ok(effects) => effects,
+                Err(err) => {
+                    eprintln!("trade: confirm {id} ignored: {err}");
+                    Vec::new()
+                }
+            },
+            Action::Cancel { id } => match self.engine.cancel(&id, now) {
+                Ok(effects) => effects,
+                Err(err) => {
+                    eprintln!("trade: cancel {id} ignored: {err}");
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    /// Build the `<mon>` object and raw slot for one of this player's party slots.
+    fn mon_at(&self, emu: &Emulator, feed: Option<&Feed>, slot: u8) -> Result<Mon, String> {
+        if usize::from(slot) >= protocol::SLOT_COUNT {
+            return Err(format!("slot {slot} is not a party slot (0-5)"));
+        }
+        let feed = feed.ok_or("the game's state is not being read")?;
+        let party = feed
+            .latest_party()
+            .ok_or("the game's party has not been read yet")?;
+        let entries = party.as_array().ok_or("the game's party is not readable")?;
+        let entry = entries
+            .get(usize::from(slot))
+            .ok_or_else(|| format!("there is no Pokémon in slot {slot}"))?
+            .clone();
+        let view = ram_view(emu);
+        let dump = ram::read_party(&view, self.layout)
+            .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
+        if dump.count == 0
+            || dump.count > ram::PARTY_SLOT_COUNT as u32
+            || u32::from(slot) >= dump.count
+        {
+            return Err(format!("there is no Pokémon in slot {slot}"));
+        }
+        let bytes = dump.slots[usize::from(slot)];
+        let pid = executor::pid_of(&bytes).ok_or("the party slot has no PID")?;
+        if let Some(key_pid) = mon_key_pid(&entry)
+            && key_pid != pid
+        {
+            return Err("the game's party reading is out of date; try again".to_string());
+        }
+        let mut json = entry;
+        json["slot"] = json!(slot);
+        Ok(Mon {
+            slot,
+            pid,
+            json,
+            bytes: Some(bytes),
+        })
+    }
+
+    fn execute_confirmed(
+        &mut self,
+        emu: &mut Emulator,
+        feed: &mut Option<Feed>,
+        hub: &Hub,
+        now: Duration,
+    ) -> bool {
+        let jobs = self.engine.pending_writes();
+        if jobs.is_empty() {
+            return false;
+        }
+        let mut refresh = false;
+        for job in jobs {
+            let plan = {
+                let view = ram_view(emu);
+                executor::plan_write(
+                    view.data,
+                    self.layout,
+                    &self.game_code,
+                    self.battle.as_ref(),
+                    &job,
+                    self.tables.as_ref(),
+                )
+            };
+            match plan {
+                Plan::Wait(_) => {}
+                Plan::Refuse(err) => {
+                    let effects = self.engine.fail(&job.id, err, now);
+                    self.publish(hub, effects);
+                }
+                Plan::Ready(plan) => {
+                    let entry = Entry::pending(&job);
+                    let result = {
+                        let mut ram = RealRam { emu: &mut *emu };
+                        executor::execute(&self.journal, &entry, &plan, &mut ram)
+                    };
+                    match result {
+                        Ok(()) => {
+                            eprintln!(
+                                "trade: wrote {} into slot {} at 0x{:08X}",
+                                job.id, plan.slot, plan.addr
+                            );
+                            let effects = self.engine.mark_written(&job.id, now);
+                            self.publish(hub, effects);
+                            if let Some(feed) = feed.as_mut() {
+                                feed.forget();
+                            }
+                            refresh = true;
+                        }
+                        Err(err) => {
+                            eprintln!("trade: cannot write {}: {err}", job.id);
+                            let effects = self.engine.fail(
+                                &job.id,
+                                format!("the trade could not be written: {err}"),
+                                now,
+                            );
+                            self.publish(hub, effects);
+                        }
+                    }
+                }
+            }
+        }
+        refresh
+    }
+
+    fn reconcile(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>) -> bool {
+        let entries = match self.journal.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                eprintln!("trade: cannot read the journal: {err}");
+                return false;
+            }
+        };
+        let mut refresh = false;
+        for entry in entries
+            .into_iter()
+            .filter(|entry| entry.phase != JournalPhase::Saved)
+        {
+            let plan =
+                executor::reconcile_plan(ram_view(emu).data, self.layout, &entry, self.tables.as_ref());
+            match plan {
+                Ok(Some(plan)) => {
+                    let result = {
+                        let mut ram = RealRam { emu: &mut *emu };
+                        ram.write(plan.addr, &plan.bytes).and_then(|()| {
+                            let back = ram.read(plan.addr, plan.bytes.len());
+                            if back.as_deref() == Some(plan.bytes.as_slice()) {
+                                Ok(())
+                            } else {
+                                Err("the written slot did not read back as written".to_string())
+                            }
+                        })
+                    };
+                    match result {
+                        Ok(()) => {
+                            if entry.phase != JournalPhase::Written
+                                && let Err(err) =
+                                    self.journal.mark(&entry.id, JournalPhase::Written)
+                            {
+                                eprintln!(
+                                    "trade: reconciled {} but cannot mark it written: {err}",
+                                    entry.id
+                                );
+                            }
+                            eprintln!("trade: reconciled {} at 0x{:08X}", entry.id, plan.addr);
+                            if let Some(feed) = feed.as_mut() {
+                                feed.forget();
+                            }
+                            refresh = true;
+                        }
+                        Err(err) => {
+                            eprintln!("trade: reconcile {} failed: {err}", entry.id);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("trade: reconcile {} skipped: {err}", entry.id);
+                }
+            }
+        }
+        refresh
+    }
+
+    fn publish(&self, hub: &Hub, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Page(view) => {
+                    hub.publish_text(
+                        json!({ "type": "trade", "trade": view.json() }).to_string(),
+                    );
+                }
+                Effect::Relay { to, body } => {
+                    if let Some(relay) = &self.relay {
+                        relay.send_raw(net::to_message(&to, body));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The PID in a `<mon>`'s `key` (`pid-tid-sid`, with any clone suffix after it).
+fn mon_key_pid(mon: &Value) -> Option<u32> {
+    let key = mon.get("key").and_then(Value::as_str)?;
+    let head = key.split('-').next()?;
+    u32::from_str_radix(head, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pid_comes_from_the_mon_key() {
+        assert_eq!(
+            mon_key_pid(&json!({ "key": "00000abc-7-9" })),
+            Some(0xabc)
+        );
+        assert_eq!(
+            mon_key_pid(&json!({ "key": "00000abc-7-9~2" })),
+            Some(0xabc),
+            "a clone suffix keeps the PID"
+        );
+        assert_eq!(mon_key_pid(&json!({})), None);
+    }
+}

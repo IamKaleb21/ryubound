@@ -32,6 +32,57 @@ pub struct RelayConfig {
     pub player: String,
 }
 
+/// One relay `to` message addressed to `player` with `body` unchanged.
+pub fn to_message(player: &str, body: Value) -> String {
+    json!({ "type": "to", "player": player, "body": body }).to_string()
+}
+
+/// One relay text that belongs to the trade engine: a `from` or `undelivered` envelope whose body
+/// carries `{trade:{...}}`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RelayTrade {
+    From { from: String, body: Value },
+    Undelivered { player: String, body: Value },
+}
+
+/// Where an incoming relay text goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Incoming {
+    /// To the page unchanged (`snapshot`, `presence`, anything that is not a trade message).
+    Page(String),
+    /// To the trade engine.
+    Trade(RelayTrade),
+}
+
+/// Route an incoming relay text: `from`/`undelivered` bodies carrying `{trade:{...}}` go to the
+/// trade engine; everything else passes through to the page unchanged.
+pub fn classify_incoming(text: &str) -> Incoming {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        let kind = value.get("type").and_then(Value::as_str);
+        let is_trade = value
+            .get("body")
+            .and_then(|body| body.get("trade"))
+            .is_some_and(Value::is_object);
+        if is_trade && matches!(kind, Some("from" | "undelivered")) {
+            let player = value
+                .get("player")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let body = value.get("body").cloned().unwrap_or(Value::Null);
+            return Incoming::Trade(if kind == Some("from") {
+                RelayTrade::From {
+                    from: player,
+                    body,
+                }
+            } else {
+                RelayTrade::Undelivered { player, body }
+            });
+        }
+    }
+    Incoming::Page(text.to_string())
+}
+
 /// The first message on every connection.
 pub fn hello(cfg: &RelayConfig) -> String {
     json!({ "type": "hello", "room": cfg.room, "player": cfg.player }).to_string()
@@ -97,9 +148,31 @@ pub fn ensure_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// One connection's direct text sender: the relay's `to` messages bypass the state dedup and do
+/// not replace the state resent on reconnect.
+#[derive(Clone, Debug)]
+pub struct Direct {
+    tx: Sender<Outgoing>,
+}
+
+impl Direct {
+    /// Queue one JSON text for the relay.
+    pub fn send_raw(&self, msg: String) {
+        let _ = self.tx.send(Outgoing::Direct(msg));
+    }
+}
+
+enum Outgoing {
+    /// A `state` message: identical consecutive states are skipped and the newest is resent on
+    /// reconnect.
+    State(String),
+    /// A one-off text such as a `to` trade message: always sent, never kept as the reconnect state.
+    Direct(String),
+}
+
 /// Handle to the background sender.
 pub struct Relay {
-    tx: Sender<String>,
+    tx: Sender<Outgoing>,
     last: Option<String>,
 }
 
@@ -108,7 +181,7 @@ impl Relay {
     /// `snapshot` and `presence` messages, unchanged.
     pub fn spawn_inbox(cfg: RelayConfig) -> (Relay, Receiver<String>) {
         ensure_tls();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<Outgoing>();
         let (inbox, incoming) = mpsc::channel();
         thread::Builder::new()
             .name("ryu-relay-client".into())
@@ -123,11 +196,18 @@ impl Relay {
             return;
         }
         self.last = Some(msg.clone());
-        let _ = self.tx.send(msg);
+        let _ = self.tx.send(Outgoing::State(msg));
+    }
+
+    /// A direct sender for `to` messages, independent of the state dedup.
+    pub fn direct(&self) -> Direct {
+        Direct {
+            tx: self.tx.clone(),
+        }
     }
 }
 
-fn run(cfg: RelayConfig, rx: Receiver<String>, inbox: Sender<String>) {
+fn run(cfg: RelayConfig, rx: Receiver<Outgoing>, inbox: Sender<String>) {
     let mut latest: Option<String> = None;
     let mut failures = 0u32;
     loop {
@@ -151,9 +231,12 @@ fn run(cfg: RelayConfig, rx: Receiver<String>, inbox: Sender<String>) {
                         break;
                     }
                     match rx.recv_timeout(READ_TIMEOUT) {
-                        Ok(msg) => {
+                        Ok(Outgoing::State(msg)) => {
                             ok = ws.send(msg.clone().into()).is_ok();
                             latest = Some(msg);
+                        }
+                        Ok(Outgoing::Direct(msg)) => {
+                            ok = ws.send(msg.into()).is_ok();
                         }
                         // Keep the connection alive while the team does not change.
                         Err(RecvTimeoutError::Timeout) => {
@@ -177,9 +260,12 @@ fn run(cfg: RelayConfig, rx: Receiver<String>, inbox: Sender<String>) {
                 }
             }
         }
-        // Keep only the newest state while offline.
+        // Keep only the newest state while offline; direct messages are dropped (the trade engine
+        // resends what it still needs).
         while let Ok(msg) = rx.try_recv() {
-            latest = Some(msg);
+            if let Outgoing::State(state) = msg {
+                latest = Some(state);
+            }
         }
         thread::sleep(backoff(failures));
     }
@@ -377,6 +463,73 @@ mod tests {
             serde_json::from_str::<Value>(&snapshot).expect("json"),
             json!({ "type": "snapshot", "room": "boundless", "players": {} })
         );
+        drop(relay);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn to_message_addresses_the_peer_and_keeps_the_body() {
+        let msg = to_message("beto", json!({ "trade": { "kind": "offer", "id": "t1" } }));
+        let v: Value = serde_json::from_str(&msg).expect("json");
+        assert_eq!(
+            v,
+            json!({ "type": "to", "player": "beto",
+                    "body": { "trade": { "kind": "offer", "id": "t1" } } })
+        );
+    }
+
+    #[test]
+    fn only_trade_envelopes_leave_the_page_route() {
+        let from_trade = r#"{"type":"from","player":"ana","body":{"trade":{"kind":"offer","id":"t1"}}}"#;
+        assert_eq!(
+            classify_incoming(from_trade),
+            Incoming::Trade(RelayTrade::From {
+                from: "ana".into(),
+                body: json!({ "trade": { "kind": "offer", "id": "t1" } }),
+            })
+        );
+        let undelivered = r#"{"type":"undelivered","player":"beto","body":{"trade":{"kind":"done","id":"t1"}}}"#;
+        assert_eq!(
+            classify_incoming(undelivered),
+            Incoming::Trade(RelayTrade::Undelivered {
+                player: "beto".into(),
+                body: json!({ "trade": { "kind": "done", "id": "t1" } }),
+            })
+        );
+        for page in [
+            r#"{"type":"presence","room":"boundless","online":["ana"]}"#,
+            r#"{"type":"snapshot","room":"boundless","players":{}}"#,
+            r#"{"type":"from","player":"ana","body":{"offer":3}}"#,
+            "not json",
+        ] {
+            assert_eq!(classify_incoming(page), Incoming::Page(page.to_string()), "{page}");
+        }
+    }
+
+    #[test]
+    fn a_direct_message_reaches_the_relay_beside_the_state() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a client");
+            let mut ws = tungstenite::accept(stream).expect("handshake");
+            let _hello = ws.read().expect("hello");
+            let to = ws.read().expect("to").into_text().expect("text");
+            assert_eq!(
+                serde_json::from_str::<Value>(&to).expect("json"),
+                json!({ "type": "to", "player": "beto",
+                        "body": { "trade": { "kind": "offer", "id": "t1" } } })
+            );
+            let _ = ws.read();
+        });
+        let (relay, _inbox) = Relay::spawn_inbox(RelayConfig {
+            url: format!("ws://127.0.0.1:{port}/ws"),
+            room: "boundless".into(),
+            player: "ana".into(),
+        });
+        relay
+            .direct()
+            .send_raw(to_message("beto", json!({ "trade": { "kind": "offer", "id": "t1" } })));
         drop(relay);
         let _ = server.join();
     }

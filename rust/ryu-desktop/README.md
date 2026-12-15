@@ -135,6 +135,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | the remembered form | `~/.config/ryubound/config.toml` (`$XDG_CONFIG_HOME`) |
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
+| the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -268,6 +269,63 @@ messages are binary; text is JSON). Contract v2 (odd/tasks/ryu-binder.md):
 `presence` says who is connected. A field the backend does not send is *unknown*: the page omits it
 or prints **?** / **—**, and never fills it in. v1 messages (no `cap`, no `fight`, no per-mon v2
 fields) still draw: the missing parts simply say nothing.
+
+## Trades
+
+Two players in the same room can trade one party Pokémon each from the Binder. The page queues the
+commands below on the Tauri side; they reach the emulator thread, which owns the game's RAM and the
+trade engine.
+
+| Tauri command | arguments | answer |
+| --- | --- | --- |
+| `trade_offer` | `{to: String, slot: u8}` | `{id}`: offer party slot 0-5 to player `to` |
+| `trade_answer` | `{id, slot: Option<u8>}` | `Some(slot)` accepts giving that slot back; `None` declines |
+| `trade_confirm` | `{id}` | the proposer accepts the partner's answer |
+| `trade_cancel` | `{id}` | cancels a trade that has not written to RAM yet |
+
+The page gets JSON text messages on the frame socket (same path as `me`/`snapshot`):
+
+```jsonc
+{"type":"trade","trade":{"id":"t1","role":"proposer","partner":"ana",
+  "phase":"answered","give":{...},"get":{...},"error":"..."}}  // error only when failed
+{"type":"trades","trades":[...]}                               // once when the page connects
+```
+
+Phases are `offered`, `answered`, `confirmed`, `written`, `saved`, `declined`, `cancelled` and
+`failed`. `give` and `get` are viewer-relative for both roles: `give` is the Pokémon THIS player
+gives and `get` is the one THIS player receives (proposer `offered`: own mon / `null`; partner
+`offered`: `null` / proposer's mon; both set from `answered` on). A `<mon>` is the same object as an
+entry of `me.party` plus `slot` (0-5).
+
+App-to-app messages travel over the relay's addressed `to`/`from` messages in the body
+`{"trade":{"kind":...}}`: `offer{give,pid}`, `answer{give,pid}` or `answer{decline:true}`,
+`confirm`, `data{bytes}` (the 220-byte raw encrypted slot as 440 hex digits), `done`, `cancel`,
+`ack{of}` (`of` is the kind being acknowledged). Every message is resent every 2 s until the next
+step or an ack; duplicates are ignored by `(id, kind)`; a trade with no progress for 30 s fails.
+`confirmed` means both raw slots crossed and were acknowledged; `done` is sent after the RAM write.
+Received bytes must decrypt with a valid checksum (through `ryu-core`'s `party5` reader) and carry
+the announced PID.
+
+### Safety: journal, safe writes, reconcile
+
+Before any RAM write the trade is appended to `$XDG_DATA_HOME/ryubound/trades.jsonl` (one JSON line
+per event; the latest line per `id` wins):
+
+```json
+{"id":"t1","partner":"ana","slot":0,"given_pid":286331153,"given_bytes":"...",
+ "received_pid":286331154,"received_bytes":"...","phase":"pending"}
+```
+
+Phases in the journal are `pending` (recorded before the RAM write), `written` (write verified by
+reading the bytes back) and `saved` (the battery save containing the trade was next written to disk
+by `sram::Saver`). The executor writes only when the game is in the overworld with a readable party
+pointer and its battle flag is known to be off, only into the primary party slot
+(`ptr + slots_offset + slot * 220`, never the shadow copy), only if that slot still holds the
+offered PID, and verifies the bytes read back before marking it written; the reporter is told to
+`forget` its cache so the page shows the new team. At session start, once the game is in the
+overworld, each journal entry not `saved` whose party still holds the given PID and does not hold
+the received PID has the received bytes re-applied at the slot holding the given PID and is marked
+`written`; a party that already holds the received PID is never touched.
 
 Sprites are fetched at runtime by National Dex number from PokeAPI's public sprite tree
 (`raw.githubusercontent.com/PokeAPI/sprites`): generation-vii icons up to #807, then the HOME

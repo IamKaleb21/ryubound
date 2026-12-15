@@ -28,6 +28,7 @@ mod log;
 mod pad;
 mod png;
 mod stats;
+mod trade;
 mod ws;
 
 use std::path::PathBuf;
@@ -115,6 +116,7 @@ fn main() -> Result<(), String> {
                 backup_dir: None,
                 player: direct_player(),
                 relay: None,
+                trade: None,
             },
         )?),
         None => None,
@@ -145,7 +147,11 @@ fn main() -> Result<(), String> {
             check_rom,
             host_address,
             start_game,
-            stop_game
+            stop_game,
+            trade_offer,
+            trade_answer,
+            trade_confirm,
+            trade_cancel
         ])
         .setup(move |tauri_app| {
             tauri_app.manage(Arc::clone(&setup_state));
@@ -208,17 +214,21 @@ struct Session {
     running: Arc<AtomicBool>,
     server: ws::Server,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Page trade commands queued for the emulator thread.
+    trade: trade::Handle,
 }
 
 impl Session {
     /// Start the core on its own thread and the socket that carries its frames and messages.
-    fn start(app: &App, config: emu::Config) -> Result<Session, String> {
+    fn start(app: &App, mut config: emu::Config) -> Result<Session, String> {
         let hub = Hub::new();
         let controls = Arc::new(Controls::default());
         let running = Arc::new(AtomicBool::new(true));
         let server = ws::start(Arc::clone(&hub), Arc::clone(&running))
             .map_err(|err| format!("ws: {err}"))?;
         eprintln!("ws: frames and messages on {}", server.url());
+        let (trade, inbox) = trade::channel();
+        config.trade = Some(inbox);
         let thread = emu::spawn(
             config,
             Arc::clone(&hub),
@@ -232,6 +242,7 @@ impl Session {
             running,
             server,
             thread: Some(thread),
+            trade,
         })
     }
 
@@ -246,6 +257,15 @@ impl Session {
 }
 
 impl App {
+    fn trade_handle(&self) -> Result<trade::Handle, String> {
+        self.session
+            .lock()
+            .map_err(|_| "the game is in an unknown state".to_string())?
+            .as_ref()
+            .map(|session| session.trade.clone())
+            .ok_or_else(|| "No game is running.".to_string())
+    }
+
     fn controls(&self) -> Option<Arc<Controls>> {
         self.session.lock().ok().and_then(|session| {
             session
@@ -724,6 +744,62 @@ async fn stop_game(state: State<'_, Arc<App>>) -> Result<(), String> {
     })
     .await
     .map_err(|err| format!("stop: {err}"))?
+}
+
+/// The new trade's id: what the page uses for answer, confirm and cancel.
+#[derive(Debug, Clone, serde::Serialize)]
+struct OfferedTrade {
+    id: String,
+}
+
+/// Offer the Pokémon in one of this player's party slots to another player (`slot` 0-5).
+#[tauri::command]
+fn trade_offer(state: State<'_, Arc<App>>, to: String, slot: u8) -> Result<OfferedTrade, String> {
+    let to = to.trim().to_string();
+    if to.is_empty() {
+        return Err("Choose a player to trade with.".to_string());
+    }
+    if usize::from(slot) >= trade::protocol::SLOT_COUNT {
+        return Err(format!("slot {slot} is not a party slot (0-5)"));
+    }
+    let id = state.trade_handle()?.offer(to, slot)?;
+    Ok(OfferedTrade { id })
+}
+
+/// Answer an offer: `Some(slot)` accepts giving that slot back, `None` declines.
+#[tauri::command]
+fn trade_answer(
+    state: State<'_, Arc<App>>,
+    id: String,
+    slot: Option<u8>,
+) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A trade id is required.".to_string());
+    }
+    if let Some(slot) = slot
+        && usize::from(slot) >= trade::protocol::SLOT_COUNT
+    {
+        return Err(format!("slot {slot} is not a party slot (0-5)"));
+    }
+    state.trade_handle()?.answer(id, slot)
+}
+
+/// The proposer confirms the partner's answer.
+#[tauri::command]
+fn trade_confirm(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A trade id is required.".to_string());
+    }
+    state.trade_handle()?.confirm(id)
+}
+
+/// Cancel a trade before it writes to the game.
+#[tauri::command]
+fn trade_cancel(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A trade id is required.".to_string());
+    }
+    state.trade_handle()?.cancel(id)
 }
 
 /// Quit like a closed window on SIGTERM, SIGINT and SIGHUP (logout, `kill`, Ctrl+C), so the
