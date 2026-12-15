@@ -100,14 +100,27 @@ impl SaveGate {
     /// Once [`SAVE_SETTLE_FRAMES`] passed without another battery-save write, return the candidate
     /// ids to mark saved.
     pub fn settle(&mut self, frame: u64) -> Vec<String> {
-        let Some(last) = self.last_write else {
-            return Vec::new();
-        };
-        if frame.saturating_sub(last) < SAVE_SETTLE_FRAMES {
+        if !self.due(frame) {
             return Vec::new();
         }
-        self.last_write = None;
         std::mem::take(&mut self.candidates)
+    }
+
+    /// Whether the write settled at `frame` (true once per write); for a caller with no candidate
+    /// ids, such as the shared world's post-save cleaning.
+    pub fn settled(&mut self, frame: u64) -> bool {
+        self.due(frame)
+    }
+
+    fn due(&mut self, frame: u64) -> bool {
+        let Some(last) = self.last_write else {
+            return false;
+        };
+        if frame.saturating_sub(last) < SAVE_SETTLE_FRAMES {
+            return false;
+        }
+        self.last_write = None;
+        true
     }
 }
 

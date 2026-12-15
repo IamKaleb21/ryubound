@@ -48,17 +48,35 @@ pub enum RelayTrade {
 /// Where an incoming relay text goes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Incoming {
-    /// To the page unchanged (`snapshot`, `presence`, anything that is not a trade message).
+    /// To the page unchanged (`snapshot`, `presence`, anything that is not a trade or pos message).
     Page(String),
     /// To the trade engine.
     Trade(RelayTrade),
+    /// A relay `pos` broadcast for the shared world's ghost driver.
+    Pos(crate::shared::pos::PosEnvelope),
+}
+
+/// One `world` status message: whether the shared world is on, whether the patched ROM made it
+/// available, and which friends are shown now.
+pub fn world_message(on: bool, available: bool, shown: &[String]) -> String {
+    json!({ "type": "world", "on": on, "available": available, "shown": shown }).to_string()
 }
 
 /// Route an incoming relay text: `from`/`undelivered` bodies carrying `{trade:{...}}` go to the
-/// trade engine; everything else passes through to the page unchanged.
+/// trade engine, relay `pos` broadcasts go to the shared world, and everything else passes
+/// through to the page unchanged.
 pub fn classify_incoming(text: &str) -> Incoming {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         let kind = value.get("type").and_then(Value::as_str);
+        if kind == Some("pos")
+            && let Some(pos) = value.get("pos").and_then(crate::shared::pos::parse_pos)
+            && let Some(player) = value.get("player").and_then(Value::as_str)
+        {
+            return Incoming::Pos(crate::shared::pos::PosEnvelope {
+                player: player.to_string(),
+                pos,
+            });
+        }
         let is_trade = value
             .get("body")
             .and_then(|body| body.get("trade"))
@@ -332,6 +350,45 @@ mod tests {
             url: "ws://127.0.0.1:7878/ws".into(),
             room: "boundless".into(),
             player: "ImKaleb".into(),
+        }
+    }
+
+    #[test]
+    fn the_world_status_names_on_availability_and_shown_friends() {
+        let v: Value =
+            serde_json::from_str(&world_message(true, true, &["ana".to_string()])).expect("json");
+        assert_eq!(
+            v,
+            json!({ "type": "world", "on": true, "available": true, "shown": ["ana"] })
+        );
+        let unavailable: Value = serde_json::from_str(&world_message(false, false, &[]))
+            .expect("json");
+        assert_eq!(
+            unavailable,
+            json!({ "type": "world", "on": false, "available": false, "shown": [] })
+        );
+    }
+
+    #[test]
+    fn a_relay_pos_broadcast_goes_to_the_shared_world_not_the_page() {
+        let text = r#"{"type":"pos","player":"ana","pos":{"zone":443,"x":7.5,"y":14.5,"facing":1,"sprite":240,"moving":false}}"#;
+        match classify_incoming(text) {
+            Incoming::Pos(envelope) => {
+                assert_eq!(envelope.player, "ana");
+                assert_eq!(envelope.pos.zone, 443);
+                assert_eq!(envelope.pos.x, 7.5);
+                assert_eq!(envelope.pos.facing, 1);
+                assert_eq!(envelope.pos.sprite, 240);
+                assert!(!envelope.pos.moving);
+            }
+            other => panic!("expected a pos envelope, got {other:?}"),
+        }
+        for page in [
+            r#"{"type":"pos","pos":{"zone":443,"x":7.5,"y":14.5,"facing":1,"sprite":240,"moving":false}}"#,
+            r#"{"type":"pos","player":"ana","pos":{"zone":443,"x":7.5,"y":14.5,"facing":9,"sprite":240,"moving":false}}"#,
+            r#"{"type":"pos","player":"ana"}"#,
+        ] {
+            assert_eq!(classify_incoming(page), Incoming::Page(page.to_string()), "{page}");
         }
     }
 

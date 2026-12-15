@@ -4,7 +4,7 @@
 //! dropped, so a drop always means "the backend was ahead of the page", never "a queue grew".
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -149,7 +149,6 @@ impl Hub {
 ///
 /// The page sends key transitions and pointer moves; the emulator thread reads one `u16` and one
 /// point per frame, so the two sides never block each other for long.
-#[derive(Default)]
 pub struct Controls {
     /// Codes the page pressed and has not released.
     keys: Mutex<HashSet<String>>,
@@ -161,6 +160,21 @@ pub struct Controls {
     frame: AtomicU32,
     /// Hotkey presses to act on once (T and P are switches, not buttons).
     switches: Mutex<Vec<crate::pad::Hotkey>>,
+    /// The shared world switch for this session (on unless the form or the page turned it off).
+    shared_world: AtomicBool,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Controls {
+            keys: Mutex::new(HashSet::new()),
+            mask: AtomicU16::new(0),
+            touch: Mutex::new(None),
+            frame: AtomicU32::new(0),
+            switches: Mutex::new(Vec::new()),
+            shared_world: AtomicBool::new(true),
+        }
+    }
 }
 
 /// The switch a page key carries, as the keyboard map does: `T` turbo, `P` pause.
@@ -239,6 +253,17 @@ impl Controls {
     #[must_use]
     pub fn touch(&self) -> Option<(i16, i16)> {
         self.touch.lock().ok().and_then(|touch| *touch)
+    }
+
+    /// Turn the shared world on or off for this session.
+    pub fn set_shared_world(&self, on: bool) {
+        self.shared_world.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the shared world is on for this session.
+    #[must_use]
+    pub fn shared_world(&self) -> bool {
+        self.shared_world.load(Ordering::Relaxed)
     }
 }
 
@@ -424,6 +449,16 @@ mod tests {
             waiter.join().expect("thread"),
             "the publish woke the waiter"
         );
+    }
+
+    #[test]
+    fn the_shared_world_switch_starts_on_and_flips() {
+        let controls = Controls::default();
+        assert!(controls.shared_world());
+        controls.set_shared_world(false);
+        assert!(!controls.shared_world());
+        controls.set_shared_world(true);
+        assert!(controls.shared_world());
     }
 
     #[test]

@@ -3067,6 +3067,7 @@ dependencies = [
  "sdl3",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "tauri",
  "tauri-build",

@@ -69,7 +69,7 @@ fn route_relay(inbox: &Receiver<String>, hub: &Hub) -> Vec<String> {
     let mut trades = Vec::new();
     while let Ok(text) = inbox.try_recv() {
         match net::classify_incoming(&text) {
-            net::Incoming::Trade(_) => trades.push(text),
+            net::Incoming::Trade(_) | net::Incoming::Pos(_) => trades.push(text),
             net::Incoming::Page(text) => hub.publish_text(text),
         }
     }

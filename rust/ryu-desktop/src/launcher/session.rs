@@ -27,6 +27,7 @@ pub fn emu_config(play: &Play) -> emu::Config {
             player: play.name.clone(),
         }),
         trade: None,
+        shared_world: play.shared_world,
     }
 }
 
@@ -49,6 +50,7 @@ mod tests {
             },
             host,
             backup_dir: PathBuf::from("/data/ryubound/backups"),
+            shared_world: true,
         }
     }
 
@@ -71,6 +73,14 @@ mod tests {
 
         let joining = emu_config(&play(false)).relay.expect("a relay");
         assert_eq!(joining.url, "ws://192.168.1.5:7878/ws");
+    }
+
+    #[test]
+    fn the_shared_world_switch_follows_the_form() {
+        let mut plan = play(true);
+        assert!(emu_config(&plan).shared_world);
+        plan.shared_world = false;
+        assert!(!emu_config(&plan).shared_world);
     }
 
     #[test]

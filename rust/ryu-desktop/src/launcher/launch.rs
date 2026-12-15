@@ -18,6 +18,8 @@ pub struct Play {
     /// `true` when this machine also hosts the relay.
     pub host: bool,
     pub backup_dir: PathBuf,
+    /// Whether the shared world (friends shown as ghosts) starts on for this session.
+    pub shared_world: bool,
 }
 
 /// The relay URL this machine talks to when it hosts, for the port the relay actually bound.
@@ -66,6 +68,7 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
         relay_url,
         host: cfg.host,
         backup_dir: backup_dir.to_path_buf(),
+        shared_world: cfg.shared_world,
     })
 }
 
@@ -95,6 +98,7 @@ mod tests {
             name: "Misty".to_string(),
             host: true,
             join: String::new(),
+            shared_world: true,
         };
         (
             config,
@@ -117,6 +121,16 @@ mod tests {
         assert_eq!(play.sav, None);
         assert_eq!(play.name, "Misty");
         assert_eq!(play.backup_dir, backup(&dir));
+        assert!(play.shared_world, "the shared world starts on by default");
+    }
+
+    #[test]
+    fn a_form_with_the_shared_world_off_keeps_it_off() {
+        let dir = TempDir::new("plan-world-off");
+        let (mut config, core) = form(&dir);
+        config.shared_world = false;
+        let play = plan(&config, &core, &backup(&dir)).expect("plan");
+        assert!(!play.shared_world);
     }
 
     #[test]

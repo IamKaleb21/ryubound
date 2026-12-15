@@ -23,6 +23,9 @@ pub struct Config {
     pub host: bool,
     /// The friend's address, as typed (kept verbatim; normalized before Play).
     pub join: String,
+    /// Whether the shared world (friends shown as ghosts) is on for the session. Defaults to true;
+    /// a config file from before this key loads with true.
+    pub shared_world: bool,
 }
 
 impl Default for Config {
@@ -33,6 +36,7 @@ impl Default for Config {
             name: default_name(),
             host: false,
             join: String::new(),
+            shared_world: true,
         }
     }
 }
@@ -65,6 +69,15 @@ pub fn data_home() -> PathBuf {
         .unwrap_or_else(|| home().join(".local/share"))
 }
 
+/// `$XDG_CACHE_HOME`, or `~/.cache` when unset.
+#[must_use]
+pub fn cache_home() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home().join(".cache"))
+}
+
 fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -93,6 +106,18 @@ pub fn trades_file() -> PathBuf {
 #[must_use]
 pub fn trades_file_in(data_home: &Path) -> PathBuf {
     data_home.join("ryubound").join("trades.jsonl")
+}
+
+/// Where the cached ghost-patched ROM images go: `$XDG_CACHE_HOME/ryubound/rom`.
+#[must_use]
+pub fn rom_cache_dir() -> PathBuf {
+    rom_cache_dir_in(&cache_home())
+}
+
+/// `rom_cache_dir` for an explicit cache home (testable without touching `$XDG_CACHE_HOME`).
+#[must_use]
+pub fn rom_cache_dir_in(cache_home: &Path) -> PathBuf {
+    cache_home.join("ryubound").join("rom")
 }
 
 /// The config file inside an explicit config home: `$XDG_CONFIG_HOME/ryubound/config.toml`.
@@ -197,6 +222,10 @@ impl Config {
         out.push_str("host = ");
         out.push_str(if self.host { "true\n" } else { "false\n" });
         push_str(&mut out, "join", &self.join);
+        // true is the default: leaving it out keeps the file in the shape older versions wrote.
+        if !self.shared_world {
+            out.push_str("shared_world = false\n");
+        }
         out
     }
 
@@ -248,6 +277,13 @@ impl Config {
                         "true" => true,
                         "false" => false,
                         _ => config.host,
+                    };
+                }
+                "shared_world" => {
+                    config.shared_world = match value.split('#').next().unwrap_or_default().trim() {
+                        "true" => true,
+                        "false" => false,
+                        _ => config.shared_world,
                     };
                 }
                 _ => {}
@@ -347,6 +383,7 @@ mod tests {
             name: "Ash".to_string(),
             host: true,
             join: "192.168.1.5:7878".to_string(),
+            shared_world: true,
         }
     }
 
@@ -410,6 +447,32 @@ mod tests {
         assert_eq!(
             legacy_config_file(Path::new("/xdg/config")),
             PathBuf::from("/xdg/config/ryu/config.toml")
+        );
+        assert_eq!(
+            rom_cache_dir_in(Path::new("/xdg/cache")),
+            PathBuf::from("/xdg/cache/ryubound/rom")
+        );
+    }
+
+    #[test]
+    fn the_shared_world_switch_is_backwards_compatible() {
+        // An older config file has no shared_world key: it means on.
+        assert!(Config::from_toml(EGUI_A_SAMPLE).shared_world);
+        assert!(Config::default().shared_world);
+        // Off is remembered, and on (the default) keeps the older file shape.
+        let mut off = sample();
+        off.shared_world = false;
+        let text = off.to_toml();
+        assert!(text.contains("shared_world = false"), "{text}");
+        assert!(!Config::from_toml(&text).shared_world);
+        assert_eq!(
+            sample().to_toml(),
+            EGUI_A_SAMPLE,
+            "the default stays out of the file"
+        );
+        assert!(
+            Config::from_toml("name = \"Ash\"\nshared_world = \"yes\"\n").shared_world,
+            "a wrong type falls back to the default"
         );
     }
 
