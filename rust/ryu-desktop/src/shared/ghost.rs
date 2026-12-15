@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use ryu_core::world::ghosts::{GHOST_COUNT, GHOST_SLOTS, FRIEND_SLOTS};
 
 use super::pos::{
-    FIELD_OBJECT_BASE, FIELD_OBJECT_COUNT, FIELD_OBJECT_STRIDE, OBJECT_FACING, OBJECT_UID,
-    OBJECT_WORLD_X, OBJECT_WORLD_Y,
+    FIELD_OBJECT_BASE, FIELD_OBJECT_COUNT, FIELD_OBJECT_STRIDE, OBJECT_FACING, OBJECT_SPRITE,
+    OBJECT_UID, OBJECT_WORLD_X, OBJECT_WORLD_Y,
 };
 
 /// Friends who sent no position in this many emulated frames (~5 s at 59.8 fps) leave their slot.
@@ -43,10 +43,12 @@ pub struct FriendPos {
     pub moving: bool,
 }
 
-/// One ghost object's desired world state: its event uid, 16.16 position in tiles and facing.
+/// One ghost object's desired world state: its event uid, the slot's sprite (so a live object is
+/// matched only when both agree), its 16.16 position in tiles and facing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GhostWrite {
     pub uid: u16,
+    pub sprite: u16,
     pub x: f64,
     pub y: f64,
     pub facing: u16,
@@ -204,6 +206,7 @@ impl GhostDriver {
             };
             writes.push(GhostWrite {
                 uid: ghost.uid,
+                sprite: ghost.sprite,
                 x: desired.0,
                 y: desired.1,
                 facing: desired.2,
@@ -229,6 +232,7 @@ impl GhostDriver {
             .iter()
             .map(|ghost| GhostWrite {
                 uid: ghost.uid,
+                sprite: ghost.sprite,
                 x: SENTINEL_TILE,
                 y: SENTINEL_TILE,
                 facing: SENTINEL_FACING,
@@ -271,10 +275,17 @@ fn read_u16(ram: &[u8], addr: u32) -> Option<u16> {
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-/// Plan the RAM writes for the live ghost objects: find each ghost by its uid in the field object
-/// array (the array is rebuilt on map change, so it is searched every time) and write only its
-/// facing words (`+0x1C/+0x1E/+0x20`) and 16.16 world position (`+0x48`/`+0x50`). The grid tile
-/// (`+0x40/+0x42/+0x44`), flags and every other object are never written.
+fn read_u32(ram: &[u8], addr: u32) -> Option<u32> {
+    let at = addr.checked_sub(crate::emu::ram::DS_RAM_START)? as usize;
+    let bytes = ram.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Plan the RAM writes for the live ghost objects: find each ghost by its uid AND its slot's
+/// sprite in the field object array (the array is rebuilt on map change, so it is searched every
+/// time; the follower shares uid 0xF0 and the player 0xFF, so uid alone is never enough) and write
+/// only its facing words (`+0x1C/+0x1E/+0x20`) and 16.16 world position (`+0x48`/`+0x50`). The
+/// grid tile (`+0x40/+0x42/+0x44`), flags and every other object are never written.
 #[must_use]
 pub fn plan_ghost_writes(ram: &[u8], writes: &[GhostWrite]) -> Vec<RamWrite> {
     let mut out = Vec::new();
@@ -282,7 +293,9 @@ pub fn plan_ghost_writes(ram: &[u8], writes: &[GhostWrite]) -> Vec<RamWrite> {
         let mut found = None;
         for slot in 0..FIELD_OBJECT_COUNT {
             let base = FIELD_OBJECT_BASE + slot as u32 * FIELD_OBJECT_STRIDE;
-            if read_u16(ram, base + OBJECT_UID) == Some(write.uid) {
+            if read_u16(ram, base + OBJECT_UID) == Some(write.uid)
+                && read_u32(ram, base + OBJECT_SPRITE) == Some(u32::from(write.sprite))
+            {
                 found = Some(base);
                 break;
             }
@@ -369,9 +382,9 @@ mod tests {
         let update = driver.step(0, Some(443));
         assert_eq!(update.writes.len(), GHOST_COUNT, "every ghost object is written");
         assert_eq!(update.shown, vec!["ana".to_string()]);
-        let male = write_of(&update.writes, 0xf0);
+        let male = write_of(&update.writes, 0xc0);
         assert_eq!((male.x, male.y, male.facing), (10.0, 10.0, 2));
-        let female = write_of(&update.writes, 0xf1);
+        let female = write_of(&update.writes, 0xc1);
         assert_eq!(
             (female.x, female.y),
             (SENTINEL_TILE, SENTINEL_TILE),
@@ -382,11 +395,11 @@ mod tests {
         driver.observe_pos("ana", friend(443, 10.0, 10.0, 240), 0);
         let update = driver.step(0, Some(443));
         assert_eq!(
-            (write_of(&update.writes, 0xf1).x, write_of(&update.writes, 0xf1).y),
+            (write_of(&update.writes, 0xc1).x, write_of(&update.writes, 0xc1).y),
             (10.0, 10.0)
         );
         assert_eq!(
-            write_of(&update.writes, 0xf0).x,
+            write_of(&update.writes, 0xc0).x,
             SENTINEL_TILE,
             "female friend uses the female entry"
         );
@@ -397,12 +410,12 @@ mod tests {
         let mut driver = GhostDriver::new();
         driver.observe_pos("ana", friend(443, 10.0, 10.0, 240), 0);
         let first = driver.step(0, Some(443));
-        assert_eq!(write_of(&first.writes, 0xf1).x, 10.0, "far from sentinel: snaps");
+        assert_eq!(write_of(&first.writes, 0xc1).x, 10.0, "far from sentinel: snaps");
 
         driver.observe_pos("ana", friend(443, 12.0, 10.0, 240), 1);
         for frame in 1..=16 {
             let update = driver.step(frame, Some(443));
-            let write = write_of(&update.writes, 0xf1);
+            let write = write_of(&update.writes, 0xc1);
             let expected = 10.0 + f64::from(u32::try_from(frame).unwrap()) / 16.0;
             assert!((write.x - expected).abs() < 1e-9, "frame {frame}: x={}", write.x);
             assert_eq!(write.y, 10.0);
@@ -413,7 +426,7 @@ mod tests {
         // More than ~4 tiles away snaps at once.
         driver.observe_pos("ana", friend(443, 16.0, 10.0, 240), 17);
         let snapped_update = driver.step(17, Some(443));
-        let snapped = write_of(&snapped_update.writes, 0xf1);
+        let snapped = write_of(&snapped_update.writes, 0xc1);
         assert_eq!((snapped.x, snapped.y), (16.0, 10.0));
     }
 
@@ -426,9 +439,9 @@ mod tests {
         driver.observe_pos("ana", friend(439, 11.0, 11.0, 239), 1);
         let update = driver.step(1, Some(443));
         assert!(update.shown.is_empty());
-        let ghost = write_of(&update.writes, 0xf0);
+        let ghost = write_of(&update.writes, 0xc0);
         assert_eq!((ghost.x, ghost.y), (SENTINEL_TILE, SENTINEL_TILE));
-        for uid in [0xf1, 0xf2, 0xf3, 0xf4, 0xf5] {
+        for uid in [0xc1, 0xc2, 0xc3, 0xc4, 0xc5] {
             let unused = write_of(&update.writes, uid);
             assert_eq!(
                 (unused.x, unused.y),
@@ -445,7 +458,7 @@ mod tests {
         driver.step(0, Some(443));
 
         let hidden = driver.step(1, None);
-        let ghost = write_of(&hidden.writes, 0xf0);
+        let ghost = write_of(&hidden.writes, 0xc0);
         assert_eq!((ghost.x, ghost.y), (SENTINEL_TILE, SENTINEL_TILE));
         let stopped = driver.step(2, None);
         assert!(stopped.writes.is_empty(), "no writes while out of the field");
@@ -457,7 +470,7 @@ mod tests {
         fresh.step(0, Some(443));
         let writes = fresh.deactivate();
         assert_eq!(
-            (write_of(&writes, 0xf0).x, write_of(&writes, 0xf0).y),
+            (write_of(&writes, 0xc0).x, write_of(&writes, 0xc0).y),
             (SENTINEL_TILE, SENTINEL_TILE)
         );
     }
@@ -475,7 +488,7 @@ mod tests {
         // A zone change resets the positions to the sentinel and snaps to the friend.
         driver.observe_pos("ana", friend(439, 7.0, 8.0, 239), 2);
         let update = driver.step(2, Some(439));
-        let ghost = write_of(&update.writes, 0xf0);
+        let ghost = write_of(&update.writes, 0xc0);
         assert_eq!((ghost.x, ghost.y), (7.0, 8.0));
         assert_eq!(update.writes.len(), GHOST_COUNT);
     }
@@ -512,7 +525,7 @@ mod tests {
 
         let base = FIELD_OBJECT_BASE + slot as u32 * FIELD_OBJECT_STRIDE;
         put32(&mut ram, base + 0x04, 3);
-        put16(&mut ram, base + OBJECT_UID, 0xf0);
+        put16(&mut ram, base + OBJECT_UID, 0xc0);
         put16(&mut ram, base + 0x0E, 443);
         put32(&mut ram, base + 0x10, 239);
         put16(&mut ram, base + OBJECT_FACING, 1);
@@ -529,7 +542,8 @@ mod tests {
         let writes = plan_ghost_writes(
             &ram,
             &[GhostWrite {
-                uid: 0xf0,
+                uid: 0xc0,
+                sprite: GHOST_SLOTS[0].sprite,
                 x: 7.5,
                 y: 14.5,
                 facing: 3,
@@ -564,7 +578,7 @@ mod tests {
         assert_eq!(read16(&after, base + 0x42), 0);
         assert_eq!(read16(&after, base + 0x44), 200);
         assert_eq!(read32(&after, base + 0x04), 3);
-        assert_eq!(read16(&after, base + 0x0C), 0xf0);
+        assert_eq!(read16(&after, base + 0x0C), 0xc0);
         assert_eq!(read16(&after, base + 0x0E), 443);
         assert_eq!(read32(&after, base + 0x10), 239);
         // Every other object untouched byte for byte.
@@ -592,7 +606,8 @@ mod tests {
         let plan = plan_ghost_writes(
             &rebuilt,
             &[GhostWrite {
-                uid: 0xf0,
+                uid: 0xc0,
+                sprite: GHOST_SLOTS[0].sprite,
                 x: 8.0,
                 y: 9.0,
                 facing: 2,
@@ -607,7 +622,36 @@ mod tests {
             "the old slot is not written"
         );
         // A missing uid plans nothing.
-        assert!(plan_ghost_writes(&old, &[GhostWrite { uid: 0xf5, x: 1.0, y: 1.0, facing: 0 }]).is_empty());
+        assert!(plan_ghost_writes(&old, &[GhostWrite { uid: 0xc5, sprite: GHOST_SLOTS[5].sprite, x: 1.0, y: 1.0, facing: 0 }]).is_empty());
+    }
+
+    #[test]
+    fn a_follower_like_object_with_the_ghost_uid_is_never_written() {
+        let mut ram = vec![0u8; 0x0028_8000];
+        let follower = FIELD_OBJECT_BASE + 10 * FIELD_OBJECT_STRIDE;
+        put32(&mut ram, follower + 0x04, 0x8023);
+        put16(&mut ram, follower + OBJECT_UID, GHOST_SLOTS[0].uid);
+        put16(&mut ram, follower + 0x0E, 443);
+        put32(&mut ram, follower + 0x10, 0x200B);
+        put16(&mut ram, follower + OBJECT_FACING, 1);
+        put32(&mut ram, follower + 0x48, 0x0007_8000);
+        put32(&mut ram, follower + 0x50, 0x000E_8000);
+        let before = ram.clone();
+        let writes = plan_ghost_writes(
+            &ram,
+            &[GhostWrite {
+                uid: GHOST_SLOTS[0].uid,
+                sprite: GHOST_SLOTS[0].sprite,
+                x: 1.0,
+                y: 2.0,
+                facing: 3,
+            }],
+        );
+        assert!(
+            writes.is_empty(),
+            "the follower (sprite 0x200B) is not a ghost: {writes:?}"
+        );
+        assert_eq!(ram, before);
     }
 
     #[test]

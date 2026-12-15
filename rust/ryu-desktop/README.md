@@ -137,7 +137,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
 | the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
-| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-1.nds` (`$XDG_CACHE_HOME`) |
+| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-3.nds` (`$XDG_CACHE_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -283,7 +283,7 @@ fields) still draw: the missing parts simply say nothing.
 Every session patches a cached copy of the ROM so the game itself spawns six hidden ghost NPCs
 (three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
 modified. The patched image lives at
-`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-1.nds` (written atomically and reused
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-3.nds` (written atomically and reused
 when complete). All reads of tables, names, places and trade validation still use the source ROM.
 If patching fails, the session starts with the source ROM and the shared world is disabled
 (`world` status `available:false`).

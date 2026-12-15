@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// The format version of the ghost patch: bump it when the patched image layout changes.
-pub const PATCH_FORMAT_VERSION: u32 = 1;
+pub const PATCH_FORMAT_VERSION: u32 = 3;
 
 /// The cache file name for one source ROM hash and patch format version.
 #[must_use]
@@ -298,6 +298,33 @@ mod tests {
             rom,
             "the rebuilt cache matches the source code again"
         );
+    }
+
+    #[test]
+    fn an_old_version_cache_file_is_ignored_and_rebuilt() {
+        let dir = TempDir::new("romcache-oldversion");
+        let source = dir.file("source.nds");
+        let body = b"source-rom-bytes".to_vec();
+        std::fs::write(&source, &body).expect("write");
+        let cache_dir = dir.file("cache");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        let hash = source_sha256(&source).expect("hash");
+        let previous = PATCH_FORMAT_VERSION - 1;
+        let old_path = cache_dir.join(cache_file_name(&hash, previous));
+        std::fs::write(&old_path, &body).expect("old cache");
+        let calls = std::cell::Cell::new(0u32);
+        let mut patch = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+            calls.set(calls.get() + 1);
+            let mut out = bytes.to_vec();
+            out[0] = b'N';
+            Ok(out)
+        };
+        let path = ensure_cached(&source, &cache_dir, PATCH_FORMAT_VERSION, &mut patch)
+            .expect("rebuild");
+        assert_eq!(calls.get(), 1, "the old-version cache must not be reused");
+        assert_ne!(path, old_path, "the new cache has its own versioned name");
+        assert!(path.ends_with(cache_file_name(&hash, PATCH_FORMAT_VERSION)));
+        assert_eq!(std::fs::read(&path).expect("new cache"), b"Nource-rom-bytes");
     }
 
     #[test]
