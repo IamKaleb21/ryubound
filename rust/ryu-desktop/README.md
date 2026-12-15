@@ -95,6 +95,7 @@ ryu-ctl /tmp/ryu.sock quit
 | `save-state <path>` | `retro_serialize` the whole console |
 | `load-state <path>` | `retro_unserialize` it back |
 | `frame` | the frame count |
+| `ghost <zone> <x> <y> <facing> <sprite>` | feed a fake friend position to the shared world's ghost driver (`sprite` 239/240, `facing` 0 up, 1 down, 2 left, 3 right) |
 | `quit` | write the battery save and stop |
 
 The control socket is a Unix socket: on Windows the `ryu-ctl` binary prints an error and exits
@@ -136,6 +137,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
 | the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
+| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-1.nds` (`$XDG_CACHE_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -156,7 +158,9 @@ join = ""
 
 `host = true` means "Create room": the app hosts the relay on `0.0.0.0:7878` and shows the address
 friends type. `host = false` means "Join" and `join` holds their address (`192.168.1.5`,
-`host:port`, or a full `ws://…/ws`). The game always talks to the relay over `ws://127.0.0.1:7878/ws`
+`host:port`, or a full `ws://…/ws`). `shared_world = false` turns the shared world off for new
+sessions (it is on by default; the key is left out when true, so older config files keep loading
+with it on). The game always talks to the relay over `ws://127.0.0.1:7878/ws`
 when it hosts, so a session is the same code either way. The relay's own page (a browser tab,
 `http://<address>:7878/?room=boundless`) shows the same teams.
 
@@ -263,12 +267,50 @@ messages are binary; text is JSON). Contract v2 (odd/tasks/ryu-binder.md):
 {"type":"snapshot","room":"boundless","players":{"nando":{…same fields…}}}
 {"type":"presence","room":"boundless","online":["imkaleb21","nando"]}
 {"type":"status","paused":false,"speed":2,"pad":"DualSense"}
+{"type":"world","on":true,"available":true,"shown":["ana"]}
 ```
 
 `status` is the whole status on every change; `snapshot` replaces the room's players, and
-`presence` says who is connected. A field the backend does not send is *unknown*: the page omits it
+`presence` says who is connected. `world` is the shared world status on every change: `on` is
+whether it is active for this session (the switch is on and the patched ROM loaded), `available`
+whether the patched ROM could be built and loaded, and `shown` the friends currently rendered on
+this map. A field the backend does not send is *unknown*: the page omits it
 or prints **?** / **—**, and never fills it in. v1 messages (no `cap`, no `fight`, no per-mon v2
 fields) still draw: the missing parts simply say nothing.
+
+## Shared world
+
+Every session patches a cached copy of the ROM so the game itself spawns six hidden ghost NPCs
+(three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
+modified. The patched image lives at
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-1.nds` (written atomically and reused
+when complete). All reads of tables, names, places and trade validation still use the source ROM.
+If patching fails, the session starts with the source ROM and the shared world is disabled
+(`world` status `available:false`).
+
+* **Positions.** While the in-field signal holds (the trade safe-state rule), the local player at
+  `0x02280C40` and its object's sprite are read and sent over the relay as contract L15
+  `pos` messages, at most every 8 frames and only when something changed. Incoming relay `pos`
+  broadcasts go to the ghost driver; a `pos` whose `player` equals this session's own relay name
+  is ignored (the relay only excludes the sender's connection, so another window of the same name
+  or a viewer can echo it back).
+* **Ghosts.** Recent friends get a stable slot 0–2 (sorted by name when free; a 4th is logged and
+  not shown). Each slot uses the ghost entry whose sprite matches the friend's. In the field the
+  driver writes only the live ghost object's facing words (`+0x1C/+0x1E/+0x20`) and 16.16 world
+  position (`+0x48`/`+0x50`), never its grid (`+0x40/+0x42/+0x44`, which stays at the sentinel
+  tile), and re-finds the array entry by uid every frame. On the same zone the ghost walks toward
+  the friend at one tile per 16 frames and snaps beyond ~4 tiles; otherwise and for unused slots
+  it sits at the sentinel (off-screen). Leaving the field hides the ghosts once and stops
+  writing. The first map after Continue shows no ghosts until a map change: Continue restores the
+  saved object snapshot, which holds no ghost entries.
+* **Save cleaning.** At session start, after the backup, the `.sav` is cleaned on a copy with
+  `ryu_core::world::save::clean_ghosts` and written back atomically only when records were removed
+  and the result validates; an invalid save is left untouched and reported. After every in-game
+  save, once the battery save settles (the same `SaveGate` window as the trade check), the core's
+  save RAM is cleaned the same way and flushed through `sram::Saver`. Cleaning runs before the
+  trade settle check; it never touches the party/boxes regions the trade check reads.
+* **Switch.** `set_shared_world {on: bool}` (Tauri command) flips the running session; `world`
+  status messages report the change.
 
 ## Trades
 

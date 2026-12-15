@@ -27,6 +27,7 @@ mod launcher;
 mod log;
 mod pad;
 mod png;
+mod shared;
 mod stats;
 mod trade;
 mod ws;
@@ -117,6 +118,7 @@ fn main() -> Result<(), String> {
                 player: direct_player(),
                 relay: None,
                 trade: None,
+                shared_world: true,
             },
         )?),
         None => None,
@@ -151,7 +153,8 @@ fn main() -> Result<(), String> {
             trade_offer,
             trade_answer,
             trade_confirm,
-            trade_cancel
+            trade_cancel,
+            set_shared_world
         ])
         .setup(move |tauri_app| {
             tauri_app.manage(Arc::clone(&setup_state));
@@ -229,6 +232,7 @@ impl Session {
         eprintln!("ws: frames and messages on {}", server.url());
         let (trade, inbox) = trade::channel();
         config.trade = Some(inbox);
+        controls.set_shared_world(config.shared_world);
         let thread = emu::spawn(
             config,
             Arc::clone(&hub),
@@ -800,6 +804,17 @@ fn trade_cancel(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
         return Err("A trade id is required.".to_string());
     }
     state.trade_handle()?.cancel(id)
+}
+
+/// Turn the shared world on or off for the running session (the `world` status message reports
+/// the change).
+#[tauri::command]
+fn set_shared_world(state: State<'_, Arc<App>>, on: bool) -> Result<(), String> {
+    if let Some(controls) = state.controls() {
+        controls.set_shared_world(on);
+        eprintln!("world: shared world {}", if on { "on" } else { "off" });
+    }
+    Ok(())
 }
 
 /// Quit like a closed window on SIGTERM, SIGINT and SIGHUP (logout, `kill`, Ctrl+C), so the

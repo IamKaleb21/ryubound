@@ -14,6 +14,7 @@
 //! save-state <path>          retro_serialize the whole console
 //! load-state <path>          retro_unserialize it back
 //! frame                      the frame count
+//! ghost <zone> <x> <y> <facing> <sprite>  feed a fake friend position to the shared world
 //! quit                       write the battery save and stop
 //! ```
 
@@ -30,6 +31,8 @@ use serde_json::{Value, json};
 
 use super::report::Reporter;
 use super::{net, ram, ram_view, script, sram};
+use crate::shared::pos::Pos;
+use crate::shared::runtime::WorldRuntime;
 use crate::input;
 use crate::png;
 
@@ -41,7 +44,7 @@ const TAP_RELEASE: u64 = 10;
 const MAX_PEEK: usize = 4096;
 
 /// One command of the driver's protocol.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Command {
     /// Hold these joypad buttons (a mask) for this many frames.
     Step { frames: u64, buttons: u16 },
@@ -60,6 +63,14 @@ pub enum Command {
     SaveState(PathBuf),
     LoadState(PathBuf),
     Frame,
+    /// Feed one fake friend position to the shared world's ghost driver (testing the ghost).
+    Ghost {
+        zone: u32,
+        x: f64,
+        y: f64,
+        facing: u8,
+        sprite: u16,
+    },
     Quit,
 }
 
@@ -136,9 +147,49 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "save-state" => Ok(Command::SaveState(path("path")?)),
         "load-state" => Ok(Command::LoadState(path("path")?)),
         "frame" => no_more(words).map(|()| Command::Frame),
+        "ghost" => {
+            let zone_word = words
+                .next()
+                .ok_or("ghost needs five numbers: ghost <zone> <x> <y> <facing> <sprite>")?;
+            let zone = zone_word
+                .parse::<u32>()
+                .map_err(|_| format!("ghost: {zone_word:?} is not a zone number"))?;
+            let number = |words: &mut std::str::SplitWhitespace<'_>, what: &str| -> Result<f64, String> {
+                let word = words
+                    .next()
+                    .ok_or_else(|| format!("ghost needs five numbers: ghost <zone> <x> <y> <facing> <sprite> (missing {what})"))?;
+                let value = word
+                    .parse::<f64>()
+                    .map_err(|_| format!("ghost: {word:?} is not a {what}"))?;
+                if !value.is_finite() {
+                    return Err(format!("ghost: the {what} must be finite"));
+                }
+                Ok(value)
+            };
+            let x = number(&mut words, "x")?;
+            let y = number(&mut words, "y")?;
+            let facing = number(&mut words, "facing")?;
+            if !(0.0..=3.0).contains(&facing) || facing.fract() != 0.0 {
+                return Err("ghost: facing must be 0, 1, 2 or 3".to_string());
+            }
+            let sprite = number(&mut words, "sprite")?;
+            let sprite = match sprite {
+                s if s == f64::from(crate::shared::pos::SPRITE_MALE) => crate::shared::pos::SPRITE_MALE,
+                s if s == f64::from(crate::shared::pos::SPRITE_FEMALE) => crate::shared::pos::SPRITE_FEMALE,
+                _ => return Err("ghost: sprite must be 239 or 240".to_string()),
+            };
+            no_more(words)?;
+            Ok(Command::Ghost {
+                zone,
+                x,
+                y,
+                facing: facing as u8,
+                sprite,
+            })
+        }
         "quit" => no_more(words).map(|()| Command::Quit),
         other => Err(format!(
-            "unknown command {other:?}: step, tap, shot, state, ram, peek, poke, save-state, load-state, frame, quit"
+            "unknown command {other:?}: step, tap, shot, state, ram, peek, poke, save-state, load-state, frame, ghost, quit"
         )),
     }
 }
@@ -247,6 +298,8 @@ fn argb8888(r: u32, g: u32, b: u32) -> u32 {
 pub struct Session {
     pub frame: u64,
     pub reporter: Reporter,
+    /// The shared world for this headless session (ghost writes and settled save cleaning).
+    pub world: WorldRuntime,
     /// True once a `quit` arrived: the socket loop stops after answering it.
     pub done: bool,
 }
@@ -286,6 +339,35 @@ impl Session {
             Command::SaveState(path) => self.save_state(emu, &path),
             Command::LoadState(path) => self.load_state(emu, &path),
             Command::Frame => Ok(json!({ "ok": true, "frame": self.frame })),
+            Command::Ghost {
+                zone,
+                x,
+                y,
+                facing,
+                sprite,
+            } => {
+                self.world.feed_pos(
+                    "ghost",
+                    Pos {
+                        zone,
+                        x,
+                        y,
+                        facing,
+                        sprite,
+                        moving: false,
+                    },
+                    self.frame,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "zone": zone,
+                    "x": x,
+                    "y": y,
+                    "facing": facing,
+                    "sprite": sprite,
+                    "frame": self.frame,
+                }))
+            }
             Command::Quit => {
                 self.done = true;
                 if let Some(saver) = saver.as_mut() {
@@ -323,11 +405,22 @@ impl Session {
                 emu.run(&inputs);
             }
             self.frame += 1;
-            if let Some(saver) = saver.as_mut()
-                && let Err(err) = saver.tick(emu, self.frame)
-            {
-                eprintln!("battery save: {err}");
+            let wrote = if let Some(saver) = saver.as_mut() {
+                match saver.tick(emu, self.frame) {
+                    Ok(true) => true,
+                    Ok(false) => false,
+                    Err(err) => {
+                        eprintln!("battery save: {err}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if wrote {
+                self.world.on_battery_save(self.frame);
             }
+            self.world.pump(emu, self.frame, true, saver, None, &[]);
         }
         Ok(json!({ "ok": true, "frame": self.frame }))
     }
@@ -405,6 +498,7 @@ pub fn serve(
     socket: &Path,
     reporter: Reporter,
     mut saver: Option<sram::Saver>,
+    world: WorldRuntime,
 ) -> Result<(), String> {
     // A stale socket file from a killed session would refuse the bind.
     let _ = std::fs::remove_file(socket);
@@ -414,6 +508,7 @@ pub fn serve(
     let mut session = Session {
         frame: 0,
         reporter,
+        world,
         done: false,
     };
     for stream in listener.incoming() {
@@ -515,6 +610,42 @@ mod tests {
         );
         assert_eq!(parse("frame"), Ok(Command::Frame));
         assert_eq!(parse("quit"), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn ghost_takes_zone_position_facing_and_sprite() {
+        assert_eq!(
+            parse("ghost 443 7.5 14.5 1 240"),
+            Ok(Command::Ghost {
+                zone: 443,
+                x: 7.5,
+                y: 14.5,
+                facing: 1,
+                sprite: 240,
+            })
+        );
+        assert_eq!(
+            parse("ghost 439 10 20 0 239"),
+            Ok(Command::Ghost {
+                zone: 439,
+                x: 10.0,
+                y: 20.0,
+                facing: 0,
+                sprite: 239,
+            })
+        );
+        for bad in [
+            "ghost",
+            "ghost 443 7.5 14.5 1",
+            "ghost x 7.5 14.5 1 240",
+            "ghost 443 7.5",
+            "ghost 443 7.5 14.5 4 240",
+            "ghost 443 7.5 14.5 1 77",
+            "ghost 443 7.5 14.5 1 240 extra",
+            "ghost 443 nan 14.5 1 240",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

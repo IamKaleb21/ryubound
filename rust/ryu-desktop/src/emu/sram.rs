@@ -49,6 +49,13 @@ pub fn load(emu: &mut Emulator, path: &Path) -> Result<usize, String> {
     Ok(fill_from(dst, &bytes))
 }
 
+/// Write `bytes` into the core's save memory (the same memory `load` fills and `Saver::flush`
+/// reads back). Returns how many bytes were copied.
+pub fn write_save_ram(emu: &mut Emulator, bytes: &[u8]) -> Result<usize, String> {
+    let dst = save_ram_mut(emu).ok_or("the core exposes no save memory")?;
+    Ok(fill_from(dst, bytes))
+}
+
 /// Write `bytes` to `path` atomically: a `<path>.tmp` next to it, flushed to disk, then renamed
 /// over `path`, so a crash never leaves a half-written save behind.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

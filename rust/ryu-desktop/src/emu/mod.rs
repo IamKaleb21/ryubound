@@ -63,6 +63,8 @@ pub struct Config {
     pub relay: Option<net::RelayConfig>,
     /// Page trade actions for the windowed session (`Session::start` fills this).
     pub trade: Option<crate::trade::Inbox>,
+    /// Whether the shared world starts on (the page's switch can still flip it in the window).
+    pub shared_world: bool,
 }
 
 /// Frames a tapped button stays held, as the old frontend's tap did.
@@ -155,20 +157,32 @@ fn run(
     audio: Option<&Pusher>,
     running: &AtomicBool,
 ) {
-    let mut emu = Emulator::create(&config.core, &config.rom);
+    let source_rom = config.rom.clone();
+    let (core_rom, world_available) = crate::shared::runtime::patched_rom(&source_rom);
+    let mut emu = Emulator::create(&config.core, &core_rom);
     // A timestamped copy of the save before the session touches it, as the window's frontend does.
     let backup_dir = config.backup_dir.clone().or_else(backup_dir_from_env);
-    if let (Some(sav), Some(dir)) = (&config.sav, &backup_dir) {
-        match sram::backup(dir, sav) {
-            Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
-            Ok(None) => eprintln!(
-                "backup: {} does not exist yet; nothing to copy",
-                sav.display()
-            ),
-            Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
-        }
-    }
     if let Some(sav) = &config.sav {
+        let start = crate::shared::saveclean::start_save(sav, backup_dir.as_deref());
+        if backup_dir.is_some() {
+            match start.backup {
+                Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
+                Ok(None) => eprintln!(
+                    "backup: {} does not exist yet; nothing to copy",
+                    sav.display()
+                ),
+                Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
+            }
+        }
+        match start.clean {
+            crate::shared::saveclean::StartClean::Cleaned { removed } => {
+                eprintln!("save cleaning: removed {removed} ghost record(s) before loading {}", sav.display());
+            }
+            crate::shared::saveclean::StartClean::Clean => {}
+            crate::shared::saveclean::StartClean::Refused(err) => {
+                eprintln!("save cleaning: {err}; starting without cleaning the save");
+            }
+        }
         match sram::load(&mut emu, sav) {
             Ok(0) => eprintln!(
                 "battery save: {} not found; starting without one",
@@ -218,6 +232,10 @@ fn run(
         }
         from_env
     });
+    // The hello name is the relay's player when RYU_PLAYER overrides it: ignore that same name.
+    let world_player = relay
+        .as_ref()
+        .map_or_else(|| config.player.clone(), |relay| relay.player.clone());
     // The page's panel and the relay both get this state; a session without them keeps running.
     let mut feed = match feed::Feed::new(&config.rom, fps, &config.player, relay) {
         Ok(feed) => Some(feed),
@@ -228,9 +246,15 @@ fn run(
     };
     let relay_sender = feed.as_ref().and_then(feed::Feed::relay_sender);
     let save_path = config.sav.clone();
+    let mut world = crate::shared::runtime::WorldRuntime::new(
+        &source_rom,
+        &world_player,
+        relay_sender.clone(),
+        world_available,
+    );
     let mut trade = config.trade.take().map(|inbox| {
         trade::TradeRuntime::new(
-            &config.rom,
+            &source_rom,
             Some(inbox),
             relay_sender,
             crate::trade::journal::Journal::new(crate::launcher::config::trades_file()),
@@ -280,6 +304,7 @@ fn run(
             if let Some(saver) = saver.as_mut() {
                 match saver.tick(&emu, frames) {
                     Ok(true) => {
+                        world.on_battery_save(frames);
                         if let Some(trade) = trade.as_mut() {
                             trade.on_battery_save(&emu, frames);
                         }
@@ -332,6 +357,15 @@ fn run(
             );
         }
         let mut refresh = false;
+        // The shared world cleans the settled save before the trade check reads the flushed file.
+        world.pump(
+            &mut emu,
+            frames,
+            controls.shared_world(),
+            &mut saver,
+            Some(hub),
+            &relay_trades,
+        );
         if let Some(trade) = trade.as_mut() {
             refresh = trade.pump(&mut emu, &mut feed, hub, relay_trades, frames);
         }

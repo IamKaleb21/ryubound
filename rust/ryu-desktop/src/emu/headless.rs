@@ -35,19 +35,31 @@ pub struct Config {
 
 /// Run the emulator headless with these options.
 pub fn run(config: &Config) -> Result<(), String> {
-    let mut emu = Emulator::create(&config.core, &config.rom);
+    let (core_rom, world_available) = crate::shared::runtime::patched_rom(&config.rom);
+    let mut emu = Emulator::create(&config.core, &core_rom);
     // The save goes in before the first frame, as RetroArch loads `.srm` files.
-    if let (Some(sav), Some(dir)) = (&config.sav, &config.backup_dir) {
-        match sram::backup(dir, sav) {
-            Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
-            Ok(None) => eprintln!(
-                "backup: {} does not exist yet; nothing to copy",
+    if let Some(sav) = &config.sav {
+        let start = crate::shared::saveclean::start_save(sav, config.backup_dir.as_deref());
+        if config.backup_dir.is_some() {
+            match start.backup {
+                Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
+                Ok(None) => eprintln!(
+                    "backup: {} does not exist yet; nothing to copy",
+                    sav.display()
+                ),
+                Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
+            }
+        }
+        match start.clean {
+            crate::shared::saveclean::StartClean::Cleaned { removed } => eprintln!(
+                "save cleaning: removed {removed} ghost record(s) before loading {}",
                 sav.display()
             ),
-            Err(err) => eprintln!("backup failed ({err}); continuing without a copy"),
+            crate::shared::saveclean::StartClean::Clean => {}
+            crate::shared::saveclean::StartClean::Refused(err) => {
+                eprintln!("save cleaning: {err}; starting without cleaning the save")
+            }
         }
-    }
-    if let Some(sav) = &config.sav {
         let n = sram::load(&mut emu, sav)?;
         eprintln!("battery save: loaded {n} bytes from {}", sav.display());
     }
@@ -85,10 +97,17 @@ pub fn run(config: &Config) -> Result<(), String> {
         .as_ref()
         .map(|sav| sram::Saver::new(sav, fps).seeded(emu.save_ram()));
 
+    let mut world = crate::shared::runtime::WorldRuntime::new(
+        &config.rom,
+        "player",
+        None,
+        world_available,
+    );
+
     if let Some(socket) = &config.control {
         // The closed-loop driver: paused between commands, one JSON line back per command.
         let reporter = report::Reporter::new(&config.rom, fps, false)?;
-        return serve_control(&mut emu, socket, reporter, saver);
+        return serve_control(&mut emu, socket, reporter, saver, world);
     }
 
     let reporter = report::Reporter::new(&config.rom, fps, false)?;
@@ -111,11 +130,14 @@ pub fn run(config: &Config) -> Result<(), String> {
             }]);
         }
         reader.read(&emu, frame);
-        if let Some(saver) = saver.as_mut()
-            && let Err(err) = saver.tick(&emu, frame)
-        {
-            eprintln!("battery save: {err}");
+        if let Some(saver) = saver.as_mut() {
+            match saver.tick(&emu, frame) {
+                Ok(true) => world.on_battery_save(frame),
+                Ok(false) => {}
+                Err(err) => eprintln!("battery save: {err}"),
+            }
         }
+        world.pump(&mut emu, frame, true, &mut saver, None, &[]);
     }
     if let Some(mut saver) = saver
         && !saver.flush(&emu)?
@@ -134,8 +156,9 @@ fn serve_control(
     socket: &Path,
     reporter: report::Reporter,
     saver: Option<sram::Saver>,
+    world: crate::shared::runtime::WorldRuntime,
 ) -> Result<(), String> {
-    super::control::serve(emu, socket, reporter, saver)
+    super::control::serve(emu, socket, reporter, saver, world)
 }
 
 #[cfg(not(unix))]
@@ -144,6 +167,7 @@ fn serve_control(
     _socket: &Path,
     _reporter: report::Reporter,
     _saver: Option<sram::Saver>,
+    _world: crate::shared::runtime::WorldRuntime,
 ) -> Result<(), String> {
     Err("--control needs a Unix socket, which this platform does not have".to_string())
 }
