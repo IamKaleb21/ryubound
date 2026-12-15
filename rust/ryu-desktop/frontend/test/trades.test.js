@@ -331,3 +331,41 @@ test('an in-doubt or paused trade shows its reason instead of the generic line',
     'Trading\u2026 (happens as soon as both games are out of battle)'
   );
 });
+
+test('an in-game trade carries via game and shows the map hints instead of the picker buttons', () => {
+  const gameTrades = applyTrades([], {
+    type: 'trade',
+    trade: trade({ id: 'g1', via: 'game', role: 'partner', phase: 'offered', give: null, get: tepig }),
+  });
+  assert.equal(gameTrades.length, 1);
+  assert.equal(gameTrades[0].via, 'game');
+  assert.equal(
+    tradeText(gameTrades[0]),
+    'Talk to nando on the map to choose your Pokémon',
+  );
+  assert.equal(canAnswer(gameTrades[0]), false, 'the game screen is the picker');
+  assert.equal(canConfirm(gameTrades[0]), false);
+  assert.equal(canCancel(gameTrades[0]), true, 'Cancel is available while waiting');
+
+  const proposer = applyTrades([], message(trade({
+    id: 'g2', via: 'game', role: 'proposer', phase: 'offered',
+  })))[0];
+  assert.equal(tradeText(proposer), 'Waiting for nando to choose\u2026');
+  assert.equal(canCancel(proposer), true);
+
+  const answered = applyTrades([], message(trade({
+    id: 'g2', via: 'game', role: 'proposer', phase: 'answered', get: tepig,
+  })))[0];
+  assert.equal(tradeText(answered), 'Waiting for nando to choose\u2026');
+  assert.equal(canConfirm(answered), false, 'the in-game proposer confirms automatically');
+  assert.equal(canCancel(answered), true);
+
+  const confirmed = applyTrades([], message(trade({
+    id: 'g2', via: 'game', role: 'proposer', phase: 'confirmed', get: tepig,
+  })))[0];
+  assert.equal(canCancel(confirmed), false, 'prepared trades cannot be cancelled');
+  assert.match(tradeText(confirmed), /Trading/);
+
+  const plain = applyTrades([], message(trade({ id: 'p1' })))[0];
+  assert.equal('via' in plain, false, 'a Binder trade keeps its old shape');
+});

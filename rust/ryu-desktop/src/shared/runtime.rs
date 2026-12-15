@@ -10,7 +10,9 @@ use std::path::Path;
 
 use retro_rs::Emulator;
 
-use super::ghost::{GhostDriver, GhostWrite, RamWrite};
+use super::ghost::{GhostDriver, GhostWrite, RamWrite, ShownGhost};
+use super::ingame::{self, GhostTrigger, TriggerEvent};
+use super::link_contract;
 use super::pos::{
     self, LocalPlayer, POS_INTERVAL_FRAMES, Pos, PosEnvelope, PosSender, accept_pos,
 };
@@ -84,6 +86,9 @@ pub struct WorldRuntime {
     cleaning: SaveCleaning,
     settle: SettleClean,
     last_status: Option<(bool, bool, Vec<String>)>,
+    trigger: GhostTrigger,
+    shown_ghosts: Vec<ShownGhost>,
+    last_field_zone: Option<u32>,
 }
 
 impl WorldRuntime {
@@ -116,7 +121,91 @@ impl WorldRuntime {
             cleaning: SaveCleaning::ALLOWED,
             settle: SettleClean::new(),
             last_status: None,
+            trigger: GhostTrigger::new(),
+            shown_ghosts: Vec::new(),
+            last_field_zone: None,
         }
+    }
+
+    /// Whether the friend is still known to the shared world (not removed by relay presence).
+    #[must_use]
+    pub fn friend_present(&self, name: &str) -> bool {
+        self.driver.has_friend(name)
+    }
+
+    /// The frame hook before the emulator runs it: when A is pressed facing a friend's ghost in the
+    /// field (shared world on, field gate held), poke that ghost's grid and script id for this one
+    /// frame; once the ScriptWork runs the trade script, restore the grid to the sentinel.
+    pub fn pre_frame(
+        &mut self,
+        emu: &mut Emulator,
+        frame: u64,
+        a_pressed: bool,
+        enabled: bool,
+    ) -> Option<TriggerEvent> {
+        let pending = self.trigger.pending();
+        if !pending && (!a_pressed || !enabled || !self.available) {
+            return None;
+        }
+        let (script_active, candidate) = {
+            let view = ram_view(emu);
+            let script_active = link_contract::find_trade_script_work(view.data).is_some();
+            let candidate = if enabled && a_pressed && !pending {
+                let field_zone = self.last_field_zone;
+                match (field_zone, pos::read_local_player(view.data)) {
+                    (Some(zone), Some(player)) if player.zone == zone => {
+                        let mut ghosts = Vec::new();
+                        for shown in &self.shown_ghosts {
+                            let Some(base) =
+                                super::ghost::find_ghost_object(view.data, shown.uid, shown.sprite)
+                            else {
+                                continue;
+                            };
+                            let Some(x) = view.u32_at(base + pos::OBJECT_WORLD_X) else {
+                                continue;
+                            };
+                            let Some(y) = view.u32_at(base + pos::OBJECT_WORLD_Y) else {
+                                continue;
+                            };
+                            ghosts.push(ingame::GhostInFront {
+                                friend: shown.friend.clone(),
+                                uid: shown.uid,
+                                sprite: shown.sprite,
+                                x: f64::from(x) / 65536.0,
+                                y: f64::from(y) / 65536.0,
+                            });
+                        }
+                        ingame::find_trigger_target(&player, &ghosts)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (script_active, candidate)
+        };
+        let step = self.trigger.step(
+            frame,
+            a_pressed,
+            enabled && self.available,
+            script_active,
+            candidate,
+        );
+        if !step.actions.is_empty() {
+            let plan = {
+                let view = ram_view(emu);
+                ingame::plan_trigger_writes(view.data, &step.actions)
+            };
+            for write in plan {
+                if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                    eprintln!("world: cannot write ghost trigger at 0x{:08X}: {err}", write.addr);
+                }
+            }
+        }
+        if let Some(friend) = step.started {
+            return Some(TriggerEvent::Poked { friend });
+        }
+        step.restored.then_some(TriggerEvent::Restored)
     }
 
     /// Set the session's cleaning flag decided at start; when disabled, log it once.
@@ -213,11 +302,15 @@ impl WorldRuntime {
             }
             let update = self.driver.step(frame, field_zone);
             self.apply_ghost_writes(emu, &update.writes);
+            self.shown_ghosts = update.shown_ghosts;
+            self.last_field_zone = field_zone;
             update.shown
         } else {
             self.sender.reset();
             let writes = self.driver.deactivate_in_field(field_zone);
             self.apply_ghost_writes(emu, &writes);
+            self.shown_ghosts.clear();
+            self.last_field_zone = None;
             Vec::new()
         };
 
@@ -367,8 +460,12 @@ mod tests {
             cleaning: SaveCleaning::ALLOWED,
             settle: SettleClean::new(),
             last_status: None,
+            trigger: GhostTrigger::new(),
+            shown_ghosts: Vec::new(),
+            last_field_zone: None,
         }
     }
+
     #[test]
     #[ignore = "real copied ROM and melonDS"]
     fn verifier_switch_off_during_failed_field_gate_writes_nothing() {

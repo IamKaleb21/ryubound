@@ -56,11 +56,21 @@ pub struct GhostWrite {
     pub facing: u16,
 }
 
+/// One friend whose ghost is drawn this frame, with the entry (uid + sprite) it uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownGhost {
+    pub friend: String,
+    pub uid: u16,
+    pub sprite: u16,
+}
+
 /// What one [`GhostDriver::step`] produced: the writes to apply and the friends being shown.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GhostUpdate {
     pub writes: Vec<GhostWrite>,
     pub shown: Vec<String>,
+    /// The ghost object each shown friend is drawn through (for the in-game trigger lookup).
+    pub shown_ghosts: Vec<ShownGhost>,
 }
 
 /// Convert tile coordinates to the game's 16.16 fixed-point word.
@@ -136,6 +146,12 @@ impl GhostDriver {
         }
     }
 
+    /// Whether this friend is still known (recent, and not removed by a relay presence).
+    #[must_use]
+    pub fn has_friend(&self, name: &str) -> bool {
+        self.friends.contains_key(name)
+    }
+
     /// Keep only friends still present in the relay's online list.
     pub fn retain_online(&mut self, online: &[String]) {
         let leaving: Vec<String> = self
@@ -200,6 +216,7 @@ impl GhostDriver {
             return GhostUpdate {
                 writes: Vec::new(),
                 shown: Vec::new(),
+                shown_ghosts: Vec::new(),
             };
         };
         if !self.in_field || self.last_zone != Some(zone) {
@@ -210,6 +227,7 @@ impl GhostDriver {
         let slots = self.slots(frame);
         let mut writes = Vec::with_capacity(GHOST_COUNT);
         let mut shown = Vec::new();
+        let mut shown_ghosts = Vec::new();
         for (index, ghost) in GHOST_SLOTS.iter().enumerate() {
             let friend: Option<(String, FriendPos)> = slots[usize::from(ghost.friend_slot)]
                 .as_ref()
@@ -221,7 +239,12 @@ impl GhostDriver {
             let desired = match friend {
                 Some((name, pos)) if pos.sprite == ghost.sprite && pos.zone == zone => {
                     if !shown.contains(&name) {
-                        shown.push(name);
+                        shown.push(name.clone());
+                        shown_ghosts.push(ShownGhost {
+                            friend: name,
+                            uid: ghost.uid,
+                            sprite: ghost.sprite,
+                        });
                     }
                     let current = self.advance(index, (pos.x, pos.y));
                     (current.0, current.1, u16::from(pos.facing))
@@ -239,7 +262,11 @@ impl GhostDriver {
                 facing: desired.2,
             });
         }
-        GhostUpdate { writes, shown }
+        GhostUpdate {
+            writes,
+            shown,
+            shown_ghosts,
+        }
     }
 
     /// Hide every ghost at the sentinel once, then produce no writes (the driver is off).
@@ -317,6 +344,22 @@ fn read_u32(ram: &[u8], addr: u32) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// The live field object of a ghost, found by its uid AND its slot's sprite (the array is
+/// rebuilt on map change, so it is searched every time; the follower shares uid 0xF0 and the
+/// player 0xFF, so uid alone is never enough).
+#[must_use]
+pub fn find_ghost_object(ram: &[u8], uid: u16, sprite: u16) -> Option<u32> {
+    for slot in 0..FIELD_OBJECT_COUNT {
+        let base = FIELD_OBJECT_BASE + slot as u32 * FIELD_OBJECT_STRIDE;
+        if read_u16(ram, base + OBJECT_UID) == Some(uid)
+            && read_u32(ram, base + OBJECT_SPRITE) == Some(u32::from(sprite))
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
 /// Plan the RAM writes for the live ghost objects: find each ghost by its uid AND its slot's
 /// sprite in the field object array (the array is rebuilt on map change, so it is searched every
 /// time; the follower shares uid 0xF0 and the player 0xFF, so uid alone is never enough) and write
@@ -326,17 +369,7 @@ fn read_u32(ram: &[u8], addr: u32) -> Option<u32> {
 pub fn plan_ghost_writes(ram: &[u8], writes: &[GhostWrite]) -> Vec<RamWrite> {
     let mut out = Vec::new();
     for write in writes {
-        let mut found = None;
-        for slot in 0..FIELD_OBJECT_COUNT {
-            let base = FIELD_OBJECT_BASE + slot as u32 * FIELD_OBJECT_STRIDE;
-            if read_u16(ram, base + OBJECT_UID) == Some(write.uid)
-                && read_u32(ram, base + OBJECT_SPRITE) == Some(u32::from(write.sprite))
-            {
-                found = Some(base);
-                break;
-            }
-        }
-        let Some(base) = found else {
+        let Some(base) = find_ghost_object(ram, write.uid, write.sprite) else {
             continue;
         };
         let facing = write.facing.to_le_bytes();

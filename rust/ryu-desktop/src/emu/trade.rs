@@ -2,7 +2,7 @@
 //! safe-state write executor, enforcement, recovery events and the save-settle hook. All RAM reads
 //! and writes go through the same [`ram_view`] and [`write_ram`] the rest of the emulator uses.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,11 @@ use super::ram::{self, PartyLayout};
 use super::report;
 use super::{ram_view, write_ram};
 use crate::hub::Hub;
+use crate::shared::ingame::{
+    self, AfterScript, GameBridge, GameEffect, GameObservation, GameTradeObs, TriggerEvent,
+    SCAN_FRAMES,
+};
+use crate::shared::link_contract::{self, OfferRecord, TRADE_OFFER_INDEX, VAR_GO};
 use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
 use crate::trade::executor::{self, Plan, RamAccess, SaveVerdict, ZoneTable};
 use crate::trade::identity::{self, SaveIdentity, entries_for_save};
@@ -39,6 +44,19 @@ impl RamAccess for RealRam<'_> {
     }
 }
 
+/// One committed in-game trade whose received copies are being overwritten in RAM.
+#[derive(Clone, Debug)]
+struct GameInject {
+    started: u64,
+    received: [u8; 220],
+}
+
+/// The in-game trade whose script ended and whose party slot is being verified / fallback-written.
+#[derive(Clone, Debug)]
+struct PendingVerify {
+    id: String,
+}
+
 /// Everything trading needs on the emulator thread for one session.
 pub struct TradeRuntime {
     engine: Engine,
@@ -59,6 +77,11 @@ pub struct TradeRuntime {
     save_gate: SaveGate,
     pages_seen: u64,
     started: Instant,
+    bridge: GameBridge,
+    offer_record: Option<OfferRecord>,
+    game_deferred: HashSet<String>,
+    inject: Option<GameInject>,
+    pending_verify: Option<PendingVerify>,
 }
 
 impl TradeRuntime {
@@ -107,6 +130,13 @@ impl TradeRuntime {
             });
             engine.seed_journal(notes);
         }
+        let offer_record = match link_contract::read_offer_record_from_path(rom, TRADE_OFFER_INDEX) {
+            Ok(record) => Some(record),
+            Err(err) => {
+                eprintln!("trade: no in-game offer record ({err}); in-game trades cannot inject");
+                None
+            }
+        };
         eprintln!("trade: journal at {}", journal.path().display());
         TradeRuntime {
             engine,
@@ -127,6 +157,321 @@ impl TradeRuntime {
             save_gate: SaveGate::new(),
             pages_seen: 0,
             started: Instant::now(),
+            bridge: GameBridge::new(),
+            offer_record,
+            game_deferred: HashSet::new(),
+            inject: None,
+            pending_verify: None,
+        }
+    }
+
+    /// The shared world poked a friend's ghost (or restored the grid): arm or disarm the bridge.
+    pub fn on_trigger(&mut self, event: TriggerEvent, frame: u64) {
+        match event {
+            TriggerEvent::Poked { friend } => {
+                if !self.bridge.busy() {
+                    self.bridge.arm(friend, frame);
+                }
+            }
+            TriggerEvent::Restored => self.bridge.disarm(),
+        }
+    }
+
+    /// The script-variable / protocol bridge: observe the trade script and the engine, run the
+    /// effects (VAR_GO, offer/answer/confirm/cancel), scan and overwrite received copies, and
+    /// verify the party slot once the game's script ends. Returns `true` to refresh the reporter.
+    fn run_game_bridge(
+        &mut self,
+        emu: &mut Emulator,
+        feed: &mut Option<Feed>,
+        hub: &Hub,
+        frame: u64,
+        now: Duration,
+        friend_present: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let mut refresh = false;
+        let mut script = None;
+        let mut queue: VecDeque<GameEffect> = VecDeque::new();
+        if self.bridge.busy() {
+            script = ingame::read_script(ram_view(emu).data);
+            let trades: Vec<GameTradeObs> = self
+                .engine
+                .views()
+                .into_iter()
+                .map(|view| {
+                    let phase = self
+                        .journal
+                        .latest(&view.id)
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.phase);
+                    GameTradeObs {
+                        id: view.id,
+                        partner: view.partner,
+                        role: view.role,
+                        phase: view.phase,
+                        via: view.via,
+                        committed: matches!(
+                            phase,
+                            Some(
+                                JournalPhase::Committed
+                                    | JournalPhase::Written
+                                    | JournalPhase::Saved
+                            )
+                        ),
+                        prepared: matches!(
+                            phase,
+                            Some(
+                                JournalPhase::Prepared
+                                    | JournalPhase::Committed
+                                    | JournalPhase::Written
+                                    | JournalPhase::Saved
+                            )
+                        ),
+                    }
+                })
+                .collect();
+            let friend_ok = self.bridge.pending_friend().is_none_or(friend_present);
+            let observation = GameObservation {
+                script,
+                friend_present: friend_ok,
+                trades,
+            };
+            let new_id = crate::trade::new_id();
+            queue.extend(self.bridge.observe(frame, &observation, &new_id));
+        }
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                GameEffect::SetGo(value) => {
+                    if let Some(script) = script
+                        && let Some(addr) = link_contract::local_var_addr(script.base, VAR_GO)
+                    {
+                        if let Err(err) = write_ram(emu, addr, &value.to_le_bytes()) {
+                            eprintln!("trade: cannot write VAR_GO at 0x{addr:08X}: {err}");
+                        } else {
+                            eprintln!("trade: in-game VAR_GO = {value}");
+                        }
+                    }
+                }
+                GameEffect::Offer { id, to, slot } => {
+                    self.game_deferred.insert(id.clone());
+                    let result = self
+                        .mon_at(emu, feed.as_ref(), slot)
+                        .and_then(|mon| {
+                            self.engine.offer_game(id.clone(), to, mon, now)
+                        });
+                    match result {
+                        Ok(effects) => self.apply_effects(emu, hub, effects, now),
+                        Err(err) => {
+                            eprintln!("trade: in-game offer refused: {err}");
+                            self.game_deferred.remove(&id);
+                            queue.extend(self.bridge.abort(frame));
+                        }
+                    }
+                }
+                GameEffect::Answer { id, slot } => {
+                    self.game_deferred.insert(id.clone());
+                    let result = self
+                        .mon_at(emu, feed.as_ref(), slot)
+                        .and_then(|mon| self.engine.answer(&id, mon, now));
+                    match result {
+                        Ok(effects) => self.apply_effects(emu, hub, effects, now),
+                        Err(err) => {
+                            eprintln!("trade: in-game answer refused: {err}");
+                            self.game_deferred.remove(&id);
+                            queue.extend(self.bridge.abort(frame));
+                        }
+                    }
+                }
+                GameEffect::Confirm { id } => match self.engine.confirm(&id, now) {
+                    Ok(effects) => self.apply_effects(emu, hub, effects, now),
+                    Err(err) => {
+                        eprintln!("trade: in-game confirm refused: {err}");
+                        queue.extend(self.bridge.abort(frame));
+                    }
+                },
+                GameEffect::Cancel { id } => match self.engine.cancel(&id, now) {
+                    Ok(effects) => self.apply_effects(emu, hub, effects, now),
+                    Err(err) => eprintln!("trade: in-game cancel refused: {err}"),
+                },
+                GameEffect::BeginInject { id, slot: _ } => {
+                    self.game_deferred.insert(id.clone());
+                    self.start_injection(&id, frame);
+                }
+                GameEffect::Verify { id, slot: _ } => {
+                    self.inject = None;
+                    self.pending_verify = Some(PendingVerify { id });
+                }
+            }
+        }
+        if let Some(pending) = self.pending_verify.clone() {
+            refresh |= self.try_verify(emu, feed, hub, now, &pending);
+        }
+        if self.inject.is_some() {
+            self.scan_injected(emu, frame);
+        }
+        refresh
+    }
+
+    /// Start overwriting the received copies with the committed received bytes.
+    fn start_injection(&mut self, id: &str, frame: u64) {
+        if self.offer_record.is_none() {
+            eprintln!("trade: no offer record; cannot overwrite the received copies for {id}");
+            return;
+        }
+        let Some(entry) = self.journal.latest(id).ok().flatten() else {
+            eprintln!("trade: no journal entry for {id}; cannot inject the received bytes");
+            return;
+        };
+        let received = match crate::trade::slot_from_hex(&entry.received_bytes) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("trade: the committed received bytes for {id} are invalid: {err}");
+                return;
+            }
+        };
+        eprintln!("trade: in-game trade {id} committed; overwriting received copies with {} bytes", received.len());
+        self.inject = Some(GameInject {
+            started: frame,
+            received,
+        });
+    }
+
+    /// Overwrite every matching received copy in RAM while the game's trade screen runs.
+    fn scan_injected(&mut self, emu: &mut Emulator, frame: u64) {
+        let Some(inject) = self.inject.as_ref() else {
+            return;
+        };
+        if frame.saturating_sub(inject.started) > SCAN_FRAMES {
+            return;
+        }
+        let received = inject.received;
+        let Some(offer) = self.offer_record else {
+            return;
+        };
+        let writes = {
+            let view = ram_view(emu);
+            ingame::plan_received_writes(view.data, offer, &received)
+        };
+        for write in writes {
+            match write_ram(emu, write.addr, &write.bytes) {
+                Ok(()) => eprintln!("trade: overwrote received copy at 0x{:08X}", write.addr),
+                Err(err) => eprintln!("trade: cannot overwrite 0x{:08X}: {err}", write.addr),
+            }
+        }
+    }
+
+    /// Verify that the game left the received bytes in the chosen party slot, or fall back to
+    /// step 1's executor raw write. Returns `true` when the reporter should re-read the game.
+    fn try_verify(
+        &mut self,
+        emu: &mut Emulator,
+        feed: &mut Option<Feed>,
+        hub: &Hub,
+        now: Duration,
+        pending: &PendingVerify,
+    ) -> bool {
+        let Ok(Some(entry)) = self.journal.latest(&pending.id) else {
+            eprintln!("trade: no journal entry for {}", pending.id);
+            self.pending_verify = None;
+            self.game_deferred.remove(&pending.id);
+            return false;
+        };
+        if matches!(entry.phase, JournalPhase::Written | JournalPhase::Saved) {
+            self.pending_verify = None;
+            self.game_deferred.remove(&pending.id);
+            return false;
+        }
+        let zones = self.places.as_ref().map(|places| places as &dyn ZoneTable);
+        let decision = {
+            let view = ram_view(emu);
+            ingame::decide_after_script(
+                view.data,
+                self.layout,
+                &self.game_code,
+                self.battle.as_ref(),
+                zones,
+                &entry,
+                self.tables.as_ref(),
+            )
+        };
+        match decision {
+            AfterScript::AlreadyWritten => {
+                self.pending_verify = None;
+                self.game_deferred.remove(&pending.id);
+                false
+            }
+            AfterScript::MarkWritten { slot, .. } => match self
+                .journal
+                .mark(&pending.id, JournalPhase::Written)
+            {
+                Ok(()) => {
+                    let effects = self.engine.mark_written(&pending.id, now);
+                    self.apply_effects(emu, hub, effects, now);
+                    eprintln!(
+                        "trade: in-game trade {} left the received bytes in slot {slot}; marked written",
+                        pending.id
+                    );
+                    self.pending_verify = None;
+                    self.game_deferred.remove(&pending.id);
+                    if let Some(feed) = feed.as_mut() {
+                        feed.forget();
+                    }
+                    true
+                }
+                Err(err) => {
+                    eprintln!("trade: cannot mark {} written: {err}", pending.id);
+                    false
+                }
+            },
+            AfterScript::Fallback(plan) => {
+                let result = {
+                    let mut ram = RealRam { emu: &mut *emu };
+                    executor::execute(&self.journal, &entry, &plan, &mut ram)
+                };
+                match result {
+                    Ok(()) => {
+                        let effects = self.engine.mark_written(&pending.id, now);
+                        self.apply_effects(emu, hub, effects, now);
+                        eprintln!(
+                            "trade: in-game fallback wrote {} into slot {} at 0x{:08X}",
+                            pending.id, plan.slot, plan.addr
+                        );
+                        self.pending_verify = None;
+                        self.game_deferred.remove(&pending.id);
+                        if let Some(feed) = feed.as_mut() {
+                            feed.forget();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("trade: in-game fallback write for {} failed: {err}", pending.id);
+                        let effects = self.engine.fail(
+                            &pending.id,
+                            format!("the trade could not be written: {err}"),
+                            now,
+                        );
+                        self.apply_effects(emu, hub, effects, now);
+                        self.pending_verify = None;
+                        self.game_deferred.remove(&pending.id);
+                        false
+                    }
+                }
+            }
+            AfterScript::Wait(_reason) => false,
+            AfterScript::Blocked(err) => {
+                let effects = self.engine.block(&pending.id, err, now);
+                self.apply_effects(emu, hub, effects, now);
+                false
+            }
+            AfterScript::Refuse(err) => {
+                eprintln!("trade: in-game trade {} refused: {err}", pending.id);
+                let effects = self.engine.fail(&pending.id, err, now);
+                self.apply_effects(emu, hub, effects, now);
+                self.pending_verify = None;
+                self.game_deferred.remove(&pending.id);
+                false
+            }
         }
     }
 
@@ -138,6 +483,7 @@ impl TradeRuntime {
         hub: &Hub,
         relay_texts: Vec<String>,
         frame: u64,
+        friend_present: &dyn Fn(&str) -> bool,
     ) -> bool {
         let now = self.started.elapsed();
         let mut refresh = false;
@@ -161,6 +507,7 @@ impl TradeRuntime {
         }
         let effects = self.engine.tick(now);
         self.apply_effects(emu, hub, effects, now);
+        refresh |= self.run_game_bridge(emu, feed, hub, frame, now, friend_present);
 
         let zones = self.places.as_ref().map(|p| p as &dyn ZoneTable);
         let stable = self.stable.observe(
@@ -591,7 +938,12 @@ impl TradeRuntime {
         hub: &Hub,
         now: Duration,
     ) -> bool {
-        let jobs = self.engine.pending_writes();
+        let jobs: Vec<WriteJob> = self
+            .engine
+            .pending_writes()
+            .into_iter()
+            .filter(|job| !self.game_deferred.contains(&job.id))
+            .collect();
         if jobs.is_empty() {
             return false;
         }

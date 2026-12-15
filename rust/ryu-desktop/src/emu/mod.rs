@@ -275,6 +275,7 @@ fn run(
     let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 4);
     let mut next_frame = Instant::now();
     let mut frames: u64 = 0;
+    let mut a_prev = false;
     let mut last_clock_log = Instant::now();
 
     while running.load(Ordering::Relaxed) {
@@ -297,6 +298,21 @@ fn run(
         let steps = playback.frames_per_tick();
 
         for _ in 0..steps {
+            let next_frame = frames + 1;
+            let a_now = mask & (1u16 << crate::input::libretro_id::A) != 0;
+            let a_pressed = a_now && !a_prev;
+            a_prev = a_now;
+            let trigger = world.pre_frame(
+                &mut emu,
+                next_frame,
+                a_pressed,
+                controls.shared_world(),
+            );
+            if let Some(event) = trigger
+                && let Some(trade) = trade.as_mut()
+            {
+                trade.on_trigger(event, next_frame);
+            }
             emu.run(&inputs);
             frames += 1;
             // Drained every frame either way, so the core's buffer never grows.
@@ -370,7 +386,14 @@ fn run(
             &relay_trades,
         );
         if let Some(trade) = trade.as_mut() {
-            refresh = trade.pump(&mut emu, &mut feed, hub, relay_trades, frames);
+            refresh = trade.pump(
+                &mut emu,
+                &mut feed,
+                hub,
+                relay_trades,
+                frames,
+                &|name| world.friend_present(name),
+            );
         }
         if refresh && let Some(feed) = feed.as_mut() {
             feed.read(&emu, frames, hub);

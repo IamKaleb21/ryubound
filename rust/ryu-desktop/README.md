@@ -137,7 +137,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
 | the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
-| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-3.nds` (`$XDG_CACHE_HOME`) |
+| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-4.nds` (`$XDG_CACHE_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -284,7 +284,7 @@ Every session patches a cached copy of the ROM so the game itself spawns six hid
 (three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
 modified. The patched image is **for DS mode only**: it moves NTR content, so the DSi extended
 header digests/hashes no longer match (the DSi data regions themselves are preserved). It lives at
-`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-3.nds` (written atomically with a SHA-256
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-4.nds` (written atomically with a SHA-256
 sidecar; reused only when the sidecar matches the file's full hash and the ARM9/ARM7 bytes still
 match the source). All reads of tables, names, places and trade validation still use the source
 ROM. If patching fails, the session starts with the source ROM and the shared world is disabled
@@ -339,7 +339,7 @@ The page gets JSON text messages on the frame socket (same path as `me`/`snapsho
 
 ```jsonc
 {"type":"trade","trade":{"id":"t1","role":"proposer","partner":"ana",
-  "phase":"answered","give":{...},"get":{...},"error":"..."}}  // error only when failed
+  "phase":"answered","give":{...},"get":{...},"error":"...","via":"game"}}  // error/via optional
 {"type":"trades","trades":[...]}                               // once when the page connects
 ```
 
@@ -347,7 +347,51 @@ Phases are `offered`, `answered`, `confirmed`, `written`, `saved`, `declined`, `
 `failed`. `give` and `get` are viewer-relative for both roles: `give` is the Pokémon THIS player
 gives and `get` is the one THIS player receives (proposer `offered`: own mon / `null`; partner
 `offered`: `null` / proposer's mon; both set from `answered` on). A `<mon>` is the same object as an
-entry of `me.party` plus `slot` (0-5).
+entry of `me.party` plus `slot` (0-5). `via` is an optional field: `"game"` marks a trade started
+in the field by talking to a friend's ghost (it is sent on the relay `offer` too, so both pages see
+it); absent for a Binder trade, which keeps its old shape.
+
+### In-game trades (talking to a friend's ghost)
+
+The game's own trade screens drive the exchange; step 1's protocol, journal, two-phase commit and
+executor are unchanged and remain the source of truth for the bytes.
+
+* **Trigger.** While the shared world is on, in the field (the trade safe-state field gate and a
+  named zone), with a friend's ghost drawn by the driver, pressing A facing the tile where that
+  ghost is drawn (the ghost object's fixed world position rounded to its tile; exactly one ghost in
+  front) pokes that ghost's grid (`+0x40/+0x44` `u32`) to the tile and its script id (`+0x18`
+  `u16`) to `TRADE_SCRIPT_ID = 10250` **before that frame runs**. The next frame, once the active
+  `ScriptWork` (found by magic `0x0003643F` and script id `10250`) is standing in RAM, the grid is
+  put back to the sentinel `(200, 200)` (and if no `ScriptWork` appears within 30 frames, the grid
+  is restored as a safety net). Nothing else is written: no other object, and never the grid except
+  this one-frame poke + restore.
+* **Script bridge.** The ROM script (L13) calls `CallPokemonSelect(0, VAR_PICKED=0x8010,
+  VAR_SLOT=0x8020, 0)`, ends if `VAR_PICKED` is 0, then loops every 15 frames waiting for
+  `VAR_GO = 0x8021`: `1` calls `FieldTradeStart(24, VAR_SLOT)` and ends, `2` ends. Local variables
+  are read at `ScriptWork + 0x7C + 2*(id - 0x8000)`. When the player picks slot S for friend F:
+  if F has an open in-game offer to us (`via: "game"`, role partner, `offered`) we answer it with
+  S; otherwise we send our own offer with S. When both have picked, the proposer's confirm is
+  automatic (both made an explicit choice on the game's screens), then step 1's data exchange,
+  `prepared` and `committed` run unchanged. `VAR_GO=1` is written only after the durable journal
+  record reaches `committed`. Declining, cancelling, a failed trade (including step 1's 30 s
+  no-progress timeout), the friend leaving the room, or the in-game wait timeout
+  (`WAIT_TIMEOUT_FRAMES = 7200`, ~120 s without progress) writes `VAR_GO=2` and cancels the trade
+  before prepare through step 1's cancel path. While the script waits on `VAR_GO` the game locks
+  input; the Binder's Cancel button is the only way out.
+* **Received Pokémon.** After `VAR_GO=1`, main RAM is scanned every frame for 320-ish frames
+  (`SCAN_FRAMES = 340`; the display latches at ~326 frames) for 220-byte windows that decrypt as
+  Gen 5 PK5 with a valid checksum to the offer record's species and trainer-id low 16 bits (record
+  24 from the **source** ROM's `/a/1/6/3` through the local contract module; patched ROM image
+  cache format version 4). The primary party range (`ptr + 0x197F8`) and shadow party range
+  (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
+  exact 220 committed bytes from the journal. When the script ends, if the chosen party slot
+  equals the received bytes the journal is marked `written` through the existing journal/engine
+  path; otherwise the trade falls back to step 1's executor raw write of that slot behind the same
+  safe-state gate, journal checks and read-back.
+* **Page.** In-game trades use the existing `trade`/`trades` events plus `via: "game"` and show a
+  hint instead of the Binder picker: `Talk to <friend> on the map to choose your Pokémon` for the
+  partner of an open game offer, and `Waiting for <friend> to choose…` while waiting; Cancel is
+  shown until `confirmed` and calls `trade_cancel` (which the bridge turns into `VAR_GO=2`).
 
 App-to-app messages travel over the relay's addressed `to`/`from` messages in the body
 `{"trade":{"kind":...}}`: `offer{give,pid}`, `answer{give,pid}` or `answer{decline:true}`,
