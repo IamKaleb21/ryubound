@@ -139,6 +139,9 @@ pub fn run(config: &Config) -> Result<(), String> {
         }
         world.pump(&mut emu, frame, true, &mut saver, None, &[]);
     }
+    if saver.is_some() {
+        crate::shared::saveclean::clean_before_final_flush(&mut emu, "headless exit");
+    }
     if let Some(mut saver) = saver
         && !saver.flush(&emu)?
     {

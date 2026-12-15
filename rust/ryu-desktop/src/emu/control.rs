@@ -370,6 +370,7 @@ impl Session {
             }
             Command::Quit => {
                 self.done = true;
+                crate::shared::saveclean::clean_before_final_flush(emu, "quit");
                 if let Some(saver) = saver.as_mut() {
                     let _ = saver.flush(emu);
                 }
@@ -519,6 +520,9 @@ pub fn serve(
         if session.done {
             break;
         }
+    }
+    if saver.is_some() {
+        crate::shared::saveclean::clean_before_final_flush(emu, "control exit");
     }
     if let Some(saver) = saver.as_mut() {
         let _ = saver.flush(emu);
@@ -738,5 +742,41 @@ mod tests {
         let mut out = Vec::new();
         convert(&src, 4, 1, 1, RETRO_PIXEL_FORMAT_XRGB8888, &mut out);
         assert_eq!(out, vec![0xFF33_2211]);
+    }
+}
+
+#[cfg(test)]
+mod verifier_quit {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs the copied Boundless ROM, original and sealed ghost save fixtures, and melonDS"]
+    fn verifier_quit_before_settle_persists_no_ghosts() {
+        let path = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let rom = path("RYU_ROM");
+        let clean = std::fs::read(path("RYU_SAV")).unwrap();
+        let dirty = std::fs::read(path("RYU_GHOST_SAVE")).unwrap();
+        let mut want = dirty.clone();
+        assert!(ryu_core::world::save::clean_ghosts(&mut want).unwrap().removed > 0);
+        let dir = crate::launcher::scratch::TempDir::new("quit-before-settle");
+        let save = dir.file("game.sav");
+        std::fs::write(&save, &clean).unwrap();
+        let mut emu = Emulator::create(&path("RYU_CORE"), &rom);
+        sram::load(&mut emu, &save).unwrap();
+        emu.run(&[]);
+        let mut saver = Some(sram::Saver::new(&save, 60.0).seeded(&clean));
+        let mut session = Session {
+            frame: 1000,
+            reporter: Reporter::new(&rom, 60.0, false).unwrap(),
+            world: WorldRuntime::new(&rom, "player", None, true),
+            done: false,
+        };
+        assert_eq!(sram::write_save_ram(&mut emu, &dirty).unwrap(), dirty.len());
+        assert!(saver.as_mut().unwrap().flush(&emu).unwrap());
+        session.world.on_battery_save(1000);
+        let reply = session.run(Command::Quit, &mut emu, &mut saver);
+        assert_eq!(reply["ok"], true);
+        let mut persisted = std::fs::read(save).unwrap();
+        assert_eq!(ryu_core::world::save::clean_ghosts(&mut persisted).unwrap().removed, 0);
     }
 }

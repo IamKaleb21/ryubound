@@ -9,6 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
+use retro_rs::Emulator;
+
+use crate::emu::sram::write_save_ram;
 use crate::trade::enforce::SaveGate;
 
 /// Length of a whole Boundless Black 2 save image.
@@ -118,8 +121,17 @@ fn start_save_with(
         Some(dir) => crate::emu::sram::backup(dir, sav),
         None => Ok(None),
     };
-    // The backup is written first: cleaning never replaces the only copy of the player's save.
-    let clean = clean(sav);
+    // The backup must exist before cleaning may replace the save: a failed backup, or no backup
+    // directory configured at all, leaves the file untouched and says why.
+    let clean = match (&backup, backup_dir.is_some()) {
+        (Err(err), _) => StartClean::Refused(format!(
+            "backup failed ({err}); save left untouched"
+        )),
+        (Ok(_), false) => StartClean::Refused(
+            "no backup directory configured; save left untouched".to_string(),
+        ),
+        (Ok(_), true) => clean(sav),
+    };
     StartSave { backup, clean }
 }
 
@@ -128,6 +140,37 @@ fn start_save_with(
 #[must_use]
 pub fn start_save(sav: &Path, backup_dir: Option<&Path>) -> StartSave {
     start_save_with(sav, backup_dir, clean_at_start)
+}
+
+/// Clean the core's save RAM in place with the same validated decision as after a settled save.
+/// On a valid cleaned image the cleaned bytes replace the core's save RAM; otherwise the core's
+/// bytes are left untouched.
+pub fn clean_core_save(emu: &mut Emulator) -> CleanOutcome {
+    match plan_clean(emu.save_ram()) {
+        CleanOutcome::Cleaned { bytes, removed } => match write_save_ram(emu, &bytes) {
+            Ok(_) => CleanOutcome::Cleaned { bytes, removed },
+            Err(err) => CleanOutcome::Invalid(format!(
+                "cannot write the cleaned save into the core: {err}"
+            )),
+        },
+        other => other,
+    }
+}
+
+/// Clean the core's save RAM right before a final flush. If the cleaning cannot validate, the
+/// game's bytes stay in the core and are flushed unchanged, with a log line.
+pub fn clean_before_final_flush(emu: &mut Emulator, reason: &str) {
+    match clean_core_save(emu) {
+        CleanOutcome::Cleaned { removed, .. } => {
+            eprintln!("world: removed {removed} ghost record(s) before the final flush ({reason})");
+        }
+        CleanOutcome::Unchanged => {}
+        CleanOutcome::Invalid(err) => {
+            eprintln!(
+                "world: save not cleaned before the final flush ({reason}): {err}; flushing the game's bytes unchanged"
+            );
+        }
+    }
 }
 
 /// The save-settle gate for post-save ghost cleaning: reused the trade code's [`SaveGate`] so both
@@ -304,5 +347,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_configured_backup_dir_also_leaves_the_save_untouched() {
+        let dir = TempDir::new("no-backup-dir");
+        let sav = dir.file("game.sav");
+        std::fs::write(&sav, b"before").unwrap();
+        let out = start_save_with(&sav, None, |path| {
+            std::fs::write(path, b"cleaned").unwrap();
+            StartClean::Cleaned { removed: 1 }
+        });
+        assert_eq!(out.backup, Ok(None));
+        assert!(matches!(out.clean, StartClean::Refused(_)));
+        assert_eq!(std::fs::read(sav).unwrap(), b"before");
+    }
+
+    #[test]
+    fn verifier_no_clean_after_failed_backup() {
+        let dir = TempDir::new("backup-failure");
+        let sav = dir.file("game.sav");
+        let backups = dir.file("backup");
+        std::fs::write(&sav, b"before").unwrap();
+        std::fs::write(&backups, b"ordinary file blocking the directory").unwrap();
+        let out = start_save_with(&sav, Some(&backups), |path| {
+            std::fs::write(path, b"cleaned").unwrap();
+            StartClean::Cleaned { removed: 1 }
+        });
+        assert!(out.backup.is_err());
+        assert_eq!(std::fs::read(sav).unwrap(), b"before");
     }
 }

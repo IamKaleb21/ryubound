@@ -390,6 +390,9 @@ fn run(
         }
     }
 
+    if saver.is_some() {
+        crate::shared::saveclean::clean_before_final_flush(&mut emu, "session exit");
+    }
     if let Some(saver) = saver.as_mut() {
         match saver.flush(&emu) {
             Ok(true) => {

@@ -8,8 +8,11 @@ use serde_json::{Value, json};
 
 pub use ryu_core::world::ghosts::{SPRITE_FEMALE, SPRITE_MALE};
 
-/// Emulated frames between two `pos` messages: ~8 per second at the core's 59.8 fps.
+/// Emulated frames between two changed `pos` messages: ~8 per second at the core's 59.8 fps.
 pub const POS_INTERVAL_FRAMES: u64 = 8;
+
+/// Emulated frames between unchanged position heartbeats: ~2 seconds at 60 fps.
+pub const POS_HEARTBEAT_FRAMES: u64 = 120;
 
 /// One player's published position: map/zone id and tile coordinates (not ROM-specific data).
 #[derive(Debug, Clone, PartialEq)]
@@ -123,11 +126,13 @@ impl PosKey {
     }
 }
 
-/// Change and rate filter for this player's outgoing `pos` messages: at most one every
-/// `interval` frames and only when the position changed since the last message sent.
+/// Change/rate filter and heartbeat for this player's outgoing `pos` messages: changed positions
+/// go out at most once every `interval` frames, and an unchanged position is resent every
+/// `heartbeat` frames so friends do not expire while standing still.
 #[derive(Debug, Clone)]
 pub struct PosSender {
     interval: u64,
+    heartbeat: u64,
     last_frame: Option<u64>,
     last_sent: Option<PosKey>,
 }
@@ -142,8 +147,15 @@ impl PosSender {
     /// Build a sender with an explicit interval in frames (tests use small intervals).
     #[must_use]
     pub fn with_interval(interval: u64) -> PosSender {
+        PosSender::with_intervals(interval, POS_HEARTBEAT_FRAMES)
+    }
+
+    /// Build a sender with explicit change interval and unchanged heartbeat, in frames.
+    #[must_use]
+    pub fn with_intervals(interval: u64, heartbeat: u64) -> PosSender {
         PosSender {
             interval: interval.max(1),
+            heartbeat: heartbeat.max(1),
             last_frame: None,
             last_sent: None,
         }
@@ -157,16 +169,17 @@ impl PosSender {
     }
 
     /// Observe the local position at `frame`: the JSON message to send when the position changed
-    /// and the interval allows it, `None` otherwise.
+    /// (rate-limited by `interval`) or when an unchanged heartbeat is due, `None` otherwise.
     pub fn observe(&mut self, frame: u64, pos: &Pos) -> Option<String> {
         let key = PosKey::of(pos);
-        if self.last_sent == Some(key) {
-            return None;
-        }
-        if let Some(last) = self.last_frame
-            && frame.saturating_sub(last) < self.interval
-        {
-            return None;
+        if let Some(last) = self.last_frame {
+            let elapsed = frame.saturating_sub(last);
+            if elapsed < self.interval {
+                return None;
+            }
+            if self.last_sent == Some(key) && elapsed < self.heartbeat {
+                return None;
+            }
         }
         self.last_frame = Some(frame);
         self.last_sent = Some(key);
@@ -343,6 +356,22 @@ mod tests {
 
         sender.reset();
         assert!(sender.observe(18, &c).is_some(), "reset sends the same position again");
+    }
+
+    #[test]
+    fn a_stationary_sender_heartbeats_every_two_seconds() {
+        let mut sender = PosSender::with_intervals(8, 120);
+        let a = sample();
+        assert!(sender.observe(0, &a).is_some(), "first position");
+        assert_eq!(sender.observe(8, &a), None);
+        assert_eq!(sender.observe(119, &a), None, "unchanged before the heartbeat");
+        assert!(sender.observe(120, &a).is_some(), "unchanged heartbeat at ~2 s");
+        assert_eq!(sender.observe(128, &a), None);
+        assert!(sender.observe(240, &a).is_some());
+        let mut b = a.clone();
+        b.x = 9.0;
+        assert_eq!(sender.observe(244, &b), None, "change still rate-limited");
+        assert!(sender.observe(248, &b).is_some(), "change sent after interval");
     }
 
     #[test]

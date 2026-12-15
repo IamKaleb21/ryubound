@@ -18,7 +18,7 @@ use super::romcache;
 use super::saveclean::{self, CleanOutcome, SettleClean};
 use crate::emu::net::{self, Direct, Incoming};
 use crate::emu::ram::{PartyLayout, layout_for_game_code};
-use crate::emu::sram::{Saver, write_save_ram};
+use crate::emu::sram::Saver;
 use crate::emu::{ram_view, report, write_ram};
 use crate::hub::Hub;
 use crate::trade::executor::{self, ZoneTable};
@@ -53,6 +53,21 @@ impl From<&Pos> for super::ghost::FriendPos {
 /// connection, so another window of the same player or a viewer can echo it back).
 fn accept_envelope(local_name: &str, envelope: &PosEnvelope) -> Option<(String, super::ghost::FriendPos)> {
     accept_pos(local_name, envelope).then(|| (envelope.player.clone(), (&envelope.pos).into()))
+}
+
+/// The zone this session may act on: only when the in-field gate holds AND the local player's
+/// zone is named by the ROM's zone table (a save-preview/Continue screen can hold field RAM
+/// before the player is actually in the map).
+fn field_zone_with(
+    in_field: bool,
+    local_zone: Option<u32>,
+    named: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if !in_field {
+        return None;
+    }
+    let zone = local_zone?;
+    named(zone).then_some(zone)
 }
 
 /// Everything the shared world needs on the emulator thread for one session.
@@ -131,10 +146,17 @@ impl WorldRuntime {
         relay_texts: &[String],
     ) {
         for text in relay_texts {
-            if let Incoming::Pos(envelope) = net::classify_incoming(text)
-                && let Some((name, friend)) = accept_envelope(&self.local_name, &envelope)
-            {
-                self.driver.observe_pos(&name, friend, frame);
+            match net::classify_incoming(text) {
+                Incoming::Pos(envelope) => {
+                    if let Some((name, friend)) = accept_envelope(&self.local_name, &envelope) {
+                        self.driver.observe_pos(&name, friend, frame);
+                    }
+                }
+                _ => {
+                    if let Some(online) = net::presence_online(text) {
+                        self.driver.retain_online(&online);
+                    }
+                }
             }
         }
 
@@ -153,11 +175,15 @@ impl WorldRuntime {
                 .is_ok();
             (ok, pos::read_local_player(view.data))
         };
-        let field_zone = if in_field {
-            local.as_ref().map(|player| player.zone)
-        } else {
-            None
-        };
+        let field_zone = field_zone_with(
+            in_field,
+            local.as_ref().map(|player| player.zone),
+            |zone| {
+                u16::try_from(zone)
+                    .ok()
+                    .is_some_and(|zone| self.places.as_ref().is_some_and(|places| places.name(zone).is_some()))
+            },
+        );
 
         let shown = if active {
             if field_zone.is_some()
@@ -211,12 +237,8 @@ impl WorldRuntime {
     }
 
     fn clean_settled_save(&mut self, emu: &mut Emulator, saver: &mut Option<Saver>) {
-        match saveclean::plan_clean(emu.save_ram()) {
-            CleanOutcome::Cleaned { bytes, removed } => {
-                if let Err(err) = write_save_ram(emu, &bytes) {
-                    eprintln!("world: cannot write the cleaned save into the core: {err}");
-                    return;
-                }
+        match saveclean::clean_core_save(emu) {
+            CleanOutcome::Cleaned { removed, .. } => {
                 if let Some(saver) = saver.as_mut() {
                     match saver.flush(emu) {
                         Ok(true) => {
@@ -287,6 +309,18 @@ mod tests {
         assert_eq!(friend_pos.zone, 443);
         assert_eq!(friend_pos.x, 8.5);
         assert_eq!(friend_pos.sprite, 240);
+    }
+
+    #[test]
+    fn only_a_named_zone_in_the_field_can_publish_pos() {
+        assert_eq!(field_zone_with(true, Some(443), |z| z == 443), Some(443));
+        assert_eq!(
+            field_zone_with(true, Some(443), |_| false),
+            None,
+            "a zone the ROM table does not name is never published"
+        );
+        assert_eq!(field_zone_with(false, Some(443), |_| true), None);
+        assert_eq!(field_zone_with(true, None, |_| true), None);
     }
 
     #[test]

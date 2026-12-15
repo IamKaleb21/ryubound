@@ -15,8 +15,10 @@ use super::pos::{
     OBJECT_UID, OBJECT_WORLD_X, OBJECT_WORLD_Y,
 };
 
-/// Friends who sent no position in this many emulated frames (~5 s at 59.8 fps) leave their slot.
-pub const RECENT_FRAMES: u64 = 300;
+/// Friends who sent no position in this many emulated frames (~10 s at 60 fps) leave their slot;
+/// an unchanged friend is kept alive by the `pos` heartbeat, and a relay `presence` can end the
+/// ghost sooner.
+pub const RECENT_FRAMES: u64 = 600;
 
 /// Walking speed: one tile per 16 emulated frames.
 pub const WALK_SPEED: f64 = 1.0 / 16.0;
@@ -124,6 +126,29 @@ impl GhostDriver {
         self.friends.insert(name.to_string(), Seen { pos, frame });
     }
 
+    /// Remove a friend immediately (relay presence said they left).
+    pub fn friend_left(&mut self, name: &str) {
+        self.friends.remove(name);
+        for slot in &mut self.assigned {
+            if slot.as_deref() == Some(name) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Keep only friends still present in the relay's online list.
+    pub fn retain_online(&mut self, online: &[String]) {
+        let leaving: Vec<String> = self
+            .friends
+            .keys()
+            .filter(|name| !online.iter().any(|present| present == *name))
+            .cloned()
+            .collect();
+        for name in leaving {
+            self.friend_left(&name);
+        }
+    }
+
     /// Assign recent friends to slots 0..2: sorted by name on a free slot, keeping a friend's
     /// slot while it stays recent. A 4th recent friend gets no slot and is logged once.
     pub fn slots(&mut self, frame: u64) -> [Option<String>; FRIEND_SLOTS] {
@@ -165,13 +190,15 @@ impl GhostDriver {
 
     /// One frame in the field at `zone` (`None` when the in-field rule fails): every ghost object
     /// gets its world position and facing; friends on another map and unused slots sit at the
-    /// sentinel; leaving the field hides any visible ghost and then writes nothing.
+    /// sentinel. When the field gate fails nothing is written (ghosts stay at the sentinel and the
+    /// array is rebuilt on the next map load).
     pub fn step(&mut self, frame: u64, zone: Option<u32>) -> GhostUpdate {
         let Some(zone) = zone else {
             self.in_field = false;
             self.last_zone = None;
+            self.current = [Current::sentinel(); GHOST_COUNT];
             return GhostUpdate {
-                writes: self.hide_all(),
+                writes: Vec::new(),
                 shown: Vec::new(),
             };
         };
@@ -363,16 +390,17 @@ mod tests {
             driver.slots(200),
             [Some("ana".into()), Some("bea".into()), Some("carla".into())]
         );
-        // ana expires (last seen frame 0); dani is recent and takes the free slot; the others stay.
-        driver.observe_pos("bea", friend(443, 1.0, 1.0, 240), 200);
-        driver.observe_pos("carla", friend(443, 1.0, 1.0, 240), 200);
-        driver.observe_pos("dani", friend(443, 1.0, 1.0, 240), 200);
+        // ana expires after 10 s of silence (last seen frame 0); dani is recent and takes the free
+        // slot; the others stay.
+        driver.observe_pos("bea", friend(443, 1.0, 1.0, 240), 500);
+        driver.observe_pos("carla", friend(443, 1.0, 1.0, 240), 500);
+        driver.observe_pos("dani", friend(443, 1.0, 1.0, 240), 500);
         assert_eq!(
-            driver.slots(301),
+            driver.slots(601),
             [Some("dani".into()), Some("bea".into()), Some("carla".into())]
         );
         // Long silence leaves every slot empty.
-        assert_eq!(driver.slots(1000), [None, None, None]);
+        assert_eq!(driver.slots(1201), [None, None, None]);
     }
 
     #[test]
@@ -452,17 +480,21 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_field_hides_the_ghosts_once_and_then_stops_writing() {
+    fn failing_the_field_gate_writes_nothing_at_all() {
         let mut driver = GhostDriver::new();
         driver.observe_pos("ana", friend(443, 10.0, 10.0, 239), 0);
-        driver.step(0, Some(443));
+        assert_eq!(driver.step(0, Some(443)).writes.len(), GHOST_COUNT);
 
         let hidden = driver.step(1, None);
-        let ghost = write_of(&hidden.writes, 0xc0);
-        assert_eq!((ghost.x, ghost.y), (SENTINEL_TILE, SENTINEL_TILE));
-        let stopped = driver.step(2, None);
-        assert!(stopped.writes.is_empty(), "no writes while out of the field");
-        assert!(stopped.shown.is_empty());
+        assert!(hidden.writes.is_empty(), "no writes while the field gate fails");
+        assert!(hidden.shown.is_empty());
+        let still_none = driver.step(2, None);
+        assert!(still_none.writes.is_empty());
+
+        // Back in the field the ghosts are rebuilt from the sentinel.
+        let back = driver.step(3, Some(443));
+        assert_eq!(back.writes.len(), GHOST_COUNT);
+        assert_eq!(write_of(&back.writes, 0xc0).x, 10.0);
 
         let mut fresh = GhostDriver::new();
         assert!(fresh.deactivate().is_empty(), "an inactive driver writes nothing");
@@ -471,6 +503,24 @@ mod tests {
         let writes = fresh.deactivate();
         assert_eq!(
             (write_of(&writes, 0xc0).x, write_of(&writes, 0xc0).y),
+            (SENTINEL_TILE, SENTINEL_TILE)
+        );
+    }
+
+    #[test]
+    fn a_friend_expires_after_ten_seconds_or_immediately_when_presence_says_left() {
+        let mut driver = GhostDriver::new();
+        driver.observe_pos("ana", friend(443, 10.0, 10.0, 239), 0);
+        assert_eq!(driver.step(600, Some(443)).shown, vec!["ana".to_string()]);
+        assert!(driver.step(601, Some(443)).shown.is_empty(), "expired after 10 s");
+
+        driver.observe_pos("ana", friend(443, 10.0, 10.0, 239), 700);
+        assert_eq!(driver.step(700, Some(443)).shown, vec!["ana".to_string()]);
+        driver.retain_online(&["bea".to_string()]);
+        let after = driver.step(701, Some(443));
+        assert!(after.shown.is_empty(), "presence removed the friend immediately");
+        assert_eq!(
+            (write_of(&after.writes, 0xc0).x, write_of(&after.writes, 0xc0).y),
             (SENTINEL_TILE, SENTINEL_TILE)
         );
     }
@@ -660,5 +710,19 @@ mod tests {
         assert_eq!(tiles_to_fixed(200.0), 0x00C8_0000);
         assert_eq!(tiles_to_fixed(0.0), 0);
         assert_eq!(tiles_to_fixed(-1.0), 0);
+    }
+
+    #[test]
+    fn verifier_stationary_players_do_not_vanish() {
+        let p = crate::shared::pos::Pos { zone: 443, x: 10.0, y: 10.0,
+            facing: 2, sprite: 240, moving: false };
+        let mut sender = crate::shared::pos::PosSender::new();
+        let mut driver = GhostDriver::new();
+        for frame in 0..=301 {
+            if sender.observe(frame, &p).is_some() {
+                driver.observe_pos("ana", friend(443, p.x, p.y, p.sprite), frame);
+            }
+            assert_eq!(driver.step(frame, Some(443)).shown, ["ana"], "frame {frame}");
+        }
     }
 }

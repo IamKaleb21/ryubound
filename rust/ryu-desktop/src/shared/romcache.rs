@@ -5,7 +5,8 @@
 //! `$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-<patch format version>.nds`, written
 //! to a temporary file and renamed into place. A session that finds a complete image reuses it.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -38,12 +39,61 @@ pub fn source_sha256(path: &Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A cached image is complete when it exists, has the source ROM's exact length (an image is
-/// always the same size as its source; writes are atomic through a temporary file) and keeps the
-/// source's ARM9/ARM7 binaries byte-identical.
+/// The sidecar with the SHA-256 of the full cached image, written atomically after the image.
+#[must_use]
+pub fn cache_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// Lowercase SHA-256 of bytes in memory.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write `bytes` atomically with a unique temporary name next to `path` (two sessions building
+/// the same cache entry cannot collide), then rename it over `path`.
+fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+/// A cached image is complete when it exists, has the source ROM's exact length, keeps the
+/// source's ARM9/ARM7 binaries byte-identical, and its full SHA-256 matches the sidecar written
+/// with it.
 fn cache_is_complete(path: &Path, source: &Path, source_len: u64) -> bool {
     let exists = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == source_len);
-    exists && cache_code_matches(source, path, source_len)
+    if !exists || !cache_code_matches(source, path, source_len) {
+        return false;
+    }
+    let Ok(sidecar) = std::fs::read_to_string(cache_sidecar(path)) else {
+        return false;
+    };
+    let expected = sidecar.trim();
+    if expected.len() != 64 {
+        return false;
+    }
+    source_sha256(path).is_ok_and(|actual| actual == expected)
 }
 
 /// The `(offset, size)` a header describes for one executable region, if nonzero.
@@ -154,7 +204,9 @@ pub fn ensure_cached(
     verify_code_regions(&bytes, &patched)?;
     std::fs::create_dir_all(cache_dir)
         .map_err(|err| format!("cannot create {}: {err}", cache_dir.display()))?;
-    crate::emu::sram::write_atomic(&path, &patched)?;
+    write_atomic_unique(&path, &patched)?;
+    let sidecar = cache_sidecar(&path);
+    write_atomic_unique(&sidecar, format!("{}\n", sha256_hex(&patched)).as_bytes())?;
     Ok(path)
 }
 
@@ -342,5 +394,72 @@ mod tests {
             .unwrap_or_default();
         assert!(entries.is_empty(), "no cache file or tmp left: {entries:?}");
         assert_eq!(std::fs::read(&source).expect("source"), original);
+    }
+
+    #[test]
+    fn a_cache_without_its_sha256_sidecar_is_rebuilt() {
+        let dir = TempDir::new("cache-sidecar");
+        let source = dir.file("source.nds");
+        std::fs::write(&source, b"source-rom-bytes").unwrap();
+        let cache = dir.file("cache");
+        let calls = std::cell::Cell::new(0u32);
+        let mut patch = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+            calls.set(calls.get() + 1);
+            Ok(bytes.to_vec())
+        };
+        let path = ensure_cached(&source, &cache, 3, &mut patch).unwrap();
+        assert!(cache_sidecar(&path).is_file(), "sidecar written after the image");
+        std::fs::write(cache_sidecar(&path), b"stale").unwrap();
+        ensure_cached(&source, &cache, 3, &mut patch).unwrap();
+        assert_eq!(calls.get(), 2, "mismatched sidecar forces a rebuild");
+        assert_eq!(
+            std::fs::read_to_string(cache_sidecar(&path)).unwrap().trim(),
+            sha256_hex(&std::fs::read(&path).unwrap())
+        );
+    }
+
+    #[test]
+    fn concurrent_builds_use_unique_temp_names_and_leave_no_temp_files() {
+        let dir = TempDir::new("cache-concurrent");
+        let source = dir.file("source.nds");
+        std::fs::write(&source, b"source-rom-bytes").unwrap();
+        let cache = dir.file("cache");
+        let source_a = source.clone();
+        let cache_a = cache.clone();
+        let source_b = source;
+        let cache_b = cache.clone();
+        let a = std::thread::spawn(move || {
+            ensure_cached(&source_a, &cache_a, 3, |bytes| Ok(bytes.to_vec()))
+        });
+        let b = std::thread::spawn(move || {
+            ensure_cached(&source_b, &cache_b, 3, |bytes| Ok(bytes.to_vec()))
+        });
+        let pa = a.join().unwrap().expect("thread a");
+        let pb = b.join().unwrap().expect("thread b");
+        assert_eq!(pa, pb);
+        assert!(cache_sidecar(&pa).is_file());
+        for entry in std::fs::read_dir(&cache).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "temp file left behind: {name}");
+        }
+    }
+
+    #[test]
+    fn verifier_rebuild_same_size_cache_with_altered_payload() {
+        let dir = TempDir::new("cache-payload");
+        let source = dir.file("source.nds");
+        let cache = dir.file("cache");
+        std::fs::write(&source, [0u8; 512]).unwrap();
+        let patch = |src: &[u8]| {
+            let mut out = src.to_vec();
+            out[400] = 7;
+            Ok(out)
+        };
+        let path = ensure_cached(&source, &cache, 3, patch).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[400] = 8;
+        std::fs::write(&path, bytes).unwrap();
+        ensure_cached(&source, &cache, 3, patch).unwrap();
+        assert_eq!(std::fs::read(path).unwrap()[400], 7);
     }
 }

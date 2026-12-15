@@ -24,8 +24,14 @@ pub struct Config {
     /// The friend's address, as typed (kept verbatim; normalized before Play).
     pub join: String,
     /// Whether the shared world (friends shown as ghosts) is on for the session. Defaults to true;
-    /// a config file from before this key loads with true.
+    /// a config file from before this key loads with true, and a page form that omits the field
+    /// deserializes with true.
+    #[serde(default = "default_shared_world")]
     pub shared_world: bool,
+}
+
+fn default_shared_world() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -452,6 +458,21 @@ mod tests {
             rom_cache_dir_in(Path::new("/xdg/cache")),
             PathBuf::from("/xdg/cache/ryubound/rom")
         );
+    }
+
+    #[test]
+    fn a_page_form_without_shared_world_deserializes_as_on() {
+        let form: Config = serde_json::from_str(
+            r#"{"rom":"/games/g.nds","sav":null,"name":"Ash","host":true,"join":""}"#,
+        )
+        .expect("a form without shared_world must deserialize");
+        assert!(form.shared_world, "missing shared_world means on");
+        assert_eq!(form.name, "Ash");
+        let off: Config = serde_json::from_str(
+            r#"{"rom":null,"sav":null,"name":"Ash","host":false,"join":"","shared_world":false}"#,
+        )
+        .expect("explicit false");
+        assert!(!off.shared_world);
     }
 
     #[test]

@@ -56,6 +56,22 @@ pub enum Incoming {
     Pos(crate::shared::pos::PosEnvelope),
 }
 
+/// The online names of a relay `presence` text, or `None` when the text is not a presence
+/// message. Used by the shared world to end a friend's ghost as soon as presence says they left.
+pub fn presence_online(text: &str) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type")?.as_str()? != "presence" {
+        return None;
+    }
+    let online = value.get("online")?.as_array()?;
+    Some(
+        online
+            .iter()
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
 /// One `world` status message: whether the shared world is on, whether the patched ROM made it
 /// available, and which friends are shown now.
 pub fn world_message(on: bool, available: bool, shown: &[String]) -> String {
@@ -390,6 +406,16 @@ mod tests {
         ] {
             assert_eq!(classify_incoming(page), Incoming::Page(page.to_string()), "{page}");
         }
+    }
+
+    #[test]
+    fn presence_names_online_players() {
+        assert_eq!(
+            presence_online(r#"{"type":"presence","room":"r","online":["ana","beto"]}"#),
+            Some(vec!["ana".to_string(), "beto".to_string()])
+        );
+        assert_eq!(presence_online(r#"{"type":"snapshot","room":"r","players":{}}"#), None);
+        assert_eq!(presence_online("not json"), None);
     }
 
     #[test]

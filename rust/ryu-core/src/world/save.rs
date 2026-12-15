@@ -129,7 +129,11 @@ impl std::error::Error for CleanError {}
 /// What [`clean_ghosts`] did to a save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanReport {
-    /// Ghost records removed from the snapshot (the two copies hold the same records).
+    /// Ghost records removed from the primary copy's snapshot.
+    pub primary_removed: usize,
+    /// Ghost records removed from the mirror copy's snapshot.
+    pub mirror_removed: usize,
+    /// Total records removed from both copies.
     pub removed: usize,
 }
 
@@ -213,13 +217,19 @@ pub fn clean_ghosts(save: &mut [u8]) -> Result<CleanReport, CleanError> {
     let primary_removed = clean_copy(&mut working, PRIMARY_BASE);
     let mirror_removed = clean_copy(&mut working, MIRROR_BASE);
     if primary_removed == 0 && mirror_removed == 0 {
-        return Ok(CleanReport { removed: 0 });
+        return Ok(CleanReport {
+            primary_removed: 0,
+            mirror_removed: 0,
+            removed: 0,
+        });
     }
     reseal(&mut working)?;
     validate(&working)?;
     save.copy_from_slice(&working);
     Ok(CleanReport {
-        removed: primary_removed,
+        primary_removed,
+        mirror_removed,
+        removed: primary_removed + mirror_removed,
     })
 }
 
@@ -741,7 +751,10 @@ mod tests {
         // 0xC0 is the first male slot (239): with the female sprite it is not one of ours.
         let mut save = build_save(&[record(3, 0xC0, 240, 200, 200, 2)]);
         let before = save.clone();
-        assert_eq!(clean_ghosts(&mut save), Ok(CleanReport { removed: 0 }));
+        assert_eq!(
+            clean_ghosts(&mut save),
+            Ok(CleanReport { primary_removed: 0, mirror_removed: 0, removed: 0 })
+        );
         assert_eq!(save, before, "kept and untouched");
     }
 
@@ -779,7 +792,10 @@ mod tests {
             .to_vec();
 
         let report = clean_ghosts(&mut save).expect("clean must succeed on a valid save");
-        assert_eq!(report, CleanReport { removed: 3 });
+        assert_eq!(
+            report,
+            CleanReport { primary_removed: 3, mirror_removed: 3, removed: 6 }
+        );
         assert_eq!(validate(&save), Ok(()));
 
         let expected = expected_snapshot(&[
@@ -838,7 +854,10 @@ mod tests {
         ]);
         let before = save.clone();
         let report = clean_ghosts(&mut save).expect("clean must succeed with no ghosts");
-        assert_eq!(report, CleanReport { removed: 0 });
+        assert_eq!(
+            report,
+            CleanReport { primary_removed: 0, mirror_removed: 0, removed: 0 }
+        );
         assert_eq!(save, before, "no-ghost save must not be rewritten");
     }
 
@@ -879,5 +898,23 @@ mod tests {
         if report.removed == 0 {
             assert_eq!(img, original);
         }
+    }
+
+    #[test]
+    fn verifier_mirror_only_removal_reports_change() {
+        let mut save = build_save(&[]);
+        save[MIRROR + SNAP_OFF_T..MIRROR + SNAP_OFF_T + SNAP_RECORD_LEN_T]
+            .copy_from_slice(&record(3, 0xc1, 240, 200, 200, 0));
+        let start = MIRROR + SNAP_OFF_T;
+        let crc = test_crc16(&save[start..start + SNAP_LEN_T]);
+        write_u16_at(&mut save, MIRROR + SNAP_FOOTER_T, crc);
+        write_u16_at(&mut save, MIRROR + TABLE_OFF_T + SNAP_BLOCK_T * 2, crc);
+        let start = MIRROR + TABLE_OFF_T;
+        let crc = test_crc16(&save[start..start + TABLE_LEN_T]);
+        write_u16_at(&mut save, MIRROR + TABLE_CRC_OFF_T, crc);
+        validate(&save).unwrap();
+        let report = clean_ghosts(&mut save).unwrap();
+        validate(&save).unwrap();
+        assert_ne!(report.removed, 0);
     }
 }

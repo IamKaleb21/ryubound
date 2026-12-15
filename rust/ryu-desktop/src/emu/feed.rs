@@ -66,14 +66,21 @@ fn drain(out: &Receiver<String>, hub: &Hub) {
 /// Route the relay texts that arrived: trade envelopes (`from`/`undelivered` carrying `{trade}`)
 /// come back for the trade engine; everything else goes to the page unchanged.
 fn route_relay(inbox: &Receiver<String>, hub: &Hub) -> Vec<String> {
-    let mut trades = Vec::new();
+    let mut events = Vec::new();
     while let Ok(text) = inbox.try_recv() {
         match net::classify_incoming(&text) {
-            net::Incoming::Trade(_) | net::Incoming::Pos(_) => trades.push(text),
-            net::Incoming::Page(text) => hub.publish_text(text),
+            net::Incoming::Trade(_) | net::Incoming::Pos(_) => events.push(text),
+            net::Incoming::Page(page) => {
+                // Presence still reaches the page unchanged, and also the shared world so a
+                // friend's ghost can disappear as soon as presence says they left.
+                if net::presence_online(&page).is_some() {
+                    events.push(page.clone());
+                }
+                hub.publish_text(page);
+            }
         }
     }
-    trades
+    events
 }
 
 /// The state feed of one session: the reader thread reads the game out of a RAM copy, and the
@@ -261,9 +268,10 @@ mod tests {
             .expect("send");
         tx.send(r#"{"type":"presence","room":"r","online":["ana"]}"#.into())
             .expect("send");
-        let trades = route_relay(&rx, &hub);
-        assert_eq!(trades.len(), 1);
-        assert!(trades[0].contains(r#""kind":"offer""#));
+        let events = route_relay(&rx, &hub);
+        assert_eq!(events.len(), 2, "trade and presence reach the emulator side");
+        assert!(events.iter().any(|e| e.contains(r#""kind":"offer""#)));
+        assert!(events.iter().any(|e| e.contains(r#""type":"presence""#)));
         match hub.next_event(Duration::from_millis(10)) {
             Some(crate::hub::Event::Text(text)) => {
                 assert_eq!(text, r#"{"type":"presence","room":"r","online":["ana"]}"#)

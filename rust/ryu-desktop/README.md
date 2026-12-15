@@ -282,33 +282,43 @@ fields) still draw: the missing parts simply say nothing.
 
 Every session patches a cached copy of the ROM so the game itself spawns six hidden ghost NPCs
 (three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
-modified. The patched image lives at
-`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-3.nds` (written atomically and reused
-when complete). All reads of tables, names, places and trade validation still use the source ROM.
-If patching fails, the session starts with the source ROM and the shared world is disabled
+modified. The patched image is **for DS mode only**: it moves NTR content, so the DSi extended
+header digests/hashes no longer match (the DSi data regions themselves are preserved). It lives at
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-3.nds` (written atomically with a SHA-256
+sidecar; reused only when the sidecar matches the file's full hash and the ARM9/ARM7 bytes still
+match the source). All reads of tables, names, places and trade validation still use the source
+ROM. If patching fails, the session starts with the source ROM and the shared world is disabled
 (`world` status `available:false`).
 
 * **Positions.** While the in-field signal holds (the trade safe-state rule), the local player at
   `0x02280C40` and its object's sprite are read and sent over the relay as contract L15
-  `pos` messages, at most every 8 frames and only when something changed. Incoming relay `pos`
+  `pos` messages: changed positions at most every 8 frames, and an unchanged position is repeated
+  as a heartbeat every ~2 seconds so stationary friends do not expire. Incoming relay `pos`
   broadcasts go to the ghost driver; a `pos` whose `player` equals this session's own relay name
   is ignored (the relay only excludes the sender's connection, so another window of the same name
-  or a viewer can echo it back).
+  or a viewer can echo it back). A friend's ghost expires after ~10 s of silence, or immediately
+  when relay `presence` no longer lists them.
 * **Ghosts.** Recent friends get a stable slot 0–2 (sorted by name when free; a 4th is logged and
-  not shown). Each slot uses the ghost entry whose sprite matches the friend's. In the field the
-  driver writes only the live ghost object's facing words (`+0x1C/+0x1E/+0x20`) and 16.16 world
-  position (`+0x48`/`+0x50`), never its grid (`+0x40/+0x42/+0x44`, which stays at the sentinel
-  tile), and re-finds the array entry by uid every frame. On the same zone the ghost walks toward
-  the friend at one tile per 16 frames and snaps beyond ~4 tiles; otherwise and for unused slots
-  it sits at the sentinel (off-screen). Leaving the field hides the ghosts once and stops
-  writing. The first map after Continue shows no ghosts until a map change: Continue restores the
-  saved object snapshot, which holds no ghost entries.
-* **Save cleaning.** At session start, after the backup, the `.sav` is cleaned on a copy with
-  `ryu_core::world::save::clean_ghosts` and written back atomically only when records were removed
-  and the result validates; an invalid save is left untouched and reported. After every in-game
-  save, once the battery save settles (the same `SaveGate` window as the trade check), the core's
-  save RAM is cleaned the same way and flushed through `sram::Saver`. Cleaning runs before the
-  trade settle check; it never touches the party/boxes regions the trade check reads.
+  not shown). Each slot uses the ghost entry whose sprite matches the friend's; a live ghost object
+  is found by **uid AND the slot's sprite** (`+0x0C` and `+0x10`), never by uid alone (the follower
+  shares the old `0xF0` id). In the field the driver writes only the live ghost object's facing
+  words (`+0x1C/+0x1E/+0x20`) and 16.16 world position (`+0x48`/`+0x50`), never its grid
+  (`+0x40/+0x42/+0x44`, which stays at the sentinel tile), and re-finds the array entry every
+  frame. On the same zone the ghost glides toward the friend at one tile per 16 frames and snaps
+  beyond ~4 tiles; otherwise and for unused slots it sits at the sentinel (off-screen). When the
+  field gate fails nothing is written (ghosts stay at the sentinel until the next field/map load).
+  **Known limits:** the first map after Continue shows no ghosts until a map change (Continue
+  restores the saved object snapshot, which holds no ghost entries), and the data-only ghosts
+  glide without leg animation (they face the friend's direction but do not cycle walking frames).
+* **Save cleaning.** At session start, after a successful backup (and only when a backup directory
+  is configured), the `.sav` is cleaned on a copy with `ryu_core::world::save::clean_ghosts` and
+  written back atomically only when records were removed from either copy and the result
+  validates; a failed backup, absent backup directory, or invalid save leaves the file untouched
+  and is reported. After every in-game save, once the battery save settles (the same `SaveGate`
+  window as the trade check), the core's save RAM is cleaned the same way and flushed through
+  `sram::Saver`; every final flush (quit, session stop/exit, headless exit) cleans the core's save
+  RAM first and flushes the game's bytes unchanged if the clean cannot validate. Cleaning runs
+  before the trade settle check; it never touches the party/boxes regions the trade check reads.
 * **Switch.** `set_shared_world {on: bool}` (Tauri command) flips the running session; `world`
   status messages report the change.
 
