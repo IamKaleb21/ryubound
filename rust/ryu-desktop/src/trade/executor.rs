@@ -39,8 +39,23 @@ pub fn pid_of(slot: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// The PIDs of the active party slots, or `None` when the party is not readable.
+#[must_use]
+pub fn party_pids(ram: &[u8], layout: PartyLayout) -> Option<Vec<u32>> {
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = ram::read_party(&view, layout).ok()?;
+    if !(1..=6).contains(&dump.count) {
+        return None;
+    }
+    let active = usize::try_from(dump.count).ok()?.min(ram::PARTY_SLOT_COUNT);
+    dump.slots[..active].iter().map(|slot| pid_of(slot)).collect()
+}
+
 /// The per-frame state signature: readable party (pointer and count), known battle off, and a
 /// set-up overworld zone.
+///
+/// Part B replaces this single function with the positive in-field RAM signal; `safe_to_write` and
+/// `StableGate` both read it.
 pub(super) fn frame_state(
     ram: &[u8],
     layout: PartyLayout,
@@ -124,14 +139,39 @@ pub fn plan_write(
     })
 }
 
-/// Journal the trade, write the bytes, read them back, then mark the journal written.
+/// Write the bytes of a trade whose `prepared` record is durably in the journal, read them back,
+/// then mark the journal written. A trade with no durable prepared record is refused before RAM is
+/// touched.
 pub fn execute<R: RamAccess>(
     journal: &Journal,
     entry: &Entry,
     plan: &WritePlan,
     ram: &mut R,
 ) -> Result<(), String> {
-    journal.ensure(entry)?;
+    let latest = journal
+        .latest(&entry.id)?
+        .ok_or_else(|| format!("no prepared journal record for {}", entry.id))?;
+    if latest.phase != JournalPhase::Prepared {
+        return Err(format!(
+            "the journal record for {} is not prepared",
+            entry.id
+        ));
+    }
+    if latest.partner != entry.partner
+        || latest.slot != entry.slot
+        || latest.given_pid != entry.given_pid
+        || latest.given_bytes != entry.given_bytes
+        || latest.received_pid != entry.received_pid
+        || latest.received_bytes != entry.received_bytes
+        || latest.received_slot != entry.received_slot
+        || latest.role != entry.role
+        || latest.save != entry.save
+    {
+        return Err(format!(
+            "the journal record for {} does not match this trade",
+            entry.id
+        ));
+    }
     ram.write(plan.addr, &plan.bytes)?;
     let back = ram
         .read(plan.addr, plan.bytes.len())
@@ -147,7 +187,7 @@ pub fn execute<R: RamAccess>(
 }
 
 /// True when the party holds the received PID and not the given PID: the state a battery save
-/// may commit.
+/// may commit. Part B replaces this single function with the check against the flushed `.sav`.
 pub fn save_eligible(ram: &[u8], layout: PartyLayout, entry: &Entry) -> Result<bool, String> {
     let view = RamView::new(ram, RamSource::MemoryMap);
     let dump = ram::read_party(&view, layout)
@@ -268,6 +308,8 @@ mod tests {
             given_bytes: slot_bytes(pid_give, 25),
             received_pid: pid_get,
             received_bytes: slot_bytes(pid_get, 25),
+            received_slot: 1,
+            role: crate::trade::protocol::Role::Proposer,
         }
     }
 
@@ -429,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn the_journal_is_appended_before_the_ram_write_and_marked_after_verify() {
+    fn the_journal_is_prepared_before_the_ram_write_and_marked_after_verify() {
         let dir = TempDir::new("executor-order");
         let journal = Journal::new(dir.file("trades.jsonl"));
         let ram_bytes = safe_ram(&[0x1111, 0x2222]);
@@ -439,7 +481,23 @@ mod tests {
             slot: 0,
             bytes: job.received_bytes.to_vec(),
         };
-        let entry = Entry::pending(&job);
+        let save = crate::trade::identity::SaveIdentity {
+            path: "/games/copy.sav".into(),
+            tid: 7,
+            sid: 9,
+        };
+        let entry = Entry::prepared(&job, save);
+
+        // Without a durable prepared record the write is refused.
+        let mut refused = FakeRam {
+            ram: ram_bytes.clone(),
+            journal: journal.clone(),
+            phase_at_write: None,
+        };
+        assert!(execute(&journal, &entry, &plan, &mut refused).is_err());
+        assert_eq!(refused.phase_at_write, None, "no RAM write without prepared");
+
+        journal.append(&entry).expect("prepared");
         let mut fake = FakeRam {
             ram: ram_bytes,
             journal: journal.clone(),
@@ -449,15 +507,15 @@ mod tests {
 
         assert_eq!(
             fake.phase_at_write,
-            Some(JournalPhase::Pending),
-            "the journal line existed before the RAM write"
+            Some(JournalPhase::Prepared),
+            "the prepared line existed before the RAM write"
         );
         assert_eq!(
             &fake.ram[off(plan.addr)..off(plan.addr) + 220],
             job.received_bytes.as_slice(),
             "the bytes are in RAM"
         );
-        let latest = journal.entries().expect("entries").pop().expect("entry");
+        let latest = journal.latest("t1").expect("latest").expect("entry");
         assert_eq!(latest.phase, JournalPhase::Written);
     }
 
@@ -495,6 +553,9 @@ mod tests {
             received_pid: slot_received,
             received_bytes: hex_encode(&slot_bytes(slot_received, 25)),
             phase,
+            received_slot: 0,
+            role: "proposer".into(),
+            save: crate::trade::identity::SaveIdentity::default(),
         }
     }
 

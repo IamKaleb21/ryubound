@@ -227,12 +227,14 @@ fn run(
         }
     };
     let relay_sender = feed.as_ref().and_then(feed::Feed::relay_sender);
+    let save_path = config.sav.clone();
     let mut trade = config.trade.take().map(|inbox| {
         trade::TradeRuntime::new(
             &config.rom,
             Some(inbox),
             relay_sender,
             crate::trade::journal::Journal::new(crate::launcher::config::trades_file()),
+            save_path,
         )
     });
 

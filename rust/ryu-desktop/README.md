@@ -306,38 +306,72 @@ step or an ack; duplicates are ignored by `(id, kind)`; a trade with no progress
 Received bytes must decrypt with a valid checksum (through `ryu-core`'s `party5` reader) and carry
 the announced PID.
 
-### Safety: journal, stable writes, enforcement
+### Safety: journal, prepared trades, stable writes, enforcement
 
-Before any RAM write the trade is appended to `$XDG_DATA_HOME/ryubound/trades.jsonl` (one JSON line
-per event; the latest line per `id` wins):
+**Trust model.** The relay names players by the `hello` they choose: there is no account or
+authentication, so a trade assumes trusted friends in the same room. Any client can claim any name
+and send arbitrary trade bodies; the receiver still validates every raw slot (checksum, announced
+PID), enforces its own safe-state gate, reservation and cancel rules, and refuses a received PID
+that is already in its party.
+
+Before any RAM write the trade is durably recorded in `$XDG_DATA_HOME/ryubound/trades.jsonl` (one
+JSON line per event; the latest line per `id` wins), fsynced after every append. A torn final line
+(no trailing newline) is dropped before the next append:
 
 ```json
 {"id":"t1","partner":"ana","slot":0,"given_pid":286331153,"given_bytes":"...",
- "received_pid":286331154,"received_bytes":"...","phase":"pending"}
+ "received_pid":286331154,"received_bytes":"...","phase":"prepared",
+ "received_slot":2,"role":"proposer","save":{"path":"/games/copy.sav","tid":7,"sid":9}}
 ```
 
-Phases in the journal are `pending` (recorded before the RAM write), `written` (write verified by
-reading the bytes back) and `saved` (a battery-save write by `sram::Saver` persisted the party with
-the received PID and not the given PID, and no further battery-save write happened for the settle
-window). An entry that cannot meet that check stays `written` and enforcement keeps going.
+Phases in the journal are `pending` (legacy), `prepared` (durably recorded before the data ack and
+before any RAM write), `written` (RAM verified) and `saved` (a battery-save write persisted it and
+settled). Entries are bound to a save identity: the save file path plus the trainer's ID/secret ID
+(currently a stopgap read from the first party slot's decrypted OT fields), and only entries of
+the running save are enforced or restored. Trade ids are random 128-bit values; a replayed offer
+for an id already terminal or journaled never enters as a new trade, and a journaled id with
+different contents is refused.
 
-A safe state is a **stable overworld**, not merely a readable one: the party pointer, party count and
-zone must stay unchanged and the battle flag must stay off for `STABLE_FRAMES` = 180 emulated frames
-(~3 s at 59.8 fps; `trade/enforce.rs`). Both confirmed writes and enforcement use the same gate. The
-executor writes only into the primary party slot (`ptr + slots_offset + slot * 220`, never the shadow
-copy), only if that slot still holds the offered PID, and verifies the bytes read back before
-marking it written; the reporter is told to `forget` its cache so the page shows the new team.
+**Two-phase commit.** On receiving the partner's valid `data`, a side first journals `prepared`
+(both raw slots, both PIDs, both slots, partner, trade id and save identity) and fsyncs it, and
+only then sends the data `ack`. It writes RAM only after its own `prepared` is durable and the
+partner has acknowledged its data (which the partner sends only after preparing too). After
+`prepared`, `cancel` is refused by both the command and incoming messages; every prepared entry is
+completed by that player's own enforcement in this or any later session, so a lost final ack or
+`done` no longer matters for safety. Before prepare, cancel and timeout work as before. While a
+trade is open (`offered` through `prepared`), its offered slot/PID cannot be offered or answered in
+another trade; incoming `data` for a PID already in the receiver's party fails that trade before
+prepare. An `ack` or any trade message is accepted only from the trade's partner.
 
-While any journal entry for the session is not `saved`, enforcement checks every
-`ENFORCE_EVERY_FRAMES` = 120 emulated frames (~2 s) in a stable overworld: if the party holds the
-given PID and not the received PID, it re-applies the received bytes at the slot holding the given
-PID and marks the entry `written`. This is idempotent and keeps running, so a later game load that
-overwrites the primary party is healed again on the next check; a party that already holds the
-received PID, or holds neither PID, is never touched. After a battery-save write, entries whose
-party then holds the received PID and not the given PID are candidates to be marked `saved`; the
-save must settle for `SAVE_SETTLE_FRAMES` = 360 emulated frames (~6 s, longer than `Saver`'s ~5 s
-periodic check) with no further battery-save write, and the party check is repeated at settle time.
-If another battery-save write arrives the window restarts.
+A safe state is a **stable overworld**: the party pointer, party count and zone stay unchanged and
+the battle flag stays off for `STABLE_FRAMES` = 180 emulated frames (~3 s at 59.8 fps;
+`trade/enforce.rs`). Both confirmed writes and enforcement use the same gate. (This is the current
+heuristic; a positive in-field RAM signal is still pending research, so it does not yet prove the
+screen is the overworld rather than the title.) The executor writes only into the primary party
+slot (`ptr + slots_offset + slot * 220`, never the shadow copy), only if that slot still holds the
+offered PID, only when the durable `prepared` record matches, and verifies the bytes read back
+before marking the journal `written`; the reporter is told to `forget` its cache so the page shows
+the new team.
+
+While any journal entry for this save is not `saved`, enforcement checks every
+`ENFORCE_EVERY_FRAMES` = 120 emulated frames (~2 s) in a stable overworld (skipping a trade the
+protocol is still finishing): if the party holds the given PID and not the received PID, it
+re-applies the received bytes at the slot holding the given PID and marks the entry `written`. It
+is idempotent and keeps running, so a later game load that overwrites the primary party is healed
+again; a party that already holds the received PID, or holds neither PID, is never touched. After a
+battery-save write, entries of this save whose party then holds the received PID and not the given
+PID are candidates for `saved`; the save must settle for `SAVE_SETTLE_FRAMES` = 360 emulated frames
+(~6 s, longer than `Saver`'s ~5 s periodic check) with no further battery-save write, and the party
+check is repeated at settle time. If another battery-save write arrives the window restarts.
+(This currently checks live RAM after the settle; verifying `saved` against the flushed `.sav` is
+still pending research.) On exit no settle frames remain, so an entry can stay `written` until a
+later session.
+
+At session start, once the game settles in the overworld, the Binder is sent a `trade` event for
+every non-saved journal entry of this save so the save reminder appears again; an entry whose
+given PID is no longer in the party is published as `failed` with an `error` asking the player to
+put that Pokémon back in the party. No page contract change is needed: these use the existing
+`trade` event and its existing `error` field.
 
 Sprites are fetched at runtime by National Dex number from PokeAPI's public sprite tree
 (`raw.githubusercontent.com/PokeAPI/sprites`): generation-vii icons up to #807, then the HOME

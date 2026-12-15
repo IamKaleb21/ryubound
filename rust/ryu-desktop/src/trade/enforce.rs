@@ -175,6 +175,9 @@ mod tests {
             received_pid,
             received_bytes: crate::trade::hex_encode(&slot_bytes(received_pid, 25)),
             phase: JournalPhase::Written,
+            received_slot: 0,
+            role: "proposer".into(),
+            save: crate::trade::identity::SaveIdentity::default(),
         }
     }
 
@@ -284,6 +287,18 @@ mod tests {
         );
         let holds_neither = safe_ram(PTR_A, &[0x2222, 0x3333], 443);
         assert!(!executor::save_eligible(&holds_neither, layout(), &entry).expect("readable"));
+    }
+
+    #[test]
+    fn a_prepared_entry_is_enforced_without_any_partner_message() {
+        let mut entry = entry(0x1111, 0x9999);
+        entry.phase = JournalPhase::Prepared;
+        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let plan = reconcile_plan(&ram_bytes, layout(), &entry, None)
+            .expect("no error")
+            .expect("a prepared entry is completed by enforcement alone");
+        assert_eq!(plan.addr, PTR_A + layout().slots_offset);
+        assert_eq!(plan.bytes, slot_bytes(0x9999, 25));
     }
 
     #[test]

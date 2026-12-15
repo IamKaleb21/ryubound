@@ -1,28 +1,37 @@
-//! The trade journal: an append-only JSONL record of every trade before RAM is touched, so a crash
-//! or an unsaved quit can be reconciled at the next session start.
+//! The trade journal: an append-only JSONL record bound to one save, fsynced after every append.
+//! A trade is durably `prepared` before its data is acknowledged and before any RAM write; a torn
+//! final line is dropped before new lines are appended.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::identity::SaveIdentity;
 use super::protocol::WriteJob;
 
-/// The journal's own phases: `pending` (recorded before the RAM write), `written` (RAM verified),
-/// `saved` (the battery save containing it reached disk).
+fn default_role() -> String {
+    "proposer".to_string()
+}
+
+/// The journal's own phases: `pending` (legacy, before the RAM write), `prepared` (durably recorded
+/// before the data ack and before any RAM write), `written` (RAM verified), `saved` (the battery
+/// save persisted it and settled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JournalPhase {
     Pending,
+    Prepared,
     Written,
     Saved,
 }
 
-/// One journal line: the trade with this player's local slot and both records.
+/// One journal line: the trade with this player's local slot, both records and its save identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     pub partner: String,
+    /// This player's local slot that holds the given PID.
     pub slot: u8,
     pub given_pid: u32,
     /// Lowercase hex of the 220-byte raw slot given away.
@@ -31,10 +40,20 @@ pub struct Entry {
     /// Lowercase hex of the 220-byte raw slot received.
     pub received_bytes: String,
     pub phase: JournalPhase,
+    /// The partner's slot the received record came from (for display only).
+    #[serde(default)]
+    pub received_slot: u8,
+    /// `proposer` or `partner`: this player's role in the trade.
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// The save this entry belongs to; enforcement only touches entries of the running save.
+    #[serde(default)]
+    pub save: SaveIdentity,
 }
 
 impl Entry {
-    /// The pending line for a confirmed write job.
+    /// The legacy pending line for a write job (test helper).
+    #[cfg(test)]
     pub fn pending(job: &WriteJob) -> Entry {
         Entry {
             id: job.id.clone(),
@@ -45,7 +64,40 @@ impl Entry {
             received_pid: job.received_pid,
             received_bytes: super::hex_encode(&job.received_bytes),
             phase: JournalPhase::Pending,
+            received_slot: job.received_slot,
+            role: job.role.as_str().to_string(),
+            save: SaveIdentity::default(),
         }
+    }
+
+    /// The durable prepared line for a trade whose data has been received but not yet acknowledged.
+    pub fn prepared(job: &WriteJob, save: SaveIdentity) -> Entry {
+        Entry {
+            id: job.id.clone(),
+            partner: job.partner.clone(),
+            slot: job.slot,
+            given_pid: job.given_pid,
+            given_bytes: super::hex_encode(&job.given_bytes),
+            received_pid: job.received_pid,
+            received_bytes: super::hex_encode(&job.received_bytes),
+            phase: JournalPhase::Prepared,
+            received_slot: job.received_slot,
+            role: job.role.as_str().to_string(),
+            save,
+        }
+    }
+
+    fn same_trade(&self, other: &Entry) -> bool {
+        self.id == other.id
+            && self.partner == other.partner
+            && self.slot == other.slot
+            && self.given_pid == other.given_pid
+            && self.given_bytes == other.given_bytes
+            && self.received_pid == other.received_pid
+            && self.received_bytes == other.received_bytes
+            && self.received_slot == other.received_slot
+            && self.role == other.role
+            && self.save == other.save
     }
 }
 
@@ -64,8 +116,27 @@ impl Journal {
         &self.path
     }
 
-    /// Append one entry line and flush it to disk.
+    /// Drop a partial final line (no trailing newline) so the next append is a valid line.
+    fn repair_torn_tail(&self) -> Result<(), String> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("cannot read {}: {err}", self.path.display())),
+        };
+        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+            return Ok(());
+        }
+        let keep = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        crate::emu::sram::write_atomic(&self.path, &bytes[..keep])
+            .map_err(|err| format!("cannot repair {}: {err}", self.path.display()))
+    }
+
+    /// Append one entry line, flush it and fsync it to disk.
     pub fn append(&self, entry: &Entry) -> Result<(), String> {
+        self.repair_torn_tail()?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
@@ -114,10 +185,35 @@ impl Journal {
         Ok(entries)
     }
 
-    /// Append `entry` unless this id already has any line.
+    /// The latest line for one trade id, if any.
+    pub fn latest(&self, id: &str) -> Result<Option<Entry>, String> {
+        Ok(self.entries()?.into_iter().find(|entry| entry.id == id))
+    }
+
+    /// Append `entry` unless this id already has any line (test helper).
+    #[cfg(test)]
     pub fn ensure(&self, entry: &Entry) -> Result<bool, String> {
         if self.entries()?.iter().any(|e| e.id == entry.id) {
             return Ok(false);
+        }
+        self.append(entry)?;
+        Ok(true)
+    }
+
+    /// Record a prepared trade durably: append it unless the same id already holds the exact same
+    /// content (idempotent), and refuse an id whose journaled content differs.
+    pub fn ensure_prepared(&self, entry: &Entry) -> Result<bool, String> {
+        if entry.phase != JournalPhase::Prepared {
+            return Err("only a prepared entry can be recorded as prepared".to_string());
+        }
+        if let Some(existing) = self.latest(&entry.id)? {
+            if existing.same_trade(entry) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "the journal already holds trade {} with different contents",
+                entry.id
+            ));
         }
         self.append(entry)?;
         Ok(true)
@@ -157,7 +253,7 @@ impl Journal {
 mod tests {
     use super::*;
     use crate::launcher::scratch::TempDir;
-    use crate::trade::protocol::WriteJob;
+    use crate::trade::protocol::{Role, WriteJob};
     use crate::trade::test_support::slot_bytes;
 
     fn job(id: &str) -> WriteJob {
@@ -169,6 +265,16 @@ mod tests {
             given_bytes: slot_bytes(0x1111, 25),
             received_pid: 0x2222,
             received_bytes: slot_bytes(0x2222, 25),
+            received_slot: 2,
+            role: Role::Proposer,
+        }
+    }
+
+    fn identity() -> SaveIdentity {
+        SaveIdentity {
+            path: "/games/copy.sav".into(),
+            tid: 7,
+            sid: 9,
         }
     }
 
@@ -214,6 +320,50 @@ mod tests {
         assert!(journal.ensure(&entry).expect("first"));
         assert!(!journal.ensure(&entry).expect("second"));
         assert_eq!(journal.entries().expect("entries").len(), 1);
+    }
+
+    #[test]
+    fn a_torn_tail_is_repaired_before_the_next_append() {
+        let dir = TempDir::new("journal-torn");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let first = serde_json::to_string(&Entry::pending(&job("t1"))).expect("json");
+        std::fs::write(journal.path(), format!("{first}\n{{\"id\":\"torn\"")).expect("torn");
+        journal.append(&Entry::pending(&job("t2"))).expect("append");
+
+        let text = std::fs::read_to_string(journal.path()).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let ids: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Entry>(line)
+                    .expect("each line is a valid entry")
+                    .id
+            })
+            .collect();
+        assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(journal.entries().expect("entries").len(), 2);
+    }
+
+    #[test]
+    fn a_prepared_entry_roundtrips_with_its_save_identity_and_refuses_other_contents() {
+        let dir = TempDir::new("journal-prepared");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let entry = Entry::prepared(&job("t1"), identity());
+        assert!(journal.ensure_prepared(&entry).expect("first"));
+        assert!(!journal.ensure_prepared(&entry).expect("idempotent"));
+        assert_eq!(journal.latest("t1").expect("latest"), Some(entry.clone()));
+        assert_eq!(entry.phase, JournalPhase::Prepared);
+        assert_eq!(entry.save, identity());
+        assert_eq!(entry.received_slot, 2);
+        assert_eq!(entry.role, "proposer");
+
+        let mut different = entry;
+        different.given_pid = 0x9999;
+        let error = journal
+            .ensure_prepared(&different)
+            .expect_err("different contents");
+        assert!(error.contains("different contents"), "{error}");
     }
 
     #[test]

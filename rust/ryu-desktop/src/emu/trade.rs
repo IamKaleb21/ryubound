@@ -1,8 +1,9 @@
-//! The emulator thread's side of trading: page actions, relay messages, the journal, the
-//! safe-state write executor and the session-start reconcile. All RAM reads and writes go through
-//! the same [`ram_view`] and [`write_ram`] the rest of the emulator uses.
+//! The emulator thread's side of trading: page requests, relay messages, the journal, the
+//! safe-state write executor, enforcement, recovery events and the save-settle hook. All RAM reads
+//! and writes go through the same [`ram_view`] and [`write_ram`] the rest of the emulator uses.
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use retro_rs::Emulator;
@@ -16,8 +17,10 @@ use super::{ram_view, write_ram};
 use crate::hub::Hub;
 use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
 use crate::trade::executor::{self, Plan, RamAccess};
+use crate::trade::identity::{self, SaveIdentity, entries_for_save};
 use crate::trade::journal::{Entry, Journal, JournalPhase};
-use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView};
+use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView, WriteJob};
+use crate::trade::recovery;
 
 /// Access to real DS main RAM through the core's memory map / system RAM.
 struct RealRam<'a> {
@@ -44,6 +47,9 @@ pub struct TradeRuntime {
     game_code: Vec<u8>,
     battle: Option<ryu_core::battle::BattleFlag>,
     tables: Option<Value>,
+    save_path: Option<PathBuf>,
+    identity: Option<SaveIdentity>,
+    recovery_done: bool,
     stable: StableGate,
     enforcer: Enforcer,
     save_gate: SaveGate,
@@ -53,13 +59,15 @@ pub struct TradeRuntime {
 
 impl TradeRuntime {
     /// Build the runtime for one session: the ROM decides the party layout, the battle flag and the
-    /// species table received records are validated with.
+    /// species table received records are validated with; the save path is part of the save
+    /// identity that binds the journal.
     #[must_use]
     pub fn new(
         rom: &Path,
         inbox: Option<crate::trade::Inbox>,
         relay: Option<Direct>,
         journal: Journal,
+        save_path: Option<PathBuf>,
     ) -> TradeRuntime {
         let game_code = report::game_code(rom).unwrap_or_default();
         let layout = ram::layout_for_game_code(&game_code);
@@ -67,9 +75,13 @@ impl TradeRuntime {
         let tables = ryu_core::names::species_table(rom)
             .ok()
             .map(|sp5| json!({ "sp5": sp5 }));
+        let mut engine = Engine::new(tables.clone());
+        if let Ok(entries) = journal.entries() {
+            engine.note_journaled(entries.into_iter().map(|entry| entry.id));
+        }
         eprintln!("trade: journal at {}", journal.path().display());
         TradeRuntime {
-            engine: Engine::new(tables.clone()),
+            engine,
             journal,
             inbox,
             relay,
@@ -77,6 +89,9 @@ impl TradeRuntime {
             game_code,
             battle,
             tables,
+            save_path,
+            identity: None,
+            recovery_done: false,
             stable: StableGate::new(),
             enforcer: Enforcer::new(),
             save_gate: SaveGate::new(),
@@ -85,10 +100,7 @@ impl TradeRuntime {
         }
     }
 
-    /// One tick of the emulator loop: take relay trade texts and page actions, tick the protocol,
-    /// enforce unsaved journal entries and write confirmed trades only in a stable overworld, settle
-    /// battery saves, and send the page the trades snapshot when it connects. Returns `true` when
-    /// the reporter should re-read the game.
+    /// One tick of the emulator loop. Returns `true` when the reporter should re-read the game.
     pub fn pump(
         &mut self,
         emu: &mut Emulator,
@@ -100,19 +112,25 @@ impl TradeRuntime {
         let now = self.started.elapsed();
         let mut refresh = false;
 
+        if let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) {
+            self.engine.set_party_pids(&pids);
+        }
         for text in relay_texts {
             if let net::Incoming::Trade(trade) = net::classify_incoming(&text) {
-                self.handle_relay(trade, hub, now);
+                self.handle_relay(trade, emu, hub, now);
             }
         }
         if let Some(inbox) = &self.inbox {
-            for action in inbox.actions() {
-                let effects = self.handle_action(action, emu, feed.as_ref(), now);
-                self.publish(hub, effects);
+            for request in inbox.requests() {
+                let (result, effects) = self.handle_action(request.action, emu, feed.as_ref(), now);
+                self.apply_effects(emu, hub, effects, now);
+                if let Some(reply) = request.reply {
+                    let _ = reply.send(result);
+                }
             }
         }
         let effects = self.engine.tick(now);
-        self.publish(hub, effects);
+        self.apply_effects(emu, hub, effects, now);
 
         let stable = self.stable.observe(
             frame,
@@ -121,11 +139,12 @@ impl TradeRuntime {
             &self.game_code,
             self.battle.as_ref(),
         );
-        if stable && self.enforcer.due(frame) {
-            refresh |= self.enforce(emu, feed);
-        }
         if stable {
+            if self.enforcer.due(frame) {
+                refresh |= self.enforce(emu, feed);
+            }
             refresh |= self.execute_confirmed(emu, feed, hub, now);
+            self.publish_recovery(emu, hub);
         }
         let settled = self.save_gate.settle(frame);
         if !settled.is_empty() {
@@ -141,15 +160,20 @@ impl TradeRuntime {
         refresh
     }
 
-    /// A battery-save write reached disk: record which unsaved entries are in the right party
-    /// state now, and let the settle window decide later whether the save is final.
+    /// A battery-save write reached disk: record which unsaved entries of this save are in the
+    /// right party state now, and let the settle window decide later whether the save is final.
     pub fn on_battery_save(&mut self, emu: &Emulator, frame: u64) {
+        let identity = self.current_identity(emu);
         let entries = match self.journal.entries() {
             Ok(entries) => entries,
             Err(err) => {
                 eprintln!("trade: cannot read the journal on save: {err}");
                 return;
             }
+        };
+        let entries = match &identity {
+            Some(identity) => entries_for_save(&entries, identity),
+            None => Vec::new(),
         };
         let mut eligible = Vec::new();
         for entry in entries
@@ -172,6 +196,7 @@ impl TradeRuntime {
     /// After the settle window with no further battery-save write, mark the eligible entries saved
     /// if the party still holds the received PID and not the given PID.
     fn settle_saved(&mut self, emu: &Emulator, ids: Vec<String>, hub: &Hub) {
+        let identity = self.current_identity(emu);
         let entries = match self.journal.entries() {
             Ok(entries) => entries,
             Err(err) => {
@@ -180,17 +205,18 @@ impl TradeRuntime {
             }
         };
         for id in ids {
-            let Some(entry) = entries
-                .iter()
-                .find(|entry| entry.id == id && entry.phase != JournalPhase::Saved)
-            else {
+            let Some(entry) = entries.iter().find(|entry| {
+                entry.id == id
+                    && entry.phase != JournalPhase::Saved
+                    && identity.as_ref().is_none_or(|identity| entry.save == *identity)
+            }) else {
                 continue;
             };
             match executor::save_eligible(ram_view(emu).data, self.layout, entry) {
                 Ok(true) => match self.journal.mark(&id, JournalPhase::Saved) {
                     Ok(()) => {
                         let effects = self.engine.mark_saved(&id);
-                        self.publish(hub, effects);
+                        self.apply_effects(emu, hub, effects, self.started.elapsed());
                         eprintln!("trade: saved {id} after the battery save settled");
                     }
                     Err(err) => eprintln!("trade: cannot mark {id} saved: {err}"),
@@ -203,15 +229,28 @@ impl TradeRuntime {
         }
     }
 
-    fn handle_relay(&mut self, trade: RelayTrade, hub: &Hub, now: Duration) {
+    /// The save identity of this session, cached once computed. Part B replaces the underlying
+    /// `identity::save_identity` with the trainer block.
+    fn current_identity(&mut self, emu: &Emulator) -> Option<SaveIdentity> {
+        if self.identity.is_none() {
+            self.identity = identity::save_identity(
+                self.save_path.as_deref(),
+                ram_view(emu).data,
+                self.layout,
+                self.tables.as_ref(),
+            );
+        }
+        self.identity.clone()
+    }
+
+    fn handle_relay(&mut self, trade: RelayTrade, emu: &Emulator, hub: &Hub, now: Duration) {
         match trade {
             RelayTrade::From { from, body } => {
                 let effects = self.engine.receive(&from, &body, now);
-                self.publish(hub, effects);
+                self.apply_effects(emu, hub, effects, now);
             }
             RelayTrade::Undelivered { player, body } => {
-                // A lost `to` message is tolerated: the protocol resends until an ack or the
-                // bounded timeout.
+                // A lost `to` message is tolerated: the protocol resends until an ack or timeout.
                 eprintln!("trade: the relay could not deliver to {player}: {body}");
             }
         }
@@ -223,49 +262,52 @@ impl TradeRuntime {
         emu: &Emulator,
         feed: Option<&Feed>,
         now: Duration,
-    ) -> Vec<Effect> {
+    ) -> (Result<(), String>, Vec<Effect>) {
         match action {
             Action::Offer { id, to, slot } => match self.mon_at(emu, feed, slot) {
-                Ok(mon) => match self.engine.offer(id.clone(), to.clone(), mon, now) {
-                    Ok(effects) => effects,
+                Ok(mon) => match self.engine.offer(id, to, mon, now) {
+                    Ok(effects) => (Ok(()), effects),
                     Err(err) => {
-                        eprintln!("trade: offer {id} refused: {err}");
-                        Vec::new()
+                        eprintln!("trade: offer refused: {err}");
+                        (Err(err), Vec::new())
                     }
                 },
-                Err(err) => self.engine.offer_failed(id, to, err, now),
+                Err(err) => (Err(err), Vec::new()),
             },
             Action::Answer { id, slot } => match slot {
                 Some(slot) => match self.mon_at(emu, feed, slot) {
                     Ok(mon) => match self.engine.answer(&id, mon, now) {
-                        Ok(effects) => effects,
+                        Ok(effects) => (Ok(()), effects),
                         Err(err) => {
-                            eprintln!("trade: answer {id} ignored: {err}");
-                            Vec::new()
+                            eprintln!("trade: answer {id} refused: {err}");
+                            (Err(err), Vec::new())
                         }
                     },
-                    Err(err) => self.engine.fail(&id, err, now),
+                    Err(err) => {
+                        eprintln!("trade: answer {id} refused: {err}");
+                        (Err(err), Vec::new())
+                    }
                 },
                 None => match self.engine.decline(&id, now) {
-                    Ok(effects) => effects,
+                    Ok(effects) => (Ok(()), effects),
                     Err(err) => {
-                        eprintln!("trade: decline {id} ignored: {err}");
-                        Vec::new()
+                        eprintln!("trade: decline {id} refused: {err}");
+                        (Err(err), Vec::new())
                     }
                 },
             },
             Action::Confirm { id } => match self.engine.confirm(&id, now) {
-                Ok(effects) => effects,
+                Ok(effects) => (Ok(()), effects),
                 Err(err) => {
-                    eprintln!("trade: confirm {id} ignored: {err}");
-                    Vec::new()
+                    eprintln!("trade: confirm {id} refused: {err}");
+                    (Err(err), Vec::new())
                 }
             },
             Action::Cancel { id } => match self.engine.cancel(&id, now) {
-                Ok(effects) => effects,
+                Ok(effects) => (Ok(()), effects),
                 Err(err) => {
-                    eprintln!("trade: cancel {id} ignored: {err}");
-                    Vec::new()
+                    eprintln!("trade: cancel {id} refused: {err}");
+                    (Err(err), Vec::new())
                 }
             },
         }
@@ -311,6 +353,83 @@ impl TradeRuntime {
         })
     }
 
+    /// Journal a trade as `prepared` durably before its data is acknowledged.
+    fn prepare_trade(&mut self, emu: &Emulator, job: &WriteJob) -> Result<(), String> {
+        let identity = self
+            .current_identity(emu)
+            .ok_or("the save identity is not readable")?;
+        let entry = Entry::prepared(job, identity);
+        self.journal.ensure_prepared(&entry)?;
+        Ok(())
+    }
+
+    /// Run effects, handing a durable `prepared` journal write before the engine sends its data
+    /// ack.
+    fn apply_effects(&mut self, emu: &Emulator, hub: &Hub, effects: Vec<Effect>, now: Duration) {
+        let mut queue: VecDeque<Effect> = effects.into_iter().collect();
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                Effect::Prepare(job) => match self.prepare_trade(emu, &job) {
+                    Ok(()) => {
+                        self.engine.note_journaled(std::iter::once(job.id.clone()));
+                        let next = self.engine.prepared(&job.id, now);
+                        queue.extend(next);
+                    }
+                    Err(err) => {
+                        eprintln!("trade: cannot prepare {}: {err}", job.id);
+                        let next = self.engine.fail(
+                            &job.id,
+                            format!("could not record the trade before acknowledging: {err}"),
+                            now,
+                        );
+                        queue.extend(next);
+                    }
+                },
+                Effect::Page(view) => {
+                    hub.publish_text(
+                        json!({ "type": "trade", "trade": view.json() }).to_string(),
+                    );
+                }
+                Effect::Relay { to, body } => {
+                    if let Some(relay) = &self.relay {
+                        relay.send_raw(net::to_message(&to, body));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publish Binder reminders from the journal once the session is in a stable overworld.
+    fn publish_recovery(&mut self, emu: &Emulator, hub: &Hub) {
+        if self.recovery_done {
+            return;
+        }
+        let Some(identity) = self.current_identity(emu) else {
+            return;
+        };
+        let entries = match self.journal.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                eprintln!("trade: cannot read the journal for recovery: {err}");
+                return;
+            }
+        };
+        let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
+            return;
+        };
+        for trade in
+            recovery::recovery_trades(&entries, &identity, &pids, self.tables.as_ref())
+        {
+            if let Some(id) = trade.get("id").and_then(Value::as_str)
+                && self.engine.has_trade(id)
+            {
+                continue;
+            }
+            hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
+        }
+        self.recovery_done = true;
+    }
+
     fn execute_confirmed(
         &mut self,
         emu: &mut Emulator,
@@ -322,6 +441,7 @@ impl TradeRuntime {
         if jobs.is_empty() {
             return false;
         }
+        let identity = self.current_identity(emu);
         let mut refresh = false;
         for job in jobs {
             let plan = {
@@ -339,10 +459,59 @@ impl TradeRuntime {
                 Plan::Wait(_) => {}
                 Plan::Refuse(err) => {
                     let effects = self.engine.fail(&job.id, err, now);
-                    self.publish(hub, effects);
+                    self.apply_effects(emu, hub, effects, now);
                 }
                 Plan::Ready(plan) => {
-                    let entry = Entry::pending(&job);
+                    let Some(save_identity) = identity.as_ref() else {
+                        let effects = self.engine.fail(
+                            &job.id,
+                            "the save identity is not readable; cannot write".to_string(),
+                            now,
+                        );
+                        self.apply_effects(emu, hub, effects, now);
+                        continue;
+                    };
+                    let entry = match self.journal.latest(&job.id) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => {
+                            let effects = self.engine.fail(
+                                &job.id,
+                                "the trade is not durably prepared in the journal".to_string(),
+                                now,
+                            );
+                            self.apply_effects(emu, hub, effects, now);
+                            continue;
+                        }
+                        Err(err) => {
+                            let effects = self.engine.fail(
+                                &job.id,
+                                format!("cannot read the journal: {err}"),
+                                now,
+                            );
+                            self.apply_effects(emu, hub, effects, now);
+                            continue;
+                        }
+                    };
+                    if entry.phase != JournalPhase::Prepared
+                        || entry.save != *save_identity
+                        || entry.partner != job.partner
+                        || entry.slot != job.slot
+                        || entry.given_pid != job.given_pid
+                        || entry.given_bytes != super::super::trade::hex_encode(&job.given_bytes)
+                        || entry.received_pid != job.received_pid
+                        || entry.received_bytes
+                            != super::super::trade::hex_encode(&job.received_bytes)
+                        || entry.received_slot != job.received_slot
+                        || entry.role != job.role.as_str()
+                    {
+                        let effects = self.engine.fail(
+                            &job.id,
+                            "the prepared journal record does not match this trade".to_string(),
+                            now,
+                        );
+                        self.apply_effects(emu, hub, effects, now);
+                        continue;
+                    }
                     let result = {
                         let mut ram = RealRam { emu: &mut *emu };
                         executor::execute(&self.journal, &entry, &plan, &mut ram)
@@ -354,7 +523,7 @@ impl TradeRuntime {
                                 job.id, plan.slot, plan.addr
                             );
                             let effects = self.engine.mark_written(&job.id, now);
-                            self.publish(hub, effects);
+                            self.apply_effects(emu, hub, effects, now);
                             if let Some(feed) = feed.as_mut() {
                                 feed.forget();
                             }
@@ -367,7 +536,7 @@ impl TradeRuntime {
                                 format!("the trade could not be written: {err}"),
                                 now,
                             );
-                            self.publish(hub, effects);
+                            self.apply_effects(emu, hub, effects, now);
                         }
                     }
                 }
@@ -377,6 +546,9 @@ impl TradeRuntime {
     }
 
     fn enforce(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>) -> bool {
+        let Some(identity) = self.current_identity(emu) else {
+            return false;
+        };
         let entries = match self.journal.entries() {
             Ok(entries) => entries,
             Err(err) => {
@@ -385,9 +557,10 @@ impl TradeRuntime {
             }
         };
         let mut refresh = false;
-        for entry in entries
+        for entry in entries_for_save(&entries, &identity)
             .into_iter()
             .filter(|entry| entry.phase != JournalPhase::Saved)
+            .filter(|entry| !self.engine.awaiting_protocol_write(&entry.id))
         {
             let plan =
                 executor::reconcile_plan(ram_view(emu).data, self.layout, &entry, self.tables.as_ref());
@@ -411,7 +584,7 @@ impl TradeRuntime {
                                     self.journal.mark(&entry.id, JournalPhase::Written)
                             {
                                 eprintln!(
-                                    "trade: reconciled {} but cannot mark it written: {err}",
+                                    "trade: enforced {} but cannot mark it written: {err}",
                                     entry.id
                                 );
                             }
@@ -422,34 +595,17 @@ impl TradeRuntime {
                             refresh = true;
                         }
                         Err(err) => {
-                            eprintln!("trade: reconcile {} failed: {err}", entry.id);
+                            eprintln!("trade: enforce {} failed: {err}", entry.id);
                         }
                     }
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    eprintln!("trade: reconcile {} skipped: {err}", entry.id);
+                    eprintln!("trade: enforce {} skipped: {err}", entry.id);
                 }
             }
         }
         refresh
-    }
-
-    fn publish(&self, hub: &Hub, effects: Vec<Effect>) {
-        for effect in effects {
-            match effect {
-                Effect::Page(view) => {
-                    hub.publish_text(
-                        json!({ "type": "trade", "trade": view.json() }).to_string(),
-                    );
-                }
-                Effect::Relay { to, body } => {
-                    if let Some(relay) = &self.relay {
-                        relay.send_raw(net::to_message(&to, body));
-                    }
-                }
-            }
-        }
     }
 }
 

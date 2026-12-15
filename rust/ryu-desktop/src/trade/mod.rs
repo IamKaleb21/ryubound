@@ -3,30 +3,51 @@
 
 pub mod enforce;
 pub mod executor;
+pub mod identity;
 pub mod journal;
 pub mod protocol;
+pub mod recovery;
 pub mod validate;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use protocol::Action;
+
+/// One page action with the channel the emulator thread answers the Tauri command on, so a refused
+/// command (a reserved Pokémon, a prepared trade that cannot be cancelled) reaches the page as an
+/// error.
+pub struct Request {
+    pub action: Action,
+    pub reply: Option<Sender<Result<(), String>>>,
+}
 
 #[cfg(test)]
 mod handle_tests {
     use super::*;
 
     #[test]
-    fn the_handle_queues_page_actions_and_returns_an_offer_id() {
+    fn the_handle_waits_for_the_emulator_and_queues_page_actions() {
         let (handle, inbox) = channel();
+        let responder = std::thread::spawn(move || {
+            let mut actions = Vec::new();
+            while let Ok(request) = inbox.rx.recv() {
+                actions.push(request.action);
+                if let Some(reply) = request.reply {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            actions
+        });
         let id = handle.offer("ana".to_string(), 2).expect("offer");
         assert!(!id.is_empty());
         handle.answer(id.clone(), Some(1)).expect("answer");
         handle.confirm(id.clone()).expect("confirm");
         handle.cancel(id.clone()).expect("cancel");
+        drop(handle);
+        let actions = responder.join().expect("responder");
         assert_eq!(
-            inbox.actions(),
+            actions,
             vec![
                 protocol::Action::Offer {
                     id: id.clone(),
@@ -38,25 +59,59 @@ mod handle_tests {
                     slot: Some(1),
                 },
                 protocol::Action::Confirm { id: id.clone() },
-                protocol::Action::Cancel { id: id.clone() },
+                protocol::Action::Cancel { id },
             ]
         );
-        assert!(handle.offer("ana".to_string(), 0).is_ok());
-        assert_ne!(handle.offer("ana".to_string(), 0).unwrap(), id);
+    }
+
+    #[test]
+    fn a_command_refused_by_the_emulator_returns_its_error() {
+        let (handle, inbox) = channel();
+        let responder = std::thread::spawn(move || {
+            if let Ok(request) = inbox.rx.recv()
+                && let Some(reply) = request.reply
+            {
+                let _ = reply.send(Err("that Pokémon is already in another open trade".into()));
+            }
+        });
+        let error = handle
+            .offer("ana".to_string(), 0)
+            .expect_err("refused by the runtime");
+        assert!(error.contains("already in another open trade"), "{error}");
+        let _ = responder.join();
     }
 }
 
-/// A handle the page's Tauri commands use to queue trade actions to the emulator thread.
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn trade_ids_are_random_hex_not_time_only() {
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            let id = new_id();
+            assert!(id.starts_with('t'), "{id}");
+            let hex = &id[1..];
+            assert_eq!(hex.len(), 32, "128 random bits: {id}");
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+            assert!(seen.insert(id), "an id repeated");
+        }
+    }
+}
+
+/// A handle the page's Tauri commands use to send actions to the emulator thread.
 #[derive(Clone, Debug)]
 pub struct Handle {
-    tx: Sender<Action>,
+    tx: Sender<Request>,
 }
 
 impl Handle {
-    /// Offer the Pokémon in `slot` to `to`; returns the new trade id at once.
+    /// Offer the Pokémon in `slot` to `to`; returns the new trade id once the emulator accepted it.
     pub fn offer(&self, to: String, slot: u8) -> Result<String, String> {
         let id = new_id();
-        self.send(Action::Offer {
+        self.request(Action::Offer {
             id: id.clone(),
             to,
             slot,
@@ -66,39 +121,47 @@ impl Handle {
 
     /// Answer a partner's offer: `Some(slot)` accepts with that slot, `None` declines.
     pub fn answer(&self, id: String, slot: Option<u8>) -> Result<(), String> {
-        self.send(Action::Answer { id, slot })
+        self.request(Action::Answer { id, slot })
     }
 
     /// The proposer confirms the partner's answer.
     pub fn confirm(&self, id: String) -> Result<(), String> {
-        self.send(Action::Confirm { id })
+        self.request(Action::Confirm { id })
     }
 
-    /// Cancel a trade that has not written yet.
+    /// Cancel a trade that has not been prepared yet.
     pub fn cancel(&self, id: String) -> Result<(), String> {
-        self.send(Action::Cancel { id })
+        self.request(Action::Cancel { id })
     }
 
-    fn send(&self, action: Action) -> Result<(), String> {
+    fn request(&self, action: Action) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
         self.tx
-            .send(action)
-            .map_err(|_| "The game is not running.".to_string())
+            .send(Request {
+                action,
+                reply: Some(tx),
+            })
+            .map_err(|_| "The game is not running.".to_string())?;
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => Err("The game did not answer the trade command.".to_string()),
+        }
     }
 }
 
 /// The emulator thread's end of the page action channel.
 pub struct Inbox {
-    rx: Receiver<Action>,
+    rx: Receiver<Request>,
 }
 
 impl Inbox {
-    /// Every action queued since the last call, in order.
-    pub fn actions(&self) -> Vec<Action> {
-        let mut actions = Vec::new();
-        while let Ok(action) = self.rx.try_recv() {
-            actions.push(action);
+    /// Every request queued since the last call, in order.
+    pub fn requests(&self) -> Vec<Request> {
+        let mut requests = Vec::new();
+        while let Ok(request) = self.rx.try_recv() {
+            requests.push(request);
         }
-        actions
+        requests
     }
 }
 
@@ -109,15 +172,32 @@ pub fn channel() -> (Handle, Inbox) {
     (Handle { tx }, Inbox { rx })
 }
 
-/// A trade id: process id and nanoseconds make a collision between two apps on one network
-/// vanishingly unlikely.
+/// A random 128-bit trade id (no time-only ids): 16 bytes from `/dev/urandom`, or a mixed fallback
+/// when the device is unavailable.
 pub fn new_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    format!("t{nanos:x}-{}-{n:x}", std::process::id())
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
+    if read.is_err() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        let mut state = nanos
+            ^ (u64::from(std::process::id()) << 32)
+            ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for chunk in bytes.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let raw = state.to_le_bytes();
+            chunk.copy_from_slice(&raw[..chunk.len()]);
+        }
+    }
+    format!("t{}", hex_encode(&bytes))
 }
 
 /// Lowercase hex of `bytes`, two digits per byte.
