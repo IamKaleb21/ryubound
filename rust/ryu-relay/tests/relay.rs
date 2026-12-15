@@ -265,6 +265,71 @@ async fn addressed_message_reaches_every_live_connection_of_the_target_only() {
 }
 
 #[tokio::test]
+async fn pos_reaches_every_other_live_connection_of_the_room_only() {
+    let relay = Relay::start().await;
+
+    let mut ana = connect(&relay, "").await;
+    send(
+        &mut ana,
+        r#"{"type":"hello","room":"room-1","player":"ana"}"#,
+    )
+    .await;
+    next_kind(&mut ana, "presence").await;
+    next_kind(&mut ana, "snapshot").await;
+
+    let mut beto = connect(&relay, "").await;
+    send(
+        &mut beto,
+        r#"{"type":"hello","room":"room-1","player":"beto"}"#,
+    )
+    .await;
+    next_kind(&mut beto, "presence").await;
+    next_kind(&mut beto, "snapshot").await;
+    next_kind(&mut ana, "presence").await;
+
+    let mut viewer = connect(&relay, "?room=room-1").await;
+    send(&mut viewer, r#"{"type":"hello","room":"room-1"}"#).await;
+    next_kind(&mut viewer, "presence").await;
+    next_kind(&mut viewer, "snapshot").await;
+
+    let mut carlos = connect(&relay, "").await;
+    send(
+        &mut carlos,
+        r#"{"type":"hello","room":"room-2","player":"carlos"}"#,
+    )
+    .await;
+    next_kind(&mut carlos, "presence").await;
+    next_kind(&mut carlos, "snapshot").await;
+
+    let pos = json!({"zone": 443, "x": 12.5, "y": 8.0, "facing": 1, "sprite": 240, "moving": true});
+    send(
+        &mut ana,
+        &json!({"type": "pos", "player": "forged", "pos": pos}).to_string(),
+    )
+    .await;
+
+    let expected = json!({"type": "pos", "player": "ana", "pos": pos});
+    assert_eq!(next_kind(&mut beto, "pos").await, expected);
+    assert_eq!(next_kind(&mut viewer, "pos").await, expected);
+
+    // The sender is not echoed and the other room saw nothing: the next thing
+    // ana hears is the snapshot of the state that follows, and carlos's next
+    // message is its own room's snapshot.
+    send(&mut ana, r#"{"type":"state","zone":"Route 3"}"#).await;
+    assert_eq!(
+        next_kind(&mut ana, "snapshot").await["players"]["ana"]["zone"],
+        "Route 3"
+    );
+    next_kind(&mut beto, "snapshot").await;
+    next_kind(&mut viewer, "snapshot").await;
+
+    send(&mut carlos, r#"{"type":"state","zone":"Route 4"}"#).await;
+    let snapshot = next_kind(&mut carlos, "snapshot").await;
+    assert_eq!(snapshot["room"], "room-2");
+    assert_eq!(snapshot["players"].as_object().expect("players").len(), 1);
+}
+
+#[tokio::test]
 async fn the_page_is_served_at_the_root() {
     let relay = Relay::start().await;
 

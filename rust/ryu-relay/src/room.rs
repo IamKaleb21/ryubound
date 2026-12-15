@@ -33,6 +33,12 @@ pub enum Reply {
         player: String,
         text: String,
     },
+    /// Send to every live connection of `room` except the one with id `except`.
+    ToOthers {
+        room: String,
+        except: ConnId,
+        text: String,
+    },
 }
 
 /// Where the hub keeps the last state of every player.
@@ -76,6 +82,14 @@ struct MessageEnvelope<'a> {
     body: &'a Value,
 }
 
+#[derive(Serialize)]
+struct PosEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    player: &'a str,
+    pos: &'a Value,
+}
+
 impl Hub {
     pub fn new() -> Self {
         Self::default()
@@ -109,6 +123,7 @@ impl Hub {
             "hello" => self.hello(client, object),
             "state" => self.state(client, &value),
             "to" => self.to(client, object),
+            "pos" => self.pos(client, object),
             other => vec![Reply::ToSender(error_text(&format!(
                 "unknown type: {other}"
             )))],
@@ -220,6 +235,28 @@ impl Hub {
         }]
     }
 
+    /// Broadcast a `pos` to every other live connection of the sender's room.
+    ///
+    /// The sender name comes from the connection's `hello`, never from the message.
+    /// Nothing is stored and the payload is passed through unchanged.
+    fn pos(&self, client: &Client, object: &Map<String, Value>) -> Vec<Reply> {
+        let Some(room) = client.room.clone() else {
+            return vec![Reply::ToSender(error_text("send hello before pos"))];
+        };
+        let Some(sender) = client.player.clone() else {
+            return vec![Reply::ToSender(error_text("viewers cannot send pos"))];
+        };
+        let Some(pos) = object.get("pos").filter(|value| value.is_object()) else {
+            return vec![Reply::ToSender(error_text("pos requires an object"))];
+        };
+
+        vec![Reply::ToOthers {
+            room,
+            except: client.id,
+            text: pos_text(&sender, pos),
+        }]
+    }
+
     /// Forget a connection. Player state stays; presence is rebroadcast when it changes.
     pub fn leave(&mut self, client: &Client) -> Vec<Reply> {
         let (Some(room), Some(player)) = (&client.room, &client.player) else {
@@ -321,6 +358,16 @@ fn message_text(kind: &str, player: &str, body: &Value) -> String {
     serde_json::to_string(&envelope).expect("a message envelope always serializes")
 }
 
+/// `{"type":"pos","player":"<name>","pos":<as sent>}`
+fn pos_text(player: &str, pos: &Value) -> String {
+    let envelope = PosEnvelope {
+        kind: "pos",
+        player,
+        pos,
+    };
+    serde_json::to_string(&envelope).expect("a pos envelope always serializes")
+}
+
 /// `{"type":"error","message":"..."}`, for calls that do not go through the hub.
 pub fn error_text(message: &str) -> String {
     let envelope = ErrorEnvelope {
@@ -346,6 +393,10 @@ mod tests {
                     serde_json::from_str(text).expect("valid JSON"),
                 ),
                 Reply::ToPlayer { room, text, .. } => (
+                    Some(room.clone()),
+                    serde_json::from_str(text).expect("valid JSON"),
+                ),
+                Reply::ToOthers { room, text, .. } => (
                     Some(room.clone()),
                     serde_json::from_str(text).expect("valid JSON"),
                 ),
@@ -821,6 +872,145 @@ mod tests {
             json!({"ana": {"type": "state", "zone": "A"}}),
             "to messages never enter the snapshot"
         );
+    }
+
+    fn pos_reply(replies: &[Reply]) -> (String, ConnId, Value) {
+        assert_eq!(replies.len(), 1, "expected one broadcast reply");
+        match &replies[0] {
+            Reply::ToOthers { room, except, text } => (
+                room.clone(),
+                *except,
+                serde_json::from_str(text).expect("valid JSON"),
+            ),
+            other => panic!("expected a broadcast reply, got {other:?}"),
+        }
+    }
+
+    fn pos_payload() -> Value {
+        json!({"zone": 443, "x": 12.5, "y": 8.0, "facing": 1, "sprite": 240, "moving": true})
+    }
+
+    #[test]
+    fn pos_reaches_the_other_connections_of_the_room_only() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let beto = join(&mut hub, "r", "beto");
+        let mut viewer = hub.connect();
+        hub.handle(
+            &mut viewer,
+            &json!({"type": "hello", "room": "r"}).to_string(),
+        );
+        let carlos = join(&mut hub, "other", "carlos");
+
+        let replies = hub.handle(
+            &mut ana,
+            &json!({"type": "pos", "pos": pos_payload()}).to_string(),
+        );
+
+        let (room, except, _) = pos_reply(&replies);
+        assert_eq!(room, "r", "only the sender's room is targeted");
+        assert_eq!(except, ana.id, "the sender is not echoed to itself");
+        assert_ne!(beto.id, ana.id);
+        assert_ne!(viewer.id, ana.id);
+        assert_ne!(carlos.id, ana.id);
+    }
+
+    #[test]
+    fn pos_is_stamped_with_the_sender_hello_name_and_payload_is_unchanged() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        let pos = pos_payload();
+        let replies = hub.handle(
+            &mut ana,
+            &json!({"type": "pos", "player": "beto", "pos": pos}).to_string(),
+        );
+
+        let (_, _, message) = pos_reply(&replies);
+        assert_eq!(
+            message,
+            json!({"type": "pos", "player": "ana", "pos": pos}),
+            "the player name comes from hello and the payload is passed through"
+        );
+    }
+
+    #[test]
+    fn pos_is_not_stored_and_leaves_the_snapshot_unchanged() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+        hub.handle(&mut ana, &json!({"type": "state", "zone": "A"}).to_string());
+        let before = hub.snapshot_text("r");
+
+        let replies = hub.handle(
+            &mut ana,
+            &json!({"type": "pos", "pos": pos_payload()}).to_string(),
+        );
+
+        assert!(matches!(replies[0], Reply::ToOthers { .. }));
+        assert_eq!(
+            hub.last_state("r", "ana"),
+            Some(&json!({"type": "state", "zone": "A"})),
+            "the sender's stored state is untouched"
+        );
+        assert_eq!(hub.last_state("r", "beto"), None);
+        assert_eq!(
+            hub.snapshot_text("r"),
+            before,
+            "pos never enters the snapshot"
+        );
+    }
+
+    #[test]
+    fn pos_before_hello_is_an_error() {
+        let mut hub = Hub::new();
+        let mut client = hub.connect();
+        let replies = hub.handle(
+            &mut client,
+            &json!({"type": "pos", "pos": pos_payload()}).to_string(),
+        );
+
+        assert!(error_message(&replies).contains("hello"));
+    }
+
+    #[test]
+    fn pos_from_a_viewer_is_an_error() {
+        let mut hub = Hub::new();
+        let mut viewer = hub.connect();
+        hub.handle(
+            &mut viewer,
+            &json!({"type": "hello", "room": "r"}).to_string(),
+        );
+        let _beto = join(&mut hub, "r", "beto");
+
+        let replies = hub.handle(
+            &mut viewer,
+            &json!({"type": "pos", "pos": pos_payload()}).to_string(),
+        );
+
+        assert!(error_message(&replies).contains("viewer"));
+    }
+
+    #[test]
+    fn pos_without_an_object_is_an_error() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        for message in [
+            json!({"type": "pos"}),
+            json!({"type": "pos", "pos": null}),
+            json!({"type": "pos", "pos": 42}),
+            json!({"type": "pos", "pos": "x"}),
+            json!({"type": "pos", "pos": []}),
+        ] {
+            let replies = hub.handle(&mut ana, &message.to_string());
+            assert!(
+                error_message(&replies).contains("pos requires an object"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

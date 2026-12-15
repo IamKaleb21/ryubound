@@ -84,6 +84,22 @@ the message back so it knows which one failed:
 `to` before `hello`, from a viewer (a `hello` without `player`), with a missing, non-string or empty `player`, without a
 `body`, or addressed to the sender itself is answered with an error.
 
+A player also broadcasts its current position to the rest of the room:
+
+```json
+{"type": "pos", "pos": {"zone": 443, "x": 12.5, "y": 8.0, "facing": 1, "sprite": 240, "moving": true}}
+```
+
+The relay stamps `player` from the sender's `hello` and forwards the `pos` object unchanged to every other live
+connection of the sender's room (not to the sender itself and never to another room). `pos` messages are not stored and
+never enter a snapshot:
+
+```json
+{"type": "pos", "player": "ana", "pos": {"zone": 443, "x": 12.5, "y": 8.0, "facing": 1, "sprite": 240, "moving": true}}
+```
+
+`pos` before `hello`, from a viewer, or without an object `pos` is answered with an error.
+
 A malformed message, `state` before `hello`, a second `hello`, or a `state` from a viewer is answered with an error and
 the connection stays open:
 

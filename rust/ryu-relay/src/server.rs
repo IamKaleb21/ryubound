@@ -170,6 +170,15 @@ fn deliver(state: &Shared, own: &mpsc::UnboundedSender<String>, replies: Vec<Rep
                     let _ = peer.tx.send(text.clone());
                 }
             }
+            Reply::ToOthers { room, except, text } => {
+                let peers = state.peers();
+                for (_, peer) in peers
+                    .iter()
+                    .filter(|(id, peer)| **id != except && peer.room == room)
+                {
+                    let _ = peer.tx.send(text.clone());
+                }
+            }
         }
     }
 }
