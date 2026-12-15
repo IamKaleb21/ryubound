@@ -1,0 +1,868 @@
+//! Patching a Boundless ROM image so every zone's event file carries ghost NPC entries.
+//!
+//! The patch works only from bytes the caller hands in: the input image is read, and the result is
+//! one output image of the same length. The zone event archive (`/a/1/2/6.narc` in the games'
+//! naming, found through the FNT by path) is parsed out of the ROM, each zone event file gets six
+//! ghost NPC entries appended after its own NPC section, the archive is rebuilt and placed in the
+//! padding after the ROM's last file, aligned to 0x200. The archive's FAT entry, the header's
+//! used-ROM-size when the new end goes past it, and the header checksum are updated.
+//!
+//! See [`super::ghosts`] for the ghost entries themselves.
+
+use crate::names;
+use crate::world::ghosts::{GhostSlot, GHOST_SLOTS, GHOST_UIDS};
+
+/// The path of the zone event archive in the ROM's FNT (the games' `/a/1/2/6.narc`).
+pub const ZONE_EVENTS_PATH: &str = "a/1/2/6";
+
+/// The zone event file header: the init offset and the four section counts.
+const ZONE_HEADER_SIZE: usize = 8;
+const ZONE_INIT_OFFSET: usize = 0x00;
+const ZONE_BG_COUNT: usize = 4;
+const ZONE_NPC_COUNT: usize = 5;
+const ZONE_WARP_COUNT: usize = 6;
+const ZONE_TRIGGER_COUNT: usize = 7;
+const ZONE_BG_SIZE: usize = 0x14;
+const ZONE_NPC_SIZE: usize = 0x24;
+const ZONE_WARP_SIZE: usize = 0x14;
+const ZONE_TRIGGER_SIZE: usize = 0x16;
+
+/// One NPC entry of a zone event file.
+const NPC_UID: usize = 0x00;
+const NPC_SPRITE: usize = 0x02;
+const NPC_MOVE_CODE: usize = 0x04;
+const NPC_EVENT_TYPE: usize = 0x06;
+const NPC_SPAWN_FLAG: usize = 0x08;
+const NPC_SCRIPT: usize = 0x0a;
+const NPC_FACE_DIR: usize = 0x0c;
+const NPC_PARAMS: usize = 0x0e;
+const NPC_PARAMS_LEN: usize = 0x0a;
+const NPC_IS_RAIL: usize = 0x18;
+const NPC_GRID_X: usize = 0x1c;
+const NPC_GRID_Z: usize = 0x1e;
+const NPC_HEIGHT: usize = 0x20;
+/// The NPC face direction for down (`0` up, `1` down, `2` left, `3` right).
+const FACE_DOWN: u16 = 1;
+/// The largest NPC count a zone event file's one-byte count can hold.
+const MAX_ZONE_NPCS: usize = u8::MAX as usize;
+
+/// The NDS header's used-ROM-size word.
+const HEADER_USED_SIZE: usize = 0x80;
+/// The NDS header's checksum word, and the header bytes it covers.
+const HEADER_CRC_AT: usize = 0x15e;
+const HEADER_CRC_LEN: usize = 0x15e;
+/// The smallest image with the whole NDS header we read and rewrite.
+const NDS_HEADER_SIZE: usize = 0x200;
+
+/// Where the rebuilt archive goes in the ROM padding.
+const PLACEMENT_ALIGN: usize = 0x200;
+
+const NARC_MAGIC: u32 = 0x4352_414e; // "NARC"
+const NARC_BTAF: u32 = 0x4641_5442; // "BTAF"
+const NARC_GMIF: u32 = 0x4649_4d47; // "GMIF"
+
+/// A ROM image with the ghost NPCs added to every zone, and what the patch did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchedRom {
+    /// The patched image: the same length as the input, with the rebuilt archive in its padding.
+    pub image: Vec<u8>,
+    /// What the patch patched, skipped and relocated.
+    pub report: PatchReport,
+}
+
+/// What [`patch_rom`] patched, skipped and relocated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchReport {
+    /// The FAT id [`ZONE_EVENTS_PATH`] resolved to through the FNT.
+    pub file_id: usize,
+    /// How many subfiles the zone event archive holds.
+    pub files: usize,
+    /// How many zone event files received the ghost entries.
+    pub zones_patched: usize,
+    /// Subfile indices skipped because they are empty or not zone event files.
+    pub skipped_not_event: Vec<usize>,
+    /// Subfile indices skipped because they already use a ghost uid or cannot hold six more NPCs.
+    pub skipped_conflict: Vec<usize>,
+    /// The archive's `(start, end)` in the ROM before the patch.
+    pub old_archive: (usize, usize),
+    /// The rebuilt archive's `(start, end)` in the ROM after the patch.
+    pub new_archive: (usize, usize),
+    /// Whether the header's used-ROM-size had to grow to cover the new archive end.
+    pub used_size_updated: bool,
+}
+
+/// Adds the ghost NPC entries to every zone event file of `rom`.
+///
+/// Pure and deterministic: `rom` is only read, the returned image is the one copy, and the image is
+/// never grown past its length. The rebuilt archive goes in the padding after the last file; the
+/// archive's FAT entry, the header's used-ROM-size (when the new end goes past it) and the header
+/// checksum are updated. A ROM already patched with ghost entries is refused.
+pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
+    if rom.len() < NDS_HEADER_SIZE {
+        return Err("not a DS ROM: its header is cut off".into());
+    }
+    let archive = names::nds_rom_file(rom, ZONE_EVENTS_PATH)?
+        .ok_or_else(|| format!("no {ZONE_EVENTS_PATH} (zone events archive) in the ROM"))?;
+    if archive.start >= archive.end || archive.end > rom.len() {
+        return Err(format!("{ZONE_EVENTS_PATH} has an empty or out-of-range FAT entry"));
+    }
+    let original = &rom[archive.start..archive.end];
+    let blocks = narc_blocks(original)?;
+    let files = names::narc_files(original)?;
+    let mut rebuilt_files = Vec::with_capacity(files.len());
+    let mut report = PatchReport {
+        file_id: archive.id,
+        files: files.len(),
+        zones_patched: 0,
+        skipped_not_event: Vec::new(),
+        skipped_conflict: Vec::new(),
+        old_archive: (archive.start, archive.end),
+        new_archive: (0, 0),
+        used_size_updated: false,
+    };
+    for (index, file) in files.iter().enumerate() {
+        match patch_zone_event(file) {
+            ZoneAction::Patched(bytes) => {
+                report.zones_patched += 1;
+                rebuilt_files.push(bytes);
+            }
+            ZoneAction::SkippedNotEvent => {
+                report.skipped_not_event.push(index);
+                rebuilt_files.push(file.to_vec());
+            }
+            ZoneAction::SkippedConflict => {
+                report.skipped_conflict.push(index);
+                rebuilt_files.push(file.to_vec());
+            }
+            ZoneAction::AlreadyPatched => {
+                return Err(format!(
+                    "the ROM is already patched with ghost NPCs (zone file {index})"
+                ));
+            }
+        }
+    }
+    let rebuilt = rebuild_narc(original, &blocks, &rebuilt_files)?;
+    let fat = names::nds_fat(rom)?;
+    let last_end = last_file_end(rom, fat)?;
+    let (start, end) = place_archive(last_end, rebuilt.len(), rom.len())?;
+    let mut image = rom.to_vec();
+    image[start..end].copy_from_slice(&rebuilt);
+    put_u32(&mut image, archive.fat_at, start as u32);
+    put_u32(&mut image, archive.fat_at + 4, end as u32);
+    if end > u32_at(&image, HEADER_USED_SIZE) as usize {
+        put_u32(&mut image, HEADER_USED_SIZE, end as u32);
+        report.used_size_updated = true;
+    }
+    let crc = header_crc(&image[..HEADER_CRC_LEN]);
+    put_u16(&mut image, HEADER_CRC_AT, crc);
+    report.new_archive = (start, end);
+    Ok(PatchedRom { image, report })
+}
+
+/// The field values a ghost NPC entry starts with: only the uid, sprite, facing and sentinel tile
+/// are set; movement, event type, spawn flag, script, params, rail and height stay zero.
+fn ghost_entry(slot: &GhostSlot) -> [u8; ZONE_NPC_SIZE] {
+    let mut entry = [0u8; ZONE_NPC_SIZE];
+    put_u16(&mut entry, NPC_UID, slot.uid);
+    put_u16(&mut entry, NPC_SPRITE, slot.sprite);
+    put_u16(&mut entry, NPC_MOVE_CODE, 0);
+    put_u16(&mut entry, NPC_EVENT_TYPE, 0);
+    put_u16(&mut entry, NPC_SPAWN_FLAG, 0);
+    put_u16(&mut entry, NPC_SCRIPT, 0);
+    put_u16(&mut entry, NPC_FACE_DIR, FACE_DOWN);
+    entry[NPC_PARAMS..NPC_PARAMS + NPC_PARAMS_LEN].fill(0);
+    put_u32(&mut entry, NPC_IS_RAIL, 0);
+    put_u16(&mut entry, NPC_GRID_X, slot.sentinel.0);
+    put_u16(&mut entry, NPC_GRID_Z, slot.sentinel.1);
+    put_u32(&mut entry, NPC_HEIGHT, 0);
+    entry
+}
+
+/// One zone event file's header, read and checked against the section sizes.
+struct ZoneHeader {
+    init_offset: u32,
+    bg: usize,
+    npc: usize,
+    warp: usize,
+    trigger: usize,
+}
+
+impl ZoneHeader {
+    fn npc_start(&self) -> usize {
+        ZONE_HEADER_SIZE + self.bg * ZONE_BG_SIZE
+    }
+
+    fn npc_end(&self) -> usize {
+        self.npc_start() + self.npc * ZONE_NPC_SIZE
+    }
+
+    fn sections_end(&self) -> usize {
+        self.npc_end() + self.warp * ZONE_WARP_SIZE + self.trigger * ZONE_TRIGGER_SIZE
+    }
+}
+
+/// The header of a zone event file, or `None` when the file is empty or not one (the init offset
+/// does not line up with the section sizes, or the sections do not fit).
+fn parse_zone_header(file: &[u8]) -> Option<ZoneHeader> {
+    if file.len() < ZONE_HEADER_SIZE {
+        return None;
+    }
+    let header = ZoneHeader {
+        init_offset: u32_at(file, ZONE_INIT_OFFSET),
+        bg: usize::from(file[ZONE_BG_COUNT]),
+        npc: usize::from(file[ZONE_NPC_COUNT]),
+        warp: usize::from(file[ZONE_WARP_COUNT]),
+        trigger: usize::from(file[ZONE_TRIGGER_COUNT]),
+    };
+    // The init script table starts four bytes after the init offset word and right after the
+    // trigger section.
+    let init_at = usize::try_from(header.init_offset).ok()?.checked_add(4)?;
+    if init_at != header.sections_end() || init_at > file.len() {
+        return None;
+    }
+    Some(header)
+}
+
+/// What [`patch_zone_event`] did with one subfile.
+enum ZoneAction {
+    Patched(Vec<u8>),
+    SkippedNotEvent,
+    SkippedConflict,
+    AlreadyPatched,
+}
+
+/// Appends the ghost NPC entries after the zone event file's NPC section, shifting the warps,
+/// triggers and init scripts intact and adjusting the header's init offset and NPC count.
+fn patch_zone_event(file: &[u8]) -> ZoneAction {
+    let Some(header) = parse_zone_header(file) else {
+        return ZoneAction::SkippedNotEvent;
+    };
+    let npc_start = header.npc_start();
+    let mut uid_conflict = false;
+    for i in 0..header.npc {
+        let at = npc_start + i * ZONE_NPC_SIZE;
+        let uid = u16_at(file, at + NPC_UID);
+        let sprite = u16_at(file, at + NPC_SPRITE);
+        let sentinel = (
+            u16_at(file, at + NPC_GRID_X),
+            u16_at(file, at + NPC_GRID_Z),
+        );
+        if GHOST_SLOTS
+            .iter()
+            .any(|slot| slot.uid == uid && slot.sprite == sprite && slot.sentinel == sentinel)
+        {
+            return ZoneAction::AlreadyPatched;
+        }
+        if GHOST_UIDS.contains(&uid) {
+            uid_conflict = true;
+        }
+    }
+    let added = GHOST_SLOTS.len() * ZONE_NPC_SIZE;
+    if uid_conflict || header.npc + GHOST_SLOTS.len() > MAX_ZONE_NPCS {
+        return ZoneAction::SkippedConflict;
+    }
+    let mut out = Vec::with_capacity(file.len() + added);
+    out.extend_from_slice(&file[..header.npc_end()]);
+    for slot in &GHOST_SLOTS {
+        out.extend_from_slice(&ghost_entry(slot));
+    }
+    out.extend_from_slice(&file[header.npc_end()..]);
+    put_u32(&mut out, ZONE_INIT_OFFSET, header.init_offset + added as u32);
+    out[ZONE_NPC_COUNT] = (header.npc + GHOST_SLOTS.len()) as u8;
+    ZoneAction::Patched(out)
+}
+
+/// One block of a NARC archive, its full bytes (header included).
+struct NarcBlock<'a> {
+    magic: u32,
+    bytes: &'a [u8],
+}
+
+/// The blocks of a NARC archive, failing closed on a damaged one.
+fn narc_blocks(narc: &[u8]) -> Result<Vec<NarcBlock<'_>>, String> {
+    if narc.len() < 0x10 || u32_at(narc, 0) != NARC_MAGIC {
+        return Err("not a NARC archive".into());
+    }
+    let header_size = usize::from(u16_at(narc, 0x0c));
+    if header_size < 0x10 || header_size > narc.len() {
+        return Err("damaged NARC: bad header size".into());
+    }
+    let mut blocks = Vec::new();
+    let mut at = header_size;
+    while at + 8 <= narc.len() {
+        let magic = u32_at(narc, at);
+        let size = u32_at(narc, at + 4) as usize;
+        let end = at
+            .checked_add(size)
+            .filter(|end| size >= 8 && *end <= narc.len())
+            .ok_or("damaged NARC: a block runs past its end")?;
+        blocks.push(NarcBlock { magic, bytes: &narc[at..end] });
+        if magic == NARC_GMIF {
+            break;
+        }
+        at = end;
+    }
+    if !blocks.iter().any(|block| block.magic == NARC_BTAF) {
+        return Err("damaged NARC: no BTAF block".into());
+    }
+    if !blocks.iter().any(|block| block.magic == NARC_GMIF) {
+        return Err("damaged NARC: no GMIF block".into());
+    }
+    Ok(blocks)
+}
+
+/// Rebuilds a NARC archive with `files` substituted for its subfiles, keeping every other block
+/// (the BTNF name table) and the header as they were.
+fn rebuild_narc(
+    original: &[u8],
+    blocks: &[NarcBlock<'_>],
+    files: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let header_size = usize::from(u16_at(original, 0x0c));
+    let data_len: usize = files.iter().map(Vec::len).sum();
+    let btaf_size = 12 + files.len() * 8;
+    let mut btaf = Vec::with_capacity(btaf_size);
+    btaf.extend_from_slice(&NARC_BTAF.to_le_bytes());
+    btaf.extend_from_slice(&(btaf_size as u32).to_le_bytes());
+    btaf.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    let mut at = 0usize;
+    for file in files {
+        btaf.extend_from_slice(&(at as u32).to_le_bytes());
+        at += file.len();
+        btaf.extend_from_slice(&(at as u32).to_le_bytes());
+    }
+    let mut body = Vec::new();
+    for block in blocks {
+        match block.magic {
+            NARC_BTAF => body.extend_from_slice(&btaf),
+            NARC_GMIF => {
+                body.extend_from_slice(&NARC_GMIF.to_le_bytes());
+                body.extend_from_slice(&((8 + data_len) as u32).to_le_bytes());
+                for file in files {
+                    body.extend_from_slice(file);
+                }
+            }
+            _ => body.extend_from_slice(block.bytes),
+        }
+    }
+    let total = header_size + body.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&original[..header_size]);
+    put_u32(&mut out, 0x08, total as u32);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// The end of the last file in a FAT `(offset, size)` pair.
+fn last_file_end(rom: &[u8], fat: (usize, usize)) -> Result<usize, String> {
+    let (at, len) = fat;
+    let table = at
+        .checked_add(len)
+        .and_then(|end| rom.get(at..end))
+        .ok_or("the FAT runs past the end of the ROM")?;
+    let mut max_end = 0usize;
+    for entry in table.as_chunks::<8>().0 {
+        let end = u32_at(entry, 4) as usize;
+        max_end = max_end.max(end);
+    }
+    if max_end > rom.len() {
+        return Err(format!(
+            "the FAT names a file past the end of the ROM (0x{max_end:X} > 0x{:X})",
+            rom.len()
+        ));
+    }
+    Ok(max_end)
+}
+
+/// Where the rebuilt archive goes: aligned to 0x200 after `last_end`, failing with the sizes when
+/// the ROM padding cannot hold it.
+fn place_archive(last_end: usize, archive_len: usize, image_len: usize) -> Result<(usize, usize), String> {
+    let start = last_end
+        .checked_add(PLACEMENT_ALIGN - 1)
+        .map(|end| end & !(PLACEMENT_ALIGN - 1))
+        .ok_or("the ROM is too large to place the patched zone events archive")?;
+    let end = start
+        .checked_add(archive_len)
+        .filter(|end| *end <= image_len)
+        .ok_or_else(|| {
+            format!(
+                "the ROM has too little padding after its last file (0x{last_end:X}): the patched \
+                 zone events archive needs 0x{archive_len:X} bytes at 0x{start:X} but the image \
+                 ends at 0x{image_len:X}"
+            )
+        })?;
+    Ok((start, end))
+}
+
+/// The NDS header checksum at `0x15E`: CRC-16/MODBUS (reflected poly 0xA001, init 0xFFFF, no final
+/// xor) over the header bytes before it.
+fn header_crc(data: &[u8]) -> u16 {
+    let mut crc = 0xffffu16;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xa001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn put_u16(out: &mut [u8], at: usize, value: u16) {
+    out[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::ghosts::{SENTINEL_X, SENTINEL_Z};
+
+    // ---------------------------------------------------------------- zone event fixtures
+
+    const ADDED: usize = 6 * ZONE_NPC_SIZE;
+
+    /// A zone event file: header, BG entries, NPC entries (`(uid, sprite, gridX, gridZ)`), warps,
+    /// triggers and an init script tail. The bytes of every section are distinct patterns so a
+    /// shifted or overwritten section is caught.
+    fn zone_file(
+        bg: usize,
+        npcs: &[(u16, u16, u16, u16)],
+        warp: usize,
+        trigger: usize,
+        init_tail: &[u8],
+    ) -> Vec<u8> {
+        let sections_end = ZONE_HEADER_SIZE
+            + bg * ZONE_BG_SIZE
+            + npcs.len() * ZONE_NPC_SIZE
+            + warp * ZONE_WARP_SIZE
+            + trigger * ZONE_TRIGGER_SIZE;
+        let mut out = Vec::new();
+        out.extend_from_slice(&((sections_end - 4) as u32).to_le_bytes());
+        out.extend_from_slice(&[bg as u8, npcs.len() as u8, warp as u8, trigger as u8]);
+        out.extend_from_slice(&vec![0xb1; bg * ZONE_BG_SIZE]);
+        for (i, &(uid, sprite, grid_x, grid_z)) in npcs.iter().enumerate() {
+            let mut entry = vec![0u8; ZONE_NPC_SIZE];
+            entry[0x00..0x02].copy_from_slice(&uid.to_le_bytes());
+            entry[0x02..0x04].copy_from_slice(&sprite.to_le_bytes());
+            entry[0x04..0x06].copy_from_slice(&(2u16).to_le_bytes()); // moveCode
+            entry[0x06..0x08].copy_from_slice(&(7u16 + i as u16).to_le_bytes()); // evType
+            entry[0x08..0x0a].copy_from_slice(&(1u16).to_le_bytes()); // spawnFlag
+            entry[0x0a..0x0c].copy_from_slice(&(0x100u16 + i as u16).to_le_bytes()); // script
+            entry[0x0c..0x0e].copy_from_slice(&(1u16).to_le_bytes()); // faceDir
+            entry[0x0e..0x18].fill(0x5a); // params
+            entry[0x18..0x1c].copy_from_slice(&0xdead_beefu32.to_le_bytes()); // isRail
+            entry[0x1c..0x1e].copy_from_slice(&grid_x.to_le_bytes());
+            entry[0x1e..0x20].copy_from_slice(&grid_z.to_le_bytes());
+            entry[0x20..0x24].copy_from_slice(&0x0003_0000u32.to_le_bytes()); // height
+            out.extend_from_slice(&entry);
+        }
+        out.extend_from_slice(&vec![0xc2; warp * ZONE_WARP_SIZE]);
+        out.extend_from_slice(&vec![0xd3; trigger * ZONE_TRIGGER_SIZE]);
+        out.extend_from_slice(init_tail);
+        out
+    }
+
+    /// What the patched ROM must append for a ghost: written here by the spec's offsets, not by
+    /// the production code.
+    fn expected_ghost(uid: u16, sprite: u16) -> Vec<u8> {
+        let mut entry = vec![0u8; ZONE_NPC_SIZE];
+        entry[0x00..0x02].copy_from_slice(&uid.to_le_bytes());
+        entry[0x02..0x04].copy_from_slice(&sprite.to_le_bytes());
+        // +0x04 moveCode 0, +0x06 evType 0, +0x08 spawnFlag 0, +0x0A script 0
+        entry[0x0c..0x0e].copy_from_slice(&1u16.to_le_bytes()); // faceDir down
+        // +0x0E..+0x17 params 0, +0x18 isRail 0
+        entry[0x1c..0x1e].copy_from_slice(&SENTINEL_X.to_le_bytes());
+        entry[0x1e..0x20].copy_from_slice(&SENTINEL_Z.to_le_bytes());
+        // +0x20 y 0
+        entry
+    }
+
+    // ---------------------------------------------------------------- NARC fixtures
+
+    /// A NARC holding `files` in the real games' layout (BTAF, BTNF, GMIF).
+    fn narc(files: &[&[u8]]) -> Vec<u8> {
+        let btaf_size = 12 + files.len() * 8;
+        let data_len: usize = files.iter().map(|f| f.len()).sum();
+        let mut out = vec![0u8; 0x10];
+        out[0..4].copy_from_slice(b"NARC");
+        out[4..6].copy_from_slice(&0xfffeu16.to_le_bytes()); // BOM 0xFEFF
+        out[6..8].copy_from_slice(&0x0100u16.to_le_bytes()); // version
+        out[0x0c..0x0e].copy_from_slice(&0x10u16.to_le_bytes()); // header size
+        out[0x0e..0x10].copy_from_slice(&3u16.to_le_bytes()); // BTAF, BTNF, GMIF
+        out.extend_from_slice(b"BTAF");
+        out.extend_from_slice(&(btaf_size as u32).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        let mut at = 0usize;
+        for file in files {
+            out.extend_from_slice(&(at as u32).to_le_bytes());
+            at += file.len();
+            out.extend_from_slice(&(at as u32).to_le_bytes());
+        }
+        out.extend_from_slice(b"BTNF");
+        out.extend_from_slice(&0x10u32.to_le_bytes());
+        out.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 1, 0]);
+        out.extend_from_slice(b"GMIF");
+        out.extend_from_slice(&((8 + data_len) as u32).to_le_bytes());
+        for file in files {
+            out.extend_from_slice(file);
+        }
+        let total = out.len();
+        out[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+        out
+    }
+
+    // ---------------------------------------------------------------- NDS fixtures
+
+    /// The NDS header checksum, written independently of the production code.
+    fn header_crc16(header: &[u8]) -> u16 {
+        let mut crc = 0xffffu16;
+        for &byte in header {
+            crc ^= u16::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xa001 } else { crc >> 1 };
+            }
+        }
+        crc
+    }
+
+    /// A minimal NDS image whose `/a/1/2/6` is the NARC of `files`, with a `tail-file` (not in
+    /// the FNT, just a FAT entry) at `tail_at`, of length `image_len`.
+    fn build_rom(files: &[Vec<u8>], tail_at: usize, image_len: usize, used_size: u32) -> Vec<u8> {
+        let refs: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+        let archive = narc(&refs);
+        // FNT: root, a, a/1, a/1/2; dir 2 holds "0" (id 0), "6" (id 1), "7" (id 2).
+        let mut fnt = vec![0u8; 32];
+        fnt.extend_from_slice(&[0x81, b'a', 1, 0, 0]); // 32: root -> dir a (1)
+        fnt.extend_from_slice(&[0x81, b'1', 2, 0, 0]); // 37: a -> dir 1 (2)
+        fnt.extend_from_slice(&[0x81, b'2', 3, 0, 0]); // 42: a/1 -> dir 2 (3)
+        fnt.extend_from_slice(&[0x01, b'0', 0x01, b'6', 0x01, b'7', 0]); // 47: files 0, 6, 7
+        let fnt_size = fnt.len();
+        for (slot, at, file_id) in [(0usize, 32usize, 0u16), (1, 37, 0), (2, 42, 0), (3, 47, 0)] {
+            fnt[slot * 8..slot * 8 + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            fnt[slot * 8 + 4..slot * 8 + 6].copy_from_slice(&file_id.to_le_bytes());
+        }
+        let fnt_at = 0x200usize;
+        let fat_at = fnt_at + fnt_size;
+        let fat_size = 3 * 8;
+        let data_at = 0x300usize;
+        let dummy = b"file0";
+        let archive_at = 0x400usize;
+        let archive_end = archive_at + archive.len();
+        let tail = b"tail-file";
+        let tail_end = tail_at + tail.len();
+        assert!(archive_end <= tail_at, "fixture: archive overlaps the tail file");
+        assert!(tail_end <= image_len, "fixture: tail file past the image");
+        let mut out = vec![0u8; image_len];
+        out[0x0c..0x10].copy_from_slice(b"IREO");
+        out[0x40..0x44].copy_from_slice(&(fnt_at as u32).to_le_bytes());
+        out[0x44..0x48].copy_from_slice(&(fnt_size as u32).to_le_bytes());
+        out[0x48..0x4c].copy_from_slice(&(fat_at as u32).to_le_bytes());
+        out[0x4c..0x50].copy_from_slice(&(fat_size as u32).to_le_bytes());
+        out[0x80..0x84].copy_from_slice(&used_size.to_le_bytes());
+        out[fnt_at..fnt_at + fnt_size].copy_from_slice(&fnt);
+        out[fat_at..fat_at + 4].copy_from_slice(&(data_at as u32).to_le_bytes());
+        out[fat_at + 4..fat_at + 8]
+            .copy_from_slice(&((data_at + dummy.len()) as u32).to_le_bytes());
+        out[fat_at + 8..fat_at + 12].copy_from_slice(&(archive_at as u32).to_le_bytes());
+        out[fat_at + 12..fat_at + 16].copy_from_slice(&(archive_end as u32).to_le_bytes());
+        out[fat_at + 16..fat_at + 20].copy_from_slice(&(tail_at as u32).to_le_bytes());
+        out[fat_at + 20..fat_at + 24].copy_from_slice(&(tail_end as u32).to_le_bytes());
+        out[data_at..data_at + dummy.len()].copy_from_slice(dummy);
+        out[archive_at..archive_end].copy_from_slice(&archive);
+        out[tail_at..tail_end].copy_from_slice(tail);
+        let crc = header_crc16(&out[..0x15e]);
+        out[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// The three-fixture ROM: two zone event files (the first with every section non-empty, the
+    /// second empty) and a four-byte zero file that is not a zone event file.
+    fn sample_files() -> Vec<Vec<u8>> {
+        vec![
+            zone_file(1, &[(2, 77, 11, 16), (3, 78, 5, 6)], 1, 1, b"init-a"),
+            zone_file(0, &[], 0, 0, b"init-b"),
+            vec![0, 0, 0, 0],
+        ]
+    }
+
+    fn sample_rom(used_size: u32) -> Vec<u8> {
+        build_rom(&sample_files(), 0x2000, 0x4000, used_size)
+    }
+
+    // ---------------------------------------------------------------- rules
+
+    #[test]
+    fn an_unchanged_archive_rebuilds_byte_identically() {
+        // Only files the patcher skips: the rebuilt archive must be the same bytes as the old one,
+        // even though it moved to the padding.
+        let files = vec![vec![0, 0, 0, 0], vec![0u8; 16]];
+        let rom = build_rom(&files, 0x2000, 0x4000, 0x4000);
+        let old = names::nds_file(&rom, ZONE_EVENTS_PATH)
+            .expect("read")
+            .expect("the zone archive")
+            .to_vec();
+        let patched = patch_rom(&rom).expect("patch");
+        assert_eq!(patched.report.zones_patched, 0);
+        assert_eq!(patched.report.skipped_not_event, vec![0, 1]);
+        assert_ne!(patched.report.new_archive, patched.report.old_archive);
+        let new = names::nds_file(&patched.image, ZONE_EVENTS_PATH)
+            .expect("read")
+            .expect("the moved zone archive")
+            .to_vec();
+        assert_eq!(new, old, "no zone changed, so the rebuilt archive is identical");
+    }
+
+    #[test]
+    fn every_zone_gets_the_six_ghost_entries_and_keeps_the_rest_intact() {
+        let rom = sample_rom(0x4000);
+        let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
+        let patched = patch_rom(&rom).expect("patch");
+        assert_eq!(patched.report.files, 3);
+        assert_eq!(patched.report.zones_patched, 2);
+        assert_eq!(patched.report.skipped_not_event, vec![2]);
+        assert_eq!(patched.report.skipped_conflict, Vec::<usize>::new());
+
+        let new_narc = names::nds_file(&patched.image, ZONE_EVENTS_PATH)
+            .expect("read")
+            .expect("the moved zone archive");
+        let old_files = names::narc_files(&old_narc).expect("old files");
+        let new_files = names::narc_files(new_narc).expect("new files");
+        assert_eq!(new_files.len(), 3);
+        assert_eq!(new_files[2], old_files[2], "not an event file: left byte-identical");
+
+        for (index, old) in old_files.iter().enumerate().take(2) {
+            let new = new_files[index];
+            let bg = usize::from(old[4]);
+            let npc = usize::from(old[5]);
+            let npc_start = ZONE_HEADER_SIZE + bg * ZONE_BG_SIZE;
+            let npc_end = npc_start + npc * ZONE_NPC_SIZE;
+            assert_eq!(new.len(), old.len() + ADDED, "zone {index}: six entries appended");
+            let old_init = u32::from_le_bytes(old[0..4].try_into().unwrap());
+            let new_init = u32::from_le_bytes(new[0..4].try_into().unwrap());
+            assert_eq!(new_init, old_init + ADDED as u32, "zone {index}: initOffset adjusted");
+            assert_eq!(new[4], old[4], "zone {index}: BG count unchanged");
+            assert_eq!(usize::from(new[5]), npc + 6, "zone {index}: NPC count + 6");
+            assert_eq!(new[6..8], old[6..8], "zone {index}: warp/trigger counts unchanged");
+            assert_eq!(
+                &new[ZONE_HEADER_SIZE..npc_end],
+                &old[ZONE_HEADER_SIZE..npc_end],
+                "zone {index}: BG and existing NPC bytes intact"
+            );
+            let expected = [
+                expected_ghost(0xf0, 239),
+                expected_ghost(0xf1, 240),
+                expected_ghost(0xf2, 239),
+                expected_ghost(0xf3, 240),
+                expected_ghost(0xf4, 239),
+                expected_ghost(0xf5, 240),
+            ];
+            for (slot, bytes) in expected.iter().enumerate() {
+                let at = npc_end + slot * ZONE_NPC_SIZE;
+                assert_eq!(
+                    &new[at..at + ZONE_NPC_SIZE],
+                    bytes.as_slice(),
+                    "zone {index}: ghost slot {slot} bytes"
+                );
+            }
+            assert_eq!(
+                &new[npc_end + ADDED..],
+                &old[npc_end..],
+                "zone {index}: warps, triggers and init scripts shift intact"
+            );
+            // The patched header still obeys the format's relation.
+            let new_sections_end = ZONE_HEADER_SIZE
+                + bg * ZONE_BG_SIZE
+                + (npc + 6) * ZONE_NPC_SIZE
+                + usize::from(old[6]) * ZONE_WARP_SIZE
+                + usize::from(old[7]) * ZONE_TRIGGER_SIZE;
+            assert_eq!(new_init + 4, new_sections_end as u32);
+        }
+    }
+
+    #[test]
+    fn the_archive_moves_to_aligned_padding_and_the_fat_and_header_are_updated() {
+        let rom = sample_rom(0x800);
+        let old = names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap();
+        let tail_end = 0x2000 + b"tail-file".len();
+        let patched = patch_rom(&rom).expect("patch");
+        assert_eq!(patched.report.file_id, old.id);
+        assert_eq!(patched.report.old_archive, (old.start, old.end));
+        let (start, end) = patched.report.new_archive;
+        assert_eq!(start % 0x200, 0, "aligned to 0x200");
+        assert_eq!(start, (tail_end + 0x1ff) & !0x1ff, "placed after the last file");
+        assert_eq!(patched.image.len(), rom.len(), "never grows the image");
+
+        let moved = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH)
+            .expect("read")
+            .expect("the archive");
+        assert_eq!((moved.start, moved.end), (start, end));
+        assert_eq!(moved.id, old.id);
+        assert_eq!(moved.fat_at, old.fat_at, "same FAT entry");
+        let rebuilt = &patched.image[start..end];
+        assert_eq!(rebuilt, names::nds_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap());
+        assert_eq!(&patched.image[old.start..old.end], &rom[old.start..old.end], "old archive untouched");
+        assert_eq!(&patched.image[moved.fat_at..moved.fat_at + 8], &[start as u8, (start >> 8) as u8, (start >> 16) as u8, (start >> 24) as u8, end as u8, (end >> 8) as u8, (end >> 16) as u8, (end >> 24) as u8]);
+
+        let used = u32::from_le_bytes(patched.image[0x80..0x84].try_into().unwrap());
+        assert_eq!(used as usize, end, "used size raised to the new end");
+        assert!(patched.report.used_size_updated);
+
+        // When the old used size already covers the new end, it is left alone.
+        let roomy = sample_rom(0x4000);
+        let patched_roomy = patch_rom(&roomy).expect("patch");
+        assert!(patched_roomy.report.new_archive.1 < 0x4000);
+        assert_eq!(&patched_roomy.image[0x80..0x84], &roomy[0x80..0x84]);
+        assert!(!patched_roomy.report.used_size_updated);
+    }
+
+    #[test]
+    fn the_header_checksum_is_the_crc16_of_the_header_before_it() {
+        assert_eq!(header_crc16(b"123456789"), 0x4b37, "CRC-16/MODBUS check value");
+        let rom = sample_rom(0x800);
+        assert_eq!(
+            u16::from_le_bytes(rom[0x15e..0x160].try_into().unwrap()),
+            header_crc16(&rom[..0x15e]),
+            "the fixture header starts valid"
+        );
+        let patched = patch_rom(&rom).expect("patch");
+        let stored = u16::from_le_bytes(patched.image[0x15e..0x160].try_into().unwrap());
+        assert_eq!(stored, header_crc16(&patched.image[..0x15e]));
+        assert_ne!(
+            stored,
+            u16::from_le_bytes(rom[0x15e..0x160].try_into().unwrap()),
+            "the used size changed, so the checksum did too"
+        );
+    }
+
+    #[test]
+    fn a_rom_without_enough_padding_is_refused() {
+        // The tail file ends 0x200a, the new archive needs more than 0x1ff6 bytes... make the image
+        // end right after the tail so the aligned placement cannot fit.
+        let files = sample_files();
+        let rom = build_rom(&files, 0x2000, 0x2010, 0x2010);
+        let err = patch_rom(&rom).expect_err("no room");
+        assert!(err.contains("padding"), "clear error, got: {err}");
+        assert!(err.contains("0x"), "mentions the sizes, got: {err}");
+    }
+
+    #[test]
+    fn patching_an_already_patched_rom_is_refused() {
+        let rom = sample_rom(0x4000);
+        let patched = patch_rom(&rom).expect("first patch");
+        let err = patch_rom(&patched.image).expect_err("second patch");
+        assert!(err.contains("already patched"), "clear error, got: {err}");
+    }
+
+    #[test]
+    fn zones_that_cannot_take_the_ghosts_are_skipped_and_reported() {
+        let full: Vec<(u16, u16, u16, u16)> =
+            (0..250u16).map(|i| (0x100 + i, 77, 1, 1)).collect();
+        let files = vec![
+            zone_file(1, &[(2, 77, 11, 16)], 0, 0, b"a"),
+            zone_file(0, &[(0xf0, 12, 1, 1)], 0, 0, b"uid-conflict"),
+            zone_file(0, &full, 0, 0, b"full"),
+            zone_file(0, &[(3, 78, 4, 4)], 0, 0, b"ok"),
+        ];
+        let rom = build_rom(&files, 0x4000, 0x8000, 0x8000);
+        let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
+        let patched = patch_rom(&rom).expect("patch");
+        assert_eq!(patched.report.zones_patched, 2);
+        assert_eq!(patched.report.skipped_conflict, vec![1, 2]);
+        assert_eq!(patched.report.skipped_not_event, Vec::<usize>::new());
+        let new_narc = names::nds_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap();
+        let old_files = names::narc_files(&old_narc).unwrap();
+        let new_files = names::narc_files(new_narc).unwrap();
+        assert_eq!(new_files[1], old_files[1], "uid-conflict zone left unchanged");
+        assert_eq!(new_files[2], old_files[2], "full zone left unchanged");
+        assert_eq!(new_files[0].len(), old_files[0].len() + ADDED);
+        assert_eq!(new_files[3].len(), old_files[3].len() + ADDED);
+    }
+
+    #[test]
+    fn the_ghost_table_matches_the_appended_entries() {
+        assert_eq!(GHOST_SLOTS.len(), 6);
+        for (slot, ghost) in GHOST_SLOTS.iter().enumerate() {
+            assert_eq!(ghost.uid, 0xf0 + slot as u16);
+            assert_eq!(ghost.friend_slot, (slot / 2) as u8);
+            assert_eq!(ghost.sprite, if slot % 2 == 0 { 239 } else { 240 });
+            assert_eq!(ghost.sentinel, (SENTINEL_X, SENTINEL_Z));
+        }
+    }
+
+    // ---------------------------------------------------------------- the real ROM
+
+    #[test]
+    #[ignore = "reads the ROM named by RYU_ROM (512 MB, read only)"]
+    fn the_real_rom_resolves_the_zone_events_at_473_and_patches_cleanly() {
+        let path = std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read");
+        let rom = std::fs::read(&path).expect("the ROM");
+        let archive = names::nds_rom_file(&rom, ZONE_EVENTS_PATH)
+            .expect("file system")
+            .expect("the zone events archive by path");
+        assert_eq!(archive.id, 473, "the archive resolves to FAT id 473");
+        assert_eq!(names::narc_files(&rom[archive.start..archive.end]).unwrap().len(), 881);
+        assert_eq!(
+            u16::from_le_bytes(rom[0x15e..0x160].try_into().unwrap()),
+            header_crc16(&rom[..0x15e]),
+            "the real header checksum"
+        );
+
+        let patched = patch_rom(&rom).expect("patch the real ROM");
+        assert_eq!(patched.report.file_id, 473);
+        assert_eq!(patched.report.files, 881);
+        assert_eq!(patched.report.zones_patched, 880, "all but the four-byte empty file 615");
+        assert_eq!(patched.report.skipped_not_event, vec![615]);
+        assert!(patched.report.skipped_conflict.is_empty());
+        assert_eq!(patched.report.old_archive, (archive.start, archive.end));
+        assert_eq!(patched.image.len(), rom.len());
+        assert_eq!(
+            u16::from_le_bytes(patched.image[0x15e..0x160].try_into().unwrap()),
+            header_crc16(&patched.image[..0x15e]),
+            "the patched header checksum"
+        );
+
+        // Every other file stays byte-identical and untouched in the file table.
+        let (fat_at, fat_size) = (0x363a00usize, 0x14b0usize);
+        assert_eq!(
+            u32::from_le_bytes(rom[0x48..0x4c].try_into().unwrap()) as usize, fat_at
+        );
+        for id in 0..fat_size / 8 {
+            let at = fat_at + id * 8;
+            if id == 473 {
+                continue;
+            }
+            assert_eq!(
+                &patched.image[at..at + 8],
+                &rom[at..at + 8],
+                "file {id} FAT entry untouched"
+            );
+            let start = u32::from_le_bytes(rom[at..at + 4].try_into().unwrap()) as usize;
+            let end = u32::from_le_bytes(rom[at + 4..at + 8].try_into().unwrap()) as usize;
+            if end > start {
+                assert_eq!(
+                    &patched.image[start..end],
+                    &rom[start..end],
+                    "file {id} bytes untouched"
+                );
+            }
+        }
+        let moved = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap();
+        assert_eq!(moved.start % 0x200, 0);
+        assert_eq!((moved.start, moved.end), patched.report.new_archive);
+    }
+}

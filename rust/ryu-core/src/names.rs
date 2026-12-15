@@ -191,6 +191,24 @@ fn narc_ranges(narc: &[u8]) -> Result<Vec<Range<usize>>, String> {
 
 /// One file of the ROM's file system by its path (`ndsFile`, e.g. `"a/0/0/2"`), or `None`.
 pub fn nds_file<'a>(rom: &'a [u8], path: &str) -> Result<Option<&'a [u8]>, String> {
+    let Some(file) = nds_rom_file(rom, path)? else {
+        return Ok(None);
+    };
+    Ok(rom.get(file.start..file.end).filter(|file| !file.is_empty()))
+}
+
+/// Where a file of the ROM's file system sits: its id, the offset of its FAT entry and its byte
+/// range in the image.
+pub(crate) struct NdsRomFile {
+    pub id: usize,
+    pub fat_at: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The file at `path` in the ROM's file system (`ndsFile`), with its id and its FAT entry, or
+/// `None` when the file system has no such file.
+pub(crate) fn nds_rom_file(rom: &[u8], path: &str) -> Result<Option<NdsRomFile>, String> {
     let header = nds_header(rom, rom.len())?;
     let fnt = &rom[header.fnt.0..header.fnt.0 + header.fnt.1];
     let fat = &rom[header.fat.0..header.fat.0 + header.fat.1];
@@ -200,7 +218,12 @@ pub fn nds_file<'a>(rom: &'a [u8], path: &str) -> Result<Option<&'a [u8]>, Strin
     let Some((start, end)) = fat_entry(fat, id) else {
         return Ok(None);
     };
-    Ok(rom.get(start..end).filter(|file| !file.is_empty()))
+    Ok(Some(NdsRomFile { id, fat_at: header.fat.0 + id * 8, start, end }))
+}
+
+/// The file allocation table's offset and size in the ROM image.
+pub(crate) fn nds_fat(rom: &[u8]) -> Result<(usize, usize), String> {
+    Ok(nds_header(rom, rom.len())?.fat)
 }
 
 /// The parts of an NDS header the file system lives in: the name table and the file table.

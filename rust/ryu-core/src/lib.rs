@@ -12,6 +12,7 @@
 //!   the data souldew bundles (PokéAPI) as the fallback.
 //! - [`catch`]: the chance one ball catches a wild Pokémon.
 //! - [`caps`]: Boundless Black 2's level caps.
+//! - [`world`]: shared-world support: the ghost NPC table and the pure ROM patcher that adds it.
 //! - [`port`]: the souldew Gen 5 party and battle readers, as plain modules.
 
 pub mod battle;
@@ -26,3 +27,4 @@ pub mod places;
 pub mod port;
 pub mod progress;
 pub mod types;
+pub mod world;
