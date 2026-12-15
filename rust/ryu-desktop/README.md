@@ -315,6 +315,11 @@ and send arbitrary trade bodies; the receiver still validates every raw slot (ch
 PID), enforces its own safe-state gate, reservation and cancel rules, and refuses a received PID
 that is already in its party.
 
+**Reservations.** A Pokémon offered in an open trade cannot be offered or given in another one. The
+journal keeps that promise across restarts: a journaled trade that is not saved or aborted still
+reserves the Pokémon it gives (by PID), so it cannot be offered to a third player before the first
+trade finishes.
+
 Before any RAM write the trade is durably recorded in `$XDG_DATA_HOME/ryubound/trades.jsonl` (one
 JSON line per event; the latest line per `id` wins), fsynced after every append. The journal is
 read as bytes line by line: a non-newline-terminated final line that is invalid UTF-8 or

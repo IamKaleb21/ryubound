@@ -94,6 +94,11 @@ impl TradeRuntime {
                     JournalPhase::Aborted | JournalPhase::Pending => JournalState::Aborted,
                 };
                 JournalNote {
+                    settled: matches!(
+                        entry.phase,
+                        JournalPhase::Saved | JournalPhase::Aborted | JournalPhase::Pending
+                    ),
+                    given_pid: entry.given_pid,
                     id: entry.id,
                     partner: entry.partner,
                     state,

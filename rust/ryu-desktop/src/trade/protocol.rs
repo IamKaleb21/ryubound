@@ -141,6 +141,10 @@ pub struct JournalNote {
     pub partner: String,
     pub state: JournalState,
     pub received_hex: String,
+    /// The Pokémon this side gives in that trade: reserved until the trade is settled.
+    pub given_pid: u32,
+    /// Saved or aborted: the entry no longer reserves anything.
+    pub settled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -385,7 +389,14 @@ impl Engine {
     }
 
     fn reservation_conflict(&self, exclude: Option<&str>, slot: u8, pid: u32) -> bool {
-        self.trades.iter().any(|trade| {
+        // A journaled trade that is not saved or aborted still owes its Pokémon, also after a
+        // restart, when it is no longer a live trade (slots move between sessions; the PID does not).
+        let journaled = self.recovered.iter().any(|recovered| {
+            exclude != Some(recovered.note.id.as_str())
+                && !recovered.note.settled
+                && recovered.note.given_pid == pid
+        });
+        journaled || self.trades.iter().any(|trade| {
             exclude != Some(trade.id.as_str())
                 && matches!(trade.phase, Phase::Offered | Phase::Answered | Phase::Confirmed)
                 && trade
@@ -1812,6 +1823,8 @@ mod tests {
             partner: "ana".into(),
             state: JournalState::Prepared,
             received_hex: super::super::hex_encode(&job.received_bytes),
+            given_pid: 0,
+            settled: false,
         }));
         let effects = a_restarted.tick(Duration::from_millis(0));
         let request = status_request_of(&effects);
@@ -1859,6 +1872,8 @@ mod tests {
             partner: "ana".into(),
             state: JournalState::Prepared,
             received_hex: received_hex.clone(),
+            given_pid: 0,
+            settled: false,
         }));
         let mut b_restarted = Engine::new(None);
         b_restarted.seed_journal(std::iter::once(JournalNote {
@@ -1866,6 +1881,8 @@ mod tests {
             partner: "bob".into(),
             state: JournalState::Committed,
             received_hex: super::super::hex_encode(&slot_bytes(0x1111, 25)),
+            given_pid: 0,
+            settled: false,
         }));
 
         let effects = a_restarted.tick(Duration::from_millis(0));
@@ -1924,6 +1941,8 @@ mod tests {
             partner: "ana".into(),
             state: JournalState::Prepared,
             received_hex: super::super::hex_encode(&slot_bytes(0x2222, 25)),
+            given_pid: 0,
+            settled: false,
         }));
         let request = status_request_of(&a2.tick(Duration::from_millis(0)));
         let effects = a2.receive(
@@ -1957,6 +1976,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unsettled_journal_entry_reserves_its_given_pokemon_after_a_restart() {
+        let journaled = |settled: bool| JournalNote {
+            id: "old".into(),
+            partner: "beto".into(),
+            state: JournalState::Committed,
+            received_hex: super::super::hex_encode(&slot_bytes(0x2222, 25)),
+            given_pid: 0x1111,
+            settled,
+        };
+        let t0 = Duration::from_secs(1);
+        let mut engine = Engine::new(None);
+        engine.seed_journal(std::iter::once(journaled(false)));
+        assert!(
+            engine.offer("t2".into(), "carla".into(), mon(0x1111, 2), t0).is_err(),
+            "a Pokémon promised in an unsettled trade cannot be offered to anyone else"
+        );
+        let mut engine = Engine::new(None);
+        engine.seed_journal(std::iter::once(journaled(true)));
+        assert!(
+            engine.offer("t2".into(), "carla".into(), mon(0x1111, 2), t0).is_ok(),
+            "a saved trade no longer reserves anything"
+        );
+    }
+
+    #[test]
     fn a_replayed_data_for_a_committed_journal_id_is_answered_with_ack_only() {
         let received = slot_bytes(0x2222, 25);
         let mut engine = Engine::new(None);
@@ -1965,6 +2009,8 @@ mod tests {
             partner: "ana".into(),
             state: JournalState::Committed,
             received_hex: super::super::hex_encode(&received),
+            given_pid: 0,
+            settled: false,
         }));
         let data = json!({ "trade": {
             "kind": "data",
@@ -2003,6 +2049,8 @@ mod tests {
             partner: "ana".into(),
             state: JournalState::Prepared,
             received_hex: super::super::hex_encode(&received),
+            given_pid: 0,
+            settled: false,
         }));
         let request = json!({ "trade": { "kind": "status", "id": "t1" } });
         let effects = engine.receive("ana", &request, Duration::from_millis(0));
