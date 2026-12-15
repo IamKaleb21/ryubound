@@ -205,7 +205,7 @@ impl WorldRuntime {
         if let Some(friend) = step.started {
             return Some(TriggerEvent::Poked { friend });
         }
-        step.restored.then_some(TriggerEvent::Restored)
+        step.missed.then_some(TriggerEvent::Missed)
     }
 
     /// Set the session's cleaning flag decided at start; when disabled, log it once.

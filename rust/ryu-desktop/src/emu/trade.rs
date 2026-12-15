@@ -173,7 +173,7 @@ impl TradeRuntime {
         }
     }
 
-    /// The shared world poked a friend's ghost (or restored the grid): arm or disarm the bridge.
+    /// The shared world poked a friend's ghost (or the interaction missed): arm or disarm the bridge.
     pub fn on_trigger(&mut self, event: TriggerEvent, frame: u64) {
         match event {
             TriggerEvent::Poked { friend } => {
@@ -181,7 +181,7 @@ impl TradeRuntime {
                     self.bridge.arm(friend, frame);
                 }
             }
-            TriggerEvent::Restored => self.bridge.disarm(),
+            TriggerEvent::Missed => self.bridge.disarm(),
         }
     }
 

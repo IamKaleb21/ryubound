@@ -17,9 +17,13 @@ use super::pos::LocalPlayer;
 
 /// The sentinel grid tile (`(200, 200)`).
 pub const SENTINEL_GRID: (u16, u16) = (200, 200);
-/// Frames to wait for the trade ScriptWork after poking the ghost (the game starts it the frame
-/// after A, L12); then restore, so a missed interaction never leaves the ghost blocking the tile.
-pub const TRIGGER_WAIT_FRAMES: u64 = 4;
+/// Frames the poked ghost stays in the tile after the A frame N. The game builds the trade
+/// ScriptWork while running frame N+1 and restoring the grid before N+1 aborts the interaction
+/// (link-spike.md, spike 4), so the ghost is restored before frame N+2, script or not.
+pub const TRIGGER_WAIT_FRAMES: u64 = 1;
+/// Frames the armed bridge waits to see the trade script (a missed interaction disarms it sooner
+/// through [`TriggerEvent::Missed`]; this only bounds a lost event).
+pub const ARM_WAIT_FRAMES: u64 = 30;
 /// The script id the ROM patch gives ghost NPCs (none: talking to them does nothing).
 pub const GHOST_SCRIPT_ID: u16 = 0;
 /// Frames the in-game negotiation may wait for the friend (~120 s at 60 fps).
@@ -91,7 +95,8 @@ pub fn find_trigger_target(player: &LocalPlayer, ghosts: &[GhostInFront]) -> Opt
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerEvent {
     Poked { friend: String },
-    Restored,
+    /// The ghost was restored and the game did not start the trade script.
+    Missed,
 }
 
 /// One RAM action of the trigger state machine.
@@ -107,8 +112,10 @@ pub struct TriggerStep {
     pub actions: Vec<TriggerAction>,
     /// Set when this frame poked a friend's ghost (the bridge arms for that friend).
     pub started: Option<String>,
-    /// Set when this frame restored the grid (the bridge stops waiting to arm).
+    /// Set when this frame restored the grid.
     pub restored: bool,
+    /// Set when the grid was restored without the trade script running (the bridge disarms).
+    pub missed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +178,7 @@ impl GhostTrigger {
                     actions,
                     started,
                     restored: false,
+                    missed: false,
                 }
             }
             TriggerState::Poked { target, frame: poked } => {
@@ -186,6 +194,7 @@ impl GhostTrigger {
                         }],
                         started: None,
                         restored: true,
+                        missed: !script_active,
                     }
                 } else {
                     TriggerStep::default()
@@ -468,7 +477,7 @@ impl GameBridge {
                         .map(|trade| trade.id.clone())
                         .collect();
                     self.state = BridgeState::Selecting { friend, open };
-                } else if frame.saturating_sub(since) > TRIGGER_WAIT_FRAMES {
+                } else if frame.saturating_sub(since) > ARM_WAIT_FRAMES {
                     self.state = BridgeState::Idle;
                 }
                 Vec::new()
@@ -1108,17 +1117,25 @@ mod tests {
     }
 
     #[test]
-    fn a_missed_trigger_restores_the_ghost_within_a_few_frames() {
+    fn the_trigger_restores_the_ghost_on_the_first_frame_the_script_could_exist() {
+        // Live (link-spike.md, spike 4): the game builds the trade ScriptWork while running frame
+        // N+1; restoring the grid before N+1 aborts the interaction. So the ghost is restored before
+        // frame N+2, and a restore without a script is a missed interaction.
         let mut trigger = GhostTrigger::new();
         let step = trigger.step(10, true, true, false, Some(target("ana")));
         assert_eq!(step.started, Some("ana".to_string()));
-        // The game starts the script the frame after A; a ghost left in the tile longer only
-        // blocks the player, so a missed interaction is undone within five frames.
-        let restored = (11..=15)
-            .map(|frame| trigger.step(frame, false, true, false, None))
-            .find(|step| step.restored)
-            .expect("restored within five frames");
-        assert_eq!(restored.actions, vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]);
+        let n1 = trigger.step(11, false, true, false, None);
+        assert!(n1.actions.is_empty(), "N+1 must keep the ghost in the tile");
+        let missed = trigger.step(12, false, true, false, None);
+        assert_eq!(missed.actions, vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]);
+        assert!(missed.restored && missed.missed);
+
+        // The script started: restored at N+2 too, but not a miss (the bridge must stay armed).
+        let mut trigger = GhostTrigger::new();
+        trigger.step(20, true, true, false, Some(target("ana")));
+        trigger.step(21, false, true, false, None);
+        let started = trigger.step(22, false, true, true, None);
+        assert!(started.restored && !started.missed);
     }
 
     #[test]
@@ -1643,7 +1660,7 @@ mod tests {
         let mut bridge = GameBridge::new();
         bridge.arm("ana".into(), 0);
         // No script appears after the trigger poke: idle after the wait window.
-        assert!(bridge.observe(TRIGGER_WAIT_FRAMES + 1, &obs(None, true, vec![]), "t").is_empty());
+        assert!(bridge.observe(ARM_WAIT_FRAMES + 1, &obs(None, true, vec![]), "t").is_empty());
         assert!(!bridge.busy(), "the armed wait expires");
         // Script appears, then the player cancels the party select (script ends, picked=0): idle,
         // no trade and no VAR_GO write.
