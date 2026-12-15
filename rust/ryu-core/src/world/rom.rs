@@ -1,20 +1,28 @@
-//! Patching a Boundless ROM image so every zone's event file carries ghost NPC entries.
+//! Patching a Boundless ROM image so every zone's event file carries ghost NPC entries and the
+//! unused global script 10250 runs the in-game trade script.
 //!
 //! The patch works only from bytes the caller hands in: the input image is read, and the result is
 //! one output image of the same length. The zone event archive (`/a/1/2/6.narc` in the games'
 //! naming, found through the FNT by path) is parsed out of the ROM, each zone event file gets six
-//! ghost NPC entries appended after its own NPC section, the archive is rebuilt and placed in the
-//! padding after every region the ROM already uses (FAT files, header-region binaries, DSi extended
-//! header regions and the used sizes), aligned to 0x200. The archive's FAT entry, the header's
-//! used-ROM-size when the new end goes past it, and the header checksum are updated.
+//! ghost NPC entries appended after its own NPC section, and the global scripts archive
+//! (`/a/0/5/6.narc`, file 1250 = global script 10250) gets its unused stub replaced with the trade
+//! script of [`super::link`]. Both archives are rebuilt and placed by the same rules: the own slot
+//! first, otherwise the first 0x200-aligned free gap below the DS-mode readable limit after every
+//! region the ROM already uses. Their FAT entries, the header's used-ROM-size when a new end goes
+//! past it, and the header checksum are updated.
 //!
 //! The patched image is meant for **DS mode**: it moves/edits the NTR content, so the DSi
 //! extended-header digests/hashes no longer match (the DSi regions themselves are left intact).
 //!
-//! See [`super::ghosts`] for the ghost entries themselves.
+//! See [`super::ghosts`] for the ghost entries themselves and [`super::link`] for the trade
+//! script and offer records.
 
 use crate::names;
 use crate::world::ghosts::{GhostSlot, GHOST_SLOTS, GHOST_UIDS};
+use crate::world::link::{
+    GLOBAL_SCRIPTS_PATH, TRADE_SCRIPT_FILE_INDEX, TRADE_SCRIPT_ID, UNUSED_SCRIPT_10250,
+    trade_script_file,
+};
 
 /// The path of the zone event archive in the ROM's FNT (the games' `/a/1/2/6.narc`).
 pub const ZONE_EVENTS_PATH: &str = "a/1/2/6";
@@ -87,11 +95,17 @@ pub struct PatchReport {
     pub skipped_not_event: Vec<usize>,
     /// Subfile indices skipped because they already use a ghost uid or cannot hold six more NPCs.
     pub skipped_conflict: Vec<usize>,
-    /// The archive's `(start, end)` in the ROM before the patch.
+    /// The zone events archive's `(start, end)` in the ROM before the patch.
     pub old_archive: (usize, usize),
-    /// The rebuilt archive's `(start, end)` in the ROM after the patch.
+    /// The rebuilt zone events archive's `(start, end)` in the ROM after the patch.
     pub new_archive: (usize, usize),
-    /// Whether the header's used-ROM-size had to grow to cover the new archive end.
+    /// The FAT id [`GLOBAL_SCRIPTS_PATH`] resolved to through the FNT.
+    pub script_file_id: usize,
+    /// The global scripts archive's `(start, end)` in the ROM before the patch.
+    pub script_old_archive: (usize, usize),
+    /// The rebuilt global scripts archive's `(start, end)` in the ROM after the patch.
+    pub script_new_archive: (usize, usize),
+    /// Whether the header's used-ROM-size had to grow to cover a new archive end.
     pub used_size_updated: bool,
 }
 
@@ -105,6 +119,7 @@ pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
     if rom.len() < NDS_HEADER_SIZE {
         return Err("not a DS ROM: its header is cut off".into());
     }
+    // Zone events archive: add the ghost NPCs to every zone event file.
     let archive = names::nds_rom_file(rom, ZONE_EVENTS_PATH)?
         .ok_or_else(|| format!("no {ZONE_EVENTS_PATH} (zone events archive) in the ROM"))?;
     if archive.start >= archive.end || archive.end > rom.len() {
@@ -122,6 +137,9 @@ pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
         skipped_conflict: Vec::new(),
         old_archive: (archive.start, archive.end),
         new_archive: (0, 0),
+        script_file_id: 0,
+        script_old_archive: (0, 0),
+        script_new_archive: (0, 0),
         used_size_updated: false,
     };
     for (index, file) in files.iter().enumerate() {
@@ -146,19 +164,75 @@ pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
         }
     }
     let rebuilt = rebuild_narc(original, &blocks, &rebuilt_files)?;
+
+    // Global scripts archive: replace the unused script 10250 with our trade script.
+    let script_archive = names::nds_rom_file(rom, GLOBAL_SCRIPTS_PATH)?
+        .ok_or_else(|| format!("no {GLOBAL_SCRIPTS_PATH} (global scripts archive) in the ROM"))?;
+    if script_archive.start >= script_archive.end || script_archive.end > rom.len() {
+        return Err(format!(
+            "{GLOBAL_SCRIPTS_PATH} has an empty or out-of-range FAT entry"
+        ));
+    }
+    let script_original = &rom[script_archive.start..script_archive.end];
+    let script_blocks = narc_blocks(script_original)?;
+    let mut script_files: Vec<Vec<u8>> = names::narc_files(script_original)?
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+    let script_file = script_files.get(TRADE_SCRIPT_FILE_INDEX).ok_or_else(|| {
+        format!(
+            "{GLOBAL_SCRIPTS_PATH} has no file {TRADE_SCRIPT_FILE_INDEX} for global script \
+             {TRADE_SCRIPT_ID}"
+        )
+    })?;
+    let trade_script = trade_script_file();
+    if script_file.as_slice() == trade_script.as_slice() {
+        return Err(format!(
+            "the ROM is already patched with the trade script (global script {TRADE_SCRIPT_ID})"
+        ));
+    }
+    if script_file.as_slice() != UNUSED_SCRIPT_10250 {
+        return Err(format!(
+            "global script {TRADE_SCRIPT_ID} (file {TRADE_SCRIPT_FILE_INDEX} of \
+             {GLOBAL_SCRIPTS_PATH}) is not the unused stub the patch replaces; refusing to \
+             overwrite a script the ROM may use"
+        ));
+    }
+    script_files[TRADE_SCRIPT_FILE_INDEX] = trade_script;
+    let script_rebuilt = rebuild_narc(script_original, &script_blocks, &script_files)?;
+    report.script_file_id = script_archive.id;
+    report.script_old_archive = (script_archive.start, script_archive.end);
+
+    // Place and write both rebuilt archives in turn: the second placement sees the first one's
+    // new FAT entry, so the two never overlap.
     let fat = names::nds_fat(rom)?;
-    let (start, end) = place_archive(rom, fat, archive.fat_at, archive.start, rebuilt.len())?;
     let mut image = rom.to_vec();
+    let (start, end) = place_archive(&image, fat, archive.fat_at, archive.start, rebuilt.len())?;
     image[start..end].copy_from_slice(&rebuilt);
     put_u32(&mut image, archive.fat_at, start as u32);
     put_u32(&mut image, archive.fat_at + 4, end as u32);
-    if end > u32_at(&image, HEADER_USED_SIZE) as usize {
-        put_u32(&mut image, HEADER_USED_SIZE, end as u32);
+
+    let (script_start, script_end) = place_archive(
+        &image,
+        fat,
+        script_archive.fat_at,
+        script_archive.start,
+        script_rebuilt.len(),
+    )?;
+    image[script_start..script_end].copy_from_slice(&script_rebuilt);
+    put_u32(&mut image, script_archive.fat_at, script_start as u32);
+    put_u32(&mut image, script_archive.fat_at + 4, script_end as u32);
+
+    let old_used = u32_at(&image, HEADER_USED_SIZE) as usize;
+    let new_used = old_used.max(end).max(script_end);
+    if new_used > old_used {
+        put_u32(&mut image, HEADER_USED_SIZE, new_used as u32);
         report.used_size_updated = true;
     }
     let crc = header_crc(&image[..HEADER_CRC_LEN]);
     put_u16(&mut image, HEADER_CRC_AT, crc);
     report.new_archive = (start, end);
+    report.script_new_archive = (script_start, script_end);
     Ok(PatchedRom { image, report })
 }
 
@@ -682,6 +756,53 @@ mod tests {
         out
     }
 
+    /// The trade script bytes the spike ran (odd/spikes/link-spike.md, "Spike 2").
+    const SPIKE_TRADE_SCRIPT_HEX: &str = "0200000013fd\
+        0701 0000 1080 2080 0000\
+        1900 1080 0000\
+        1f 00 01 2a000000\
+        0300 0f00\
+        1900 2180 0100\
+        1f 00 01 13000000\
+        1900 2180 0200\
+        1f 00 01 0c000000\
+        1e00 dcffffff\
+        b401 1800 2080\
+        0200";
+
+    /// The unused script 10250 stub the real ROM holds before the patch.
+    const STUB_SCRIPT_10250: [u8; 16] = [
+        0x02, 0x00, 0x00, 0x00, 0x13, 0xfd, 0x2e, 0x00, 0x30, 0x00, 0x2f, 0x00, 0x02, 0x00,
+        0x00, 0x00,
+    ];
+
+    fn hex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .map(|b| match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                other => panic!("not hex: {}", other as char),
+            })
+            .collect();
+        assert_eq!(digits.len() % 2, 0);
+        digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+    }
+
+    fn pinned_trade_script() -> Vec<u8> {
+        hex(SPIKE_TRADE_SCRIPT_HEX)
+    }
+
+    /// The default script archive: 1251 files, only file 1250 (`a/0/5/6` script 10250) and its
+    /// neighbour carry bytes, the rest are empty.
+    fn default_script_files() -> Vec<Vec<u8>> {
+        let mut files = vec![Vec::new(); 1251];
+        files[1249] = b"neighbour-script".to_vec();
+        files[1250] = STUB_SCRIPT_10250.to_vec();
+        files
+    }
+
     // ---------------------------------------------------------------- NDS fixtures
 
     /// The NDS header checksum, written independently of the production code.
@@ -696,33 +817,61 @@ mod tests {
         crc
     }
 
-    /// A minimal NDS image whose `/a/1/2/6` is the NARC of `files`, with a `tail-file` (not in
-    /// the FNT, just a FAT entry) at `tail_at`, of length `image_len`.
-    fn build_rom(files: &[Vec<u8>], tail_at: usize, image_len: usize, used_size: u32) -> Vec<u8> {
+    const SCRIPT_ARCHIVE_AT: usize = 0x10000;
+
+    fn default_script_archive() -> Vec<u8> {
+        let files = default_script_files();
+        let refs: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+        narc(&refs)
+    }
+
+    /// A minimal NDS image with `/a/1/2/6` (zone events) and `/a/0/5/6` (global scripts) as NARCs,
+    /// and a `tail-file` (not in the FNT, just a FAT entry) at `tail_at`, of length `image_len`.
+    fn build_rom_with_script(
+        files: &[Vec<u8>],
+        tail_at: usize,
+        script_files: &[Vec<u8>],
+        script_at: usize,
+        image_len: usize,
+        used_size: u32,
+    ) -> Vec<u8> {
         let refs: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         let archive = narc(&refs);
-        // FNT: root, a, a/1, a/1/2; dir 2 holds "0" (id 0), "6" (id 1), "7" (id 2).
-        let mut fnt = vec![0u8; 32];
-        fnt.extend_from_slice(&[0x81, b'a', 1, 0, 0]); // 32: root -> dir a (1)
-        fnt.extend_from_slice(&[0x81, b'1', 2, 0, 0]); // 37: a -> dir 1 (2)
-        fnt.extend_from_slice(&[0x81, b'2', 3, 0, 0]); // 42: a/1 -> dir 2 (3)
-        fnt.extend_from_slice(&[0x01, b'0', 0x01, b'6', 0x01, b'7', 0]); // 47: files 0, 6, 7
+        let script_refs: Vec<&[u8]> = script_files.iter().map(Vec::as_slice).collect();
+        let script_archive = narc(&script_refs);
+        // FNT: root, a, a/1, a/1/2 (files "0","6","7": ids 0,1,2) and a/0, a/0/5 (file "6": id 3).
+        let mut fnt = vec![0u8; 48];
+        fnt.extend_from_slice(&[0x81, b'a', 1, 0, 0]); // 48: root -> dir a (1)
+        fnt.extend_from_slice(&[0x81, b'1', 2, 0, 0x81, b'0', 4, 0, 0]); // 53: a -> dirs 1 (2), 0 (4)
+        fnt.extend_from_slice(&[0x81, b'2', 3, 0, 0]); // 62: a/1 -> dir 2 (3)
+        fnt.extend_from_slice(&[0x01, b'0', 0x01, b'6', 0x01, b'7', 0]); // 67: files 0, 6, 7
+        fnt.extend_from_slice(&[0x81, b'5', 5, 0, 0]); // 74: a/0 -> dir 5 (5)
+        fnt.extend_from_slice(&[0x01, b'6', 0]); // 79: a/0/5: file "6" (id 3)
         let fnt_size = fnt.len();
-        for (slot, at, file_id) in [(0usize, 32usize, 0u16), (1, 37, 0), (2, 42, 0), (3, 47, 0)] {
+        for (slot, at, file_id) in [
+            (0usize, 48usize, 0u16),
+            (1, 53, 0),
+            (2, 62, 0),
+            (3, 67, 0),
+            (4, 74, 0),
+            (5, 79, 3),
+        ] {
             fnt[slot * 8..slot * 8 + 4].copy_from_slice(&(at as u32).to_le_bytes());
             fnt[slot * 8 + 4..slot * 8 + 6].copy_from_slice(&file_id.to_le_bytes());
         }
         let fnt_at = 0x4000usize;
         let fat_at = fnt_at + fnt_size;
-        let fat_size = 3 * 8;
+        let fat_size = 4 * 8;
         let data_at = 0x4100usize;
         let dummy = b"file0";
         let archive_at = 0x5000usize;
         let archive_end = archive_at + archive.len();
+        let script_end = script_at + script_archive.len();
         let tail = b"tail-file";
         let tail_end = tail_at + tail.len();
         assert!(archive_end <= tail_at, "fixture: archive overlaps the tail file");
         assert!(tail_end <= image_len, "fixture: tail file past the image");
+        assert!(script_end <= image_len, "fixture: script archive past the image");
         let mut out = vec![0u8; image_len];
         out[0x0c..0x10].copy_from_slice(b"IREO");
         out[0x40..0x44].copy_from_slice(&(fnt_at as u32).to_le_bytes());
@@ -738,12 +887,26 @@ mod tests {
         out[fat_at + 12..fat_at + 16].copy_from_slice(&(archive_end as u32).to_le_bytes());
         out[fat_at + 16..fat_at + 20].copy_from_slice(&(tail_at as u32).to_le_bytes());
         out[fat_at + 20..fat_at + 24].copy_from_slice(&(tail_end as u32).to_le_bytes());
+        out[fat_at + 24..fat_at + 28].copy_from_slice(&(script_at as u32).to_le_bytes());
+        out[fat_at + 28..fat_at + 32].copy_from_slice(&(script_end as u32).to_le_bytes());
         out[data_at..data_at + dummy.len()].copy_from_slice(dummy);
         out[archive_at..archive_end].copy_from_slice(&archive);
+        out[script_at..script_end].copy_from_slice(&script_archive);
         out[tail_at..tail_end].copy_from_slice(tail);
         let crc = header_crc16(&out[..0x15e]);
         out[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    fn build_rom(files: &[Vec<u8>], tail_at: usize, image_len: usize, used_size: u32) -> Vec<u8> {
+        build_rom_with_script(
+            files,
+            tail_at,
+            &default_script_files(),
+            SCRIPT_ARCHIVE_AT,
+            image_len,
+            used_size,
+        )
     }
 
     /// The three-fixture ROM: two zone event files (the first with every section non-empty, the
@@ -757,7 +920,7 @@ mod tests {
     }
 
     fn sample_rom(used_size: u32) -> Vec<u8> {
-        build_rom(&sample_files(), 0x6000, 0x8000, used_size)
+        build_rom(&sample_files(), 0x6000, 0x20000, used_size)
     }
 
     // ---------------------------------------------------------------- rules
@@ -767,7 +930,7 @@ mod tests {
         // Only files the patcher skips: the rebuilt archive is the same length as the old one, so
         // it fits its own slot and stays there byte-identically.
         let files = vec![vec![0, 0, 0, 0], vec![0u8; 16]];
-        let rom = build_rom(&files, 0x6000, 0x8000, 0x4010);
+        let rom = build_rom(&files, 0x6000, 0x20000, 0x4010);
         let old = names::nds_file(&rom, ZONE_EVENTS_PATH)
             .expect("read")
             .expect("the zone archive")
@@ -850,34 +1013,68 @@ mod tests {
         }
     }
 
-    /// Every byte outside the new archive, the archive's FAT entry and the header used-size /
+    /// Every byte outside the two new archives, their FAT entries and the header used-size /
     /// checksum fields must stay identical to the source ROM.
-    fn assert_only_patch_bytes_changed(rom: &[u8], patched: &PatchedRom, fat_at: usize) {
-        let (new_start, new_end) = patched.report.new_archive;
-        let mut ranges = vec![
-            (0usize, 0x80usize),
-            (0x84, 0x15e),
-            (0x160, fat_at),
-            (fat_at + 8, new_start),
-            (new_end, rom.len()),
-        ];
-        ranges.sort_unstable();
-        for (start, end) in ranges {
-            if start < end {
+    fn assert_only_patch_bytes_changed(rom: &[u8], patched: &PatchedRom) {
+        let mut excluded = vec![(0x80usize, 0x84usize), (0x15e, 0x160)];
+        for path in [ZONE_EVENTS_PATH, crate::world::link::GLOBAL_SCRIPTS_PATH] {
+            let old = names::nds_rom_file(rom, path).unwrap().expect("old archive");
+            let new = names::nds_rom_file(&patched.image, path)
+                .unwrap()
+                .expect("new archive");
+            excluded.push((old.fat_at, old.fat_at + 8));
+            excluded.push((new.start, new.end));
+        }
+        excluded.sort_unstable();
+        let mut cursor = 0usize;
+        for (start, end) in excluded {
+            if start > cursor {
                 assert_eq!(
-                    &patched.image[start..end],
-                    &rom[start..end],
-                    "bytes 0x{start:X}..0x{end:X} changed outside the allowed patch ranges"
+                    &patched.image[cursor..start],
+                    &rom[cursor..start],
+                    "bytes 0x{cursor:X}..0x{start:X} changed outside the allowed patch ranges"
                 );
             }
+            cursor = cursor.max(end).min(rom.len());
         }
+        if cursor < rom.len() {
+            assert_eq!(
+                &patched.image[cursor..],
+                &rom[cursor..],
+                "bytes 0x{cursor:X}..0x{:X} changed outside the allowed patch ranges",
+                rom.len()
+            );
+        }
+    }
+
+    /// The script file's offset table: relative s32 entries ending in 0xFD13, each pointing inside
+    /// the file.
+    fn assert_script_table_valid(file: &[u8]) {
+        assert!(file.len() >= 6, "script file too short: {}", file.len());
+        let mut at = 0usize;
+        loop {
+            assert!(at + 4 <= file.len(), "offset table runs past the file");
+            let relative = i32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+            let target = (at + 4) as i64 + i64::from(relative);
+            assert!(
+                target >= (at + 4) as i64 && target < file.len() as i64,
+                "offset entry at {at} points to {target} outside the script"
+            );
+            at += 4;
+            assert!(at + 2 <= file.len(), "offset table has no 0xFD13 terminator");
+            if file[at..at + 2] == 0xFD13u16.to_le_bytes() {
+                at += 2;
+                break;
+            }
+        }
+        assert!(at < file.len(), "the script has no code after its offset table");
     }
 
     #[test]
     fn the_archive_moves_to_the_first_fitting_free_gap_and_updates_fat_and_header() {
         // Tail right after the old archive makes its slot too small for the grown archive; the
         // first gap after the FAT's data file is too small too (used size + RSA sits at 0x4200).
-        let rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4200);
+        let rom = build_rom(&sample_files(), 0x5100, 0x20000, 0x4200);
         let old = names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.file_id, old.id);
@@ -907,14 +1104,18 @@ mod tests {
             ]
         );
         let used = u32::from_le_bytes(patched.image[0x80..0x84].try_into().unwrap());
-        assert_eq!(used as usize, end, "used size raised to the new end");
+        assert_eq!(
+            used as usize,
+            end.max(patched.report.script_new_archive.1),
+            "used size raised to cover both new archive ends"
+        );
         assert!(patched.report.used_size_updated);
-        assert_only_patch_bytes_changed(&rom, &patched, old.fat_at);
+        assert_only_patch_bytes_changed(&rom, &patched);
     }
 
     #[test]
     fn a_gap_smaller_than_the_archive_is_skipped() {
-        let mut rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4010);
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x20000, 0x4010);
         // Block the large gap before the old archive with ARM9; the earlier gap is too small.
         let arm9_at = 0x4200usize;
         let arm9_len = 0xE00usize;
@@ -925,12 +1126,12 @@ mod tests {
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.new_archive.0, 0x5200, "gap after the tail file");
         assert!(patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9));
-        assert_only_patch_bytes_changed(&rom, &patched, names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().fat_at);
+        assert_only_patch_bytes_changed(&rom, &patched);
     }
 
     #[test]
     fn the_rsa_signature_after_the_used_size_is_kept_clear() {
-        let mut rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4010);
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x20000, 0x4010);
         let arm9_at = 0x4200usize;
         let arm9_len = 0xE00usize;
         rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
@@ -945,12 +1146,26 @@ mod tests {
 
     #[test]
     fn a_rom_with_no_free_gap_that_fits_is_refused() {
-        let mut rom = build_rom(&sample_files(), 0x5100, 0x5200, 0x4010);
+        let script_len = default_script_archive().len();
+        let mut rom = build_rom_with_script(
+            &sample_files(),
+            0x5100,
+            &default_script_files(),
+            SCRIPT_ARCHIVE_AT,
+            SCRIPT_ARCHIVE_AT + script_len,
+            0x4010,
+        );
         let arm9_at = 0x4200usize;
         let arm9_len = 0xE00usize;
         rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
         rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
         rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
+        // Block the gap between the tail file and the script archive with ARM7.
+        let arm7_at = 0x5200usize;
+        let arm7_len = SCRIPT_ARCHIVE_AT - arm7_at;
+        rom[0x30..0x34].copy_from_slice(&(arm7_at as u32).to_le_bytes());
+        rom[0x3c..0x40].copy_from_slice(&(arm7_len as u32).to_le_bytes());
+        rom[arm7_at..arm7_at + arm7_len].fill(0xA7);
         fix_header_crc(&mut rom);
         let err = patch_rom(&rom).expect_err("no gap fits");
         assert!(err.contains("no free space"), "clear error, got: {err}");
@@ -972,11 +1187,19 @@ mod tests {
     fn a_dsi_rom_places_the_archive_below_the_readable_limit_in_an_earlier_gap() {
         // DSiRegionStart=1 -> DSiBase=0x80000. Everything below the limit is occupied except the
         // earlier gap 0x4105..0x5100; the large free space above 0x80000 is unreadable in DS mode.
-        let mut rom = build_rom(&sample_files(), 0x5100, 0x90000, 0x4010);
+        // The global scripts archive sits at 0x70000, below the limit.
+        let mut rom = build_rom_with_script(
+            &sample_files(),
+            0x5100,
+            &default_script_files(),
+            0x70000,
+            0x90000,
+            0x4010,
+        );
         rom[0x12] = 2; // DSi-enhanced
         rom[0x92..0x94].copy_from_slice(&1u16.to_le_bytes()); // DSiBase = 0x80000
         let arm9_at = 0x5200usize;
-        let arm9_len = 0x7AE00usize;
+        let arm9_len = 0x70000usize - arm9_at;
         rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
         rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
         rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
@@ -987,7 +1210,7 @@ mod tests {
         assert_eq!(start, 0x4200, "placed in the earlier gap between files");
         assert!(end <= 0x5100);
         assert!(patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9));
-        assert_only_patch_bytes_changed(&rom, &patched, names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().fat_at);
+        assert_only_patch_bytes_changed(&rom, &patched);
     }
 
     #[test]
@@ -1044,7 +1267,7 @@ mod tests {
             zone_file(0, &full, 0, 0, b"full"),
             zone_file(0, &[(3, 78, 4, 4)], 0, 0, b"ok"),
         ];
-        let rom = build_rom(&files, 0x8000, 0x10000, 0x4010);
+        let rom = build_rom(&files, 0x8000, 0x20000, 0x4010);
         let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.zones_patched, 2);
@@ -1057,6 +1280,150 @@ mod tests {
         assert_eq!(new_files[2], old_files[2], "full zone left unchanged");
         assert_eq!(new_files[0].len(), old_files[0].len() + ADDED);
         assert_eq!(new_files[3].len(), old_files[3].len() + ADDED);
+    }
+
+    #[test]
+    fn the_global_scripts_archive_gets_the_trade_script_and_keeps_its_other_files() {
+        let rom = sample_rom(0x5000);
+        let old_archive = names::nds_file(&rom, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let old_files = names::narc_files(&old_archive).unwrap();
+        let patched = patch_rom(&rom).expect("patch");
+        let new_archive = names::nds_file(
+            &patched.image,
+            crate::world::link::GLOBAL_SCRIPTS_PATH,
+        )
+        .unwrap()
+        .expect("the global scripts archive by path");
+        let new_files = names::narc_files(new_archive).unwrap();
+        assert_eq!(new_files.len(), old_files.len());
+        assert_eq!(new_files[1250], pinned_trade_script().as_slice());
+        assert_script_table_valid(new_files[1250]);
+        for (index, (old, new)) in old_files.iter().zip(new_files.iter()).enumerate() {
+            if index != 1250 {
+                assert_eq!(new, old, "script file {index} changed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_10250_that_is_not_the_unused_stub_is_refused() {
+        let mut cases = Vec::new();
+        let mut changed_stub = default_script_files();
+        changed_stub[1250][15] = 1;
+        cases.push(changed_stub);
+        let mut used_script = default_script_files();
+        used_script[1250] =
+            b"\x02\x00\x00\x00\x13\xfd\x2e\x00\x30\x00\x2f\x00\x02\x00\x01\x00".to_vec();
+        cases.push(used_script);
+        let mut real_script = default_script_files();
+        real_script[1250] = vec![0x0a; 54];
+        cases.push(real_script);
+        for (case, files) in cases.into_iter().enumerate() {
+            let rom = build_rom_with_script(
+                &sample_files(),
+                0x6000,
+                &files,
+                SCRIPT_ARCHIVE_AT,
+                0x20000,
+                0x5000,
+            );
+            let Err(err) = patch_rom(&rom) else {
+                panic!("case {case}: a used script 10250 must be refused");
+            };
+            assert!(
+                err.contains("10250") && err.contains("stub"),
+                "case {case}: clear error naming script 10250 and the stub, got: {err}"
+            );
+        }
+        // A ROM already carrying our trade script is refused as already patched.
+        let mut already = default_script_files();
+        already[1250] = pinned_trade_script();
+        let rom = build_rom_with_script(
+            &sample_files(),
+            0x6000,
+            &already,
+            SCRIPT_ARCHIVE_AT,
+            0x20000,
+            0x5000,
+        );
+        let Err(err) = patch_rom(&rom) else {
+            panic!("an already trade-patched script must be refused");
+        };
+        assert!(
+            err.contains("already patched") && err.contains("10250"),
+            "clear error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn the_script_archive_is_patched_in_its_own_slot_when_it_fits() {
+        let rom = sample_rom(0x5000);
+        let old = names::nds_rom_file(&rom, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        let patched = patch_rom(&rom).expect("patch");
+        let new = names::nds_rom_file(&patched.image, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (new.start, new.end),
+            (old.start, old.end + pinned_trade_script().len() - STUB_SCRIPT_10250.len())
+        );
+        assert_eq!(
+            &patched.image[new.fat_at..new.fat_at + 8],
+            &patched.image[old.fat_at..old.fat_at + 8],
+            "the archive stays in its own FAT slot"
+        );
+        assert_eq!(new.id, old.id);
+        assert_eq!(patched.report.script_file_id, old.id);
+        assert_eq!(patched.report.script_old_archive, (old.start, old.end));
+        assert_eq!(patched.report.script_new_archive, (new.start, new.end));
+    }
+
+    #[test]
+    fn the_script_archive_moves_to_a_free_gap_when_its_own_slot_is_too_small() {
+        let script_len = default_script_archive().len();
+        let tail_at = SCRIPT_ARCHIVE_AT + script_len;
+        let rom = build_rom_with_script(
+            &sample_files(),
+            tail_at,
+            &default_script_files(),
+            SCRIPT_ARCHIVE_AT,
+            tail_at + 0x100,
+            0x4010,
+        );
+        let old = names::nds_rom_file(&rom, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        let patched = patch_rom(&rom).expect("patch");
+        let new = names::nds_rom_file(&patched.image, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new.start, old.start, "the own slot is too small for the grown archive");
+        assert_eq!(new.start % 0x200, 0);
+        assert_eq!((new.start, new.end), patched.report.script_new_archive);
+        assert_eq!(patched.report.script_old_archive, (old.start, old.end));
+        assert_eq!(new.id, old.id);
+        let moved_zone = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH)
+            .unwrap()
+            .unwrap();
+        assert!(
+            new.end <= moved_zone.start || moved_zone.end <= new.start,
+            "archives overlap"
+        );
+        assert_eq!(patched.image.len(), rom.len());
+        // The script file is our bytes and the other files stay byte-identical.
+        let new_archive = names::nds_file(&patched.image, crate::world::link::GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        let new_files = names::narc_files(new_archive).unwrap();
+        assert_eq!(new_files[1250], pinned_trade_script().as_slice());
+        assert_script_table_valid(new_files[1250]);
+        assert_eq!(new_files[1249], b"neighbour-script");
+        assert_only_patch_bytes_changed(&rom, &patched);
     }
 
     #[test]
@@ -1082,6 +1449,13 @@ mod tests {
             .expect("the zone events archive by path");
         assert_eq!(archive.id, 473, "the archive resolves to FAT id 473");
         assert_eq!(names::narc_files(&rom[archive.start..archive.end]).unwrap().len(), 881);
+        let script_archive = names::nds_rom_file(&rom, GLOBAL_SCRIPTS_PATH)
+            .expect("file system")
+            .expect("the global scripts archive by path");
+        assert_eq!(script_archive.id, 403, "the archive resolves to FAT id 403");
+        let old_script_files = names::narc_files(&rom[script_archive.start..script_archive.end]).unwrap();
+        assert_eq!(old_script_files.len(), 1819);
+        assert_eq!(old_script_files[TRADE_SCRIPT_FILE_INDEX], UNUSED_SCRIPT_10250);
         assert_eq!(
             u16::from_le_bytes(rom[0x15e..0x160].try_into().unwrap()),
             header_crc16(&rom[..0x15e]),
@@ -1109,6 +1483,13 @@ mod tests {
         assert_eq!(patched.report.skipped_not_event, vec![615]);
         assert!(patched.report.skipped_conflict.is_empty());
         assert_eq!(patched.report.old_archive, (archive.start, archive.end));
+        assert_eq!(patched.report.script_file_id, 403);
+        assert_eq!(
+            patched.report.script_old_archive,
+            (script_archive.start, script_archive.end)
+        );
+        assert_eq!(patched.report.script_new_archive.0, script_archive.start, "own slot");
+        assert!(patched.report.script_new_archive.1 <= script_archive.end);
         assert_eq!(patched.image.len(), rom.len());
         assert_eq!(
             u16::from_le_bytes(patched.image[0x15e..0x160].try_into().unwrap()),
@@ -1123,7 +1504,7 @@ mod tests {
         );
         for id in 0..fat_size / 8 {
             let at = fat_at + id * 8;
-            if id == 473 {
+            if id == 473 || id == 403 {
                 continue;
             }
             assert_eq!(
@@ -1144,24 +1525,31 @@ mod tests {
         let moved = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap();
         assert_eq!(moved.start % 0x200, 0);
         assert_eq!((moved.start, moved.end), patched.report.new_archive);
+        let moved_scripts = names::nds_rom_file(&patched.image, GLOBAL_SCRIPTS_PATH)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (moved_scripts.start, moved_scripts.end),
+            patched.report.script_new_archive
+        );
+        assert_eq!(moved_scripts.id, 403);
+        assert_eq!(moved_scripts.start % 0x200, 0);
+        assert!(patched.report.script_new_archive.1 < dsi_base);
 
-        // Every byte outside the header used-size + checksum fields, the archive's FAT entry and
-        // the new archive range stays identical to the source ROM.
-        let (new_start, new_end) = patched.report.new_archive;
-        let fat_entry = archive.fat_at;
-        let same_ranges = [
-            (0usize, 0x80usize),
-            (0x84, 0x15e),
-            (0x160, fat_entry),
-            (fat_entry + 8, new_start),
-            (new_end, rom.len()),
-        ];
-        for (start, end) in same_ranges {
-            assert_eq!(
-                &patched.image[start..end],
-                &rom[start..end],
-                "bytes 0x{start:X}..0x{end:X} changed outside the allowed patch ranges"
-            );
+        // Script 10250 is our trade script; every other script file stays byte-identical.
+        let new_script_archive = &patched.image[moved_scripts.start..moved_scripts.end];
+        let new_script_files = names::narc_files(new_script_archive).unwrap();
+        assert_eq!(new_script_files.len(), old_script_files.len());
+        assert_eq!(new_script_files[TRADE_SCRIPT_FILE_INDEX], pinned_trade_script().as_slice());
+        assert_script_table_valid(new_script_files[TRADE_SCRIPT_FILE_INDEX]);
+        for (index, (old, new)) in old_script_files.iter().zip(new_script_files.iter()).enumerate() {
+            if index != TRADE_SCRIPT_FILE_INDEX {
+                assert_eq!(new, old, "global script file {index} changed");
+            }
         }
+
+        // Every byte outside the header used-size + checksum fields, the two archives' FAT
+        // entries and the two new archive ranges stays identical to the source ROM.
+        assert_only_patch_bytes_changed(&rom, &patched);
     }
 }
