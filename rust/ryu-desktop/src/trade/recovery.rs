@@ -142,6 +142,13 @@ pub fn aborted_trade(
     trade
 }
 
+/// The page event that closes a recovered trade's card once its save settled.
+pub fn saved_trade(entry: &Entry, party_pids: &[u32], tables: Option<&Value>) -> Value {
+    let mut trade = base_trade(entry, party_pids, tables);
+    trade["phase"] = json!("saved");
+    trade
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +194,17 @@ mod tests {
         assert_eq!(trade["give"]["slot"], 0);
         assert_eq!(trade["give"]["nickname"], "PIKA");
         assert_eq!(trade["get"]["slot"], 2);
+    }
+
+    #[test]
+    fn a_recovered_entry_that_gets_saved_closes_its_card() {
+        let mut saved = entry("t1", identity());
+        saved.phase = JournalPhase::Saved;
+        let trade = saved_trade(&saved, &[0x3333], None);
+        assert_eq!(trade["id"], "t1");
+        assert_eq!(trade["phase"], "saved");
+        assert!(trade.get("error").is_none());
+        assert_eq!(trade["get"]["slot"], 2, "the received Pokémon, where it sits now");
     }
 
     #[test]

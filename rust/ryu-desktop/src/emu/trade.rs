@@ -278,8 +278,14 @@ impl TradeRuntime {
             match executor::save_eligible(bytes, entry) {
                 SaveVerdict::Eligible => match self.journal.mark(&id, JournalPhase::Saved) {
                     Ok(()) => {
+                        // A trade recovered from the journal is not live in the engine: close
+                        // its card here, the engine only reports its own trades.
+                        let live = self.engine.has_trade(&id);
                         let effects = self.engine.mark_saved(&id);
                         self.apply_effects(emu, hub, effects, self.started.elapsed());
+                        if !live {
+                            self.publish_saved_entry(emu, hub, &id);
+                        }
                         eprintln!("trade: saved {id} after the battery save settled");
                     }
                     Err(err) => eprintln!("trade: cannot mark {id} saved: {err}"),
@@ -523,6 +529,17 @@ impl TradeRuntime {
         {
             hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
         }
+    }
+
+    fn publish_saved_entry(&mut self, emu: &Emulator, hub: &Hub, id: &str) {
+        let Ok(Some(entry)) = self.journal.latest(id) else {
+            return;
+        };
+        let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
+            return;
+        };
+        let trade = recovery::saved_trade(&entry, &pids, self.tables.as_ref());
+        hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
     }
 
     fn publish_aborted_entry(&mut self, emu: &Emulator, hub: &Hub, id: &str) {
