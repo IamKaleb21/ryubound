@@ -12,6 +12,7 @@ addEventListener('unhandledrejection', () => { globalThis.__ryuErrors += 1; });
 //   ?png=1              save the game canvas once, ~10 s in (the one picture a run keeps)
 //   ?fixture=empty      draw the launcher as a first run looks, with no backend
 //   ?fixture=world      draw the binder with sample messages, overworld, with no backend
+//   ?fixture=world-unavailable   …the same page with the shared world unavailable
 //   ?fixture=battle     …with a wild encounter on the spread (`?fixture=game` is the same page)
 //   ?layout=&swap=&sizing=&gap=&rotation=&integer=&filter=&panel=   any screen layout (see layout.js)
 //   ?menu=1             open the layout menu once, for a picture of it
@@ -26,7 +27,13 @@ import { createPanel } from './panel.js';
 import { createSettings } from './settings.js';
 import { apply, commandError, initial } from './messages.js';
 import { dismissTrade } from './trades.js';
-import { battleMessages, emptyInfo, fixtureName, worldMessages } from './fixture.js';
+import {
+  battleMessages,
+  emptyInfo,
+  fixtureName,
+  worldMessages,
+  worldUnavailableMessages,
+} from './fixture.js';
 import { DEFAULTS, fromQuery, nextLayout, readSaved, writeSaved } from './layout.js';
 
 const query = new URLSearchParams(location.search);
@@ -51,11 +58,12 @@ let state = initial(youName);
 const LAYOUT_FROM_URL = Object.keys(DEFAULTS).some((key) => query.has(key));
 let options = LAYOUT_FROM_URL ? fromQuery(query) : readSaved();
 
-/** A refused trade command: shown on the panel's error line, and kept in the console. */
-function refused(command) {
+/** A refused command: shown on the panel's error line, and kept in the console. */
+function refused(command, label = 'Trade') {
   return (err) => {
     console.error(command, err);
-    state = commandError(state, command, err);
+    state = commandError(state, command, err, label);
+    settings.setWorld(state.world);
     panel.render(state);
   };
 }
@@ -91,6 +99,7 @@ try {
     placeholder: Boolean(FIXTURE),
     onMessage: (message) => {
       state = apply(state, message);
+      settings.setWorld(state.world);
       panel.render(state);
     },
     onError: (text) => showOverlay(text),
@@ -114,6 +123,9 @@ const settings = createSettings({
   mount: gameScreen,
   onChange: (next) => applyLayout(next),
   onOpenChange: syncMenuState,
+  onSharedWorld: (on) => {
+    api.setSharedWorld(on).catch(refused('set_shared_world', 'Shared world'));
+  },
 });
 
 const launcher = createLauncher({ onPlay: play });
@@ -199,6 +211,7 @@ async function play(form) {
   const started = await api.startGame(form);
   youName = form.name || 'you';
   state = initial(youName);
+  settings.setWorld(state.world);
   panel.render(state);
   show('game');
   showOverlay('Starting the core…');
@@ -215,6 +228,7 @@ async function leave() {
   await api.stopGame().catch((err) => console.error('stop_game', err));
   showOverlay('');
   state = initial(youName);
+  settings.setWorld(state.world);
   panel.render(state);
   show('launcher');
   launcher.load(await api.info());
@@ -233,6 +247,7 @@ async function boot() {
     youName = fixtureName;
     state = initial(youName);
     for (const message of FIXTURE.messages) state = apply(state, message);
+    settings.setWorld(state.world);
     panel.render(state);
     document.getElementById('chip-fixture').hidden = false;
     show('game');
@@ -262,6 +277,7 @@ async function boot() {
  */
 function fixtureOf(value) {
   if (value === 'world') return { messages: worldMessages };
+  if (value === 'world-unavailable') return { messages: worldUnavailableMessages };
   if (value === 'battle' || value === 'game') return { messages: battleMessages };
   return null;
 }

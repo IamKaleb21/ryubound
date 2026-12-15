@@ -206,7 +206,19 @@ export const tradeMessages = [
 ];
 
 /** The overworld: three sleeves, no fight, two friends in the room, a sample of every trade phase. */
-export const worldMessages = [you, ...room, ...tradeMessages];
+export const worldMessages = [
+  you,
+  ...room,
+  ...tradeMessages,
+  { type: 'world', on: true, available: true, shown: ['nando'] },
+];
+
+/** The overworld with the shared world unavailable (the ROM could not be patched). */
+export const worldUnavailableMessages = [
+  you,
+  ...room,
+  { type: 'world', on: false, available: false, shown: [] },
+];
 
 /** The wild encounter: Fletchling on the left, Luke out, four moves, a 39% throw. */
 export const battleMessages = [

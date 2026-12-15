@@ -4,7 +4,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { initial, apply, cards, binder, badgesText, monOf, statusChips, DASH } from '../js/messages.js';
+import {
+  commandError,
+  initial,
+  apply,
+  cards,
+  binder,
+  badgesText,
+  monOf,
+  statusChips,
+  worldChip,
+  worldTag,
+  DASH,
+} from '../js/messages.js';
 
 const mon = (extra = {}) => ({
   key: 1,
@@ -431,6 +443,77 @@ test('the room lists friends with their lead, place, badges and party', () => {
   assert.equal(b.friends[0].party[1].dead, true);
   assert.equal(b.friends[1].party[0].status, 'PSN');
   assert.deepEqual(b.online, { count: 2, total: 3 });
+});
+
+// ---- shared world ----------------------------------------------------------------------------
+
+test('a world message carries on, availability and the friends on the map', () => {
+  const state = apply(initial('Kesha'), {
+    type: 'world', on: true, available: true, shown: ['nando'],
+  });
+  assert.deepEqual(state.world, { on: true, available: true, shown: ['nando'] });
+  const off = apply(state, { type: 'world', on: false, available: true, shown: [] });
+  assert.deepEqual(off.world, { on: false, available: true, shown: [] });
+});
+
+test('before any world message the shared world status is unknown and hidden', () => {
+  const state = initial('Kesha');
+  assert.equal(state.world, null);
+  assert.equal(worldChip(null), null);
+  assert.equal(statusChips(state).some((chip) => chip.key === 'world'), false);
+  assert.equal(binder(state).friends.every((friend) => friend.onMap === false), true);
+});
+
+test('the shared world chip says on, off or unavailable with its tooltip', () => {
+  assert.deepEqual(
+    worldChip({ on: true, available: true, shown: [] }),
+    { key: 'world', label: 'Shared world' },
+  );
+  assert.deepEqual(
+    worldChip({ on: false, available: true, shown: [] }),
+    { key: 'world', label: 'Shared world off' },
+  );
+  assert.deepEqual(
+    worldChip({ on: false, available: false, shown: [] }),
+    {
+      key: 'world',
+      label: 'Shared world unavailable',
+      title: 'This ROM could not be patched; friends are not shown on the map',
+    },
+  );
+  const state = apply(initial('Kesha'), {
+    type: 'world', on: true, available: true, shown: [],
+  });
+  assert.deepEqual(statusChips(state).map((chip) => chip.label), ['Shared world']);
+});
+
+test('a friend on the map is tagged only when shown and online', () => {
+  let state = apply(initial('imkaleb21'), {
+    type: 'snapshot',
+    room: 'boundless',
+    players: { nando: { party: [] }, willow: { party: [] } },
+  });
+  state = apply(state, {
+    type: 'presence', room: 'boundless', online: ['imkaleb21', 'nando'],
+  });
+  state = apply(state, {
+    type: 'world', on: true, available: true, shown: ['nando', 'willow'],
+  });
+  const by = Object.fromEntries(binder(state).friends.map((friend) => [friend.name, friend]));
+  assert.equal(by.nando.onMap, true);
+  assert.equal(by.willow.onMap, false, 'an offline friend is not tagged');
+  assert.equal(worldTag(state.world, 'nando'), true);
+  const off = apply(state, {
+    type: 'world', on: false, available: true, shown: ['nando'],
+  });
+  assert.equal(worldTag(off.world, 'nando'), false, 'a stale shown name is not tagged while off');
+});
+
+test('a refused shared world command is shown with its own label', () => {
+  const state = commandError(initial('Kesha'), 'set_shared_world', 'no session', 'Shared world');
+  assert.equal(state.error, 'Shared world: no session');
+  const trade = commandError(initial('Kesha'), 'trade_offer', 'nope');
+  assert.equal(trade.error, 'Trade: nope');
 });
 
 test('friend party rows keep hit points visible, dead or not', () => {

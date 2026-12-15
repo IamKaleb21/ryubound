@@ -32,6 +32,9 @@ export const api = {
   tradeConfirm: (id) => call('trade_confirm', { id }, undefined),
   tradeCancel: (id) => call('trade_cancel', { id }, undefined),
 
+  /** Shared world: turn the ghost driver on or off for the running session. */
+  setSharedWorld: (on) => call('set_shared_world', { on: Boolean(on) }, undefined),
+
   /** The native file dialog (tauri-plugin-dialog), with a filter and a title. */
   openFile: (options) => call('plugin:dialog|open', { options }, null),
 };

@@ -35,6 +35,7 @@ export function initial(youName = 'you') {
     pad: null,
     error: null,
     trades: [],
+    world: null,
   };
 }
 
@@ -80,6 +81,17 @@ export function apply(state, message) {
       };
     case 'error':
       return { ...state, error: String(message.message ?? 'the relay reported an error') };
+    case 'world':
+      return {
+        ...state,
+        world: {
+          on: message.on === true,
+          available: message.available === true,
+          shown: Array.isArray(message.shown)
+            ? message.shown.filter((name) => typeof name === 'string' && name !== '')
+            : [],
+        },
+      };
     case 'trade':
     case 'trades': {
       // The trades reducer owns the rules; an ignored or unchanged message keeps the state object.
@@ -129,7 +141,7 @@ export function binder(state) {
     party: you.party,
     caught: you.party.filter((mon) => !mon.egg).length,
     fight,
-    friends: others.map(friendView),
+    friends: others.map((card) => friendView(card, state.world)),
     online: { count: online.length, total: others.length + 1 },
     // The spread opens on the fight the backend read; the flag alone says "in a fight, not read".
     battle: fight !== null || me.battle === true,
@@ -209,7 +221,7 @@ export function badgeCount(badges) {
   return null;
 }
 
-/** The chips the panel shows for the session: paused, speed, pad. Only what is set. */
+/** The chips the panel shows for the session: paused, speed, pad, shared world. Only what is set. */
 export function statusChips(state) {
   const chips = [];
   if (state.paused) chips.push({ key: 'paused', label: 'Paused' });
@@ -217,7 +229,31 @@ export function statusChips(state) {
     chips.push({ key: 'speed', label: `\u00d7${state.speed}` });
   }
   if (state.pad) chips.push({ key: 'pad', label: state.pad });
+  const world = worldChip(state.world);
+  if (world) chips.push(world);
   return chips;
+}
+
+/** The shared world chip: hidden until the backend's first `world` message; unavailable wins. */
+export function worldChip(world) {
+  if (!world) return null;
+  if (!world.available) {
+    return {
+      key: 'world',
+      label: 'Shared world unavailable',
+      title: 'This ROM could not be patched; friends are not shown on the map',
+    };
+  }
+  return world.on
+    ? { key: 'world', label: 'Shared world' }
+    : { key: 'world', label: 'Shared world off' };
+}
+
+/** True when this friend's ghost is on the local player's map right now. */
+export function worldTag(world, name) {
+  return Boolean(
+    world && world.on && world.available && Array.isArray(world.shown) && world.shown.includes(name),
+  );
 }
 
 // ---- the fight ---------------------------------------------------------------------------------
@@ -327,10 +363,11 @@ function foeOf(foe) {
 }
 
 /** A friend's page: who they are, where, how many badges, and their party as small rows. */
-function friendView(card) {
+function friendView(card, world) {
   return {
     name: card.name,
     online: card.online,
+    onMap: card.online && worldTag(world, card.name),
     place: card.place,
     battle: card.battle,
     badges: { count: card.badgeSlots, total: 8 },
@@ -415,8 +452,8 @@ function textOr(value) {
   return text === '' ? null : text;
 }
 
-/** A trade command the backend refused, shown on the panel's error line. */
-export function commandError(state, command, err) {
+/** A command the backend refused, shown on the panel's error line. */
+export function commandError(state, command, err, label = 'Trade') {
   const text = err instanceof Error ? err.message : String(err ?? `${command} failed`);
-  return { ...state, error: `Trade: ${text}` };
+  return { ...state, error: `${label}: ${text}` };
 }

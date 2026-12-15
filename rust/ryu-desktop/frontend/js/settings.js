@@ -61,12 +61,14 @@ function segmented(name, values, names, onPick) {
   return wrap;
 }
 
-function toggle(name, onFlip) {
+function toggle(name, onFlip, { id = null } = {}) {
   const input = h('input', { type: 'checkbox' });
+  if (id) input.id = id;
   input.addEventListener('change', () => onFlip(input.checked));
-  return h('label', { class: 'lg-switch' }, input,
+  const label = h('label', { class: 'lg-switch' }, input,
     h('span', { class: 'lg-track', 'aria-hidden': 'true' }, h('span', { class: 'lg-knob' })),
     h('span', { class: 'lg-switch-name', text: name }));
+  return { label, input };
 }
 
 /**
@@ -74,9 +76,11 @@ function toggle(name, onFlip) {
  * @param {HTMLElement} options.mount  where the popover lives
  * @param {(options: object) => void} options.onChange  every edit, already normalized
  * @param {(open: boolean) => void} [options.onOpenChange]  the menu opened or closed
+ * @param {(on: boolean) => void} [options.onSharedWorld]  the shared world toggle flipped
  */
-export function createSettings({ mount, onChange, onOpenChange }) {
+export function createSettings({ mount, onChange, onOpenChange, onSharedWorld }) {
   let current = { ...DEFAULTS };
+  let world = null;
   let opener = null;
 
   const layoutSelect = h('select', { class: 'lg-select', 'aria-label': 'Screen layout' });
@@ -97,6 +101,14 @@ export function createSettings({ mount, onChange, onOpenChange }) {
   gap.addEventListener('input', () => set({ gap: Number(gap.value) }));
   const gapRow = h('div', { class: 'lg-gap' }, gap, gapValue);
 
+  const swap = toggle('Swap screens', (v) => set({ swap: v }));
+  const integer = toggle('Whole pixels', (v) => set({ integer: v }));
+  const worldSwitch = toggle(
+    'Show friends on the map',
+    (v) => onSharedWorld?.(v),
+    { id: 'world-toggle' },
+  );
+
   const summary = h('p', { class: 'lg-summary' });
   const menu = h('div', { class: 'lg-menu', id: 'layout-menu', hidden: '', role: 'dialog',
     'aria-label': 'Screen layout' },
@@ -108,12 +120,11 @@ export function createSettings({ mount, onChange, onOpenChange }) {
   group('Sizing', sizes),
   h('div', { class: 'lg-pair' },
     group('Gap', gapRow),
-    h('div', { class: 'lg-side' },
-      toggle('Swap screens', (v) => set({ swap: v })),
-      toggle('Whole pixels', (v) => set({ integer: v })))),
+    h('div', { class: 'lg-side' }, swap.label, integer.label)),
   group('Filtering', filters),
   group('Rotation', rotation),
   group('Binder', panels),
+  group('Shared world', worldSwitch.label),
   summary,
   h('footer', { class: 'lg-foot' },
     h('button', { type: 'button', class: 'button ghost small', text: 'Reset',
@@ -136,12 +147,18 @@ export function createSettings({ mount, onChange, onOpenChange }) {
     }
     for (const input of panels.querySelectorAll('input')) input.checked = input.value === current.panel;
     for (const input of filters.querySelectorAll('input')) input.checked = input.value === current.filter;
-    const swaps = menu.querySelectorAll('.lg-switch input');
-    if (swaps[0]) swaps[0].checked = current.swap;
-    if (swaps[1]) swaps[1].checked = current.integer;
+    swap.input.checked = current.swap;
+    integer.input.checked = current.integer;
     gap.value = String(current.gap);
     gapValue.textContent = `${current.gap} px`;
     summary.textContent = describe(current);
+    paintWorld();
+  }
+
+  function paintWorld() {
+    const available = Boolean(world && world.available);
+    worldSwitch.input.disabled = !available;
+    worldSwitch.input.checked = Boolean(world && world.on);
   }
 
   function place() {
@@ -200,6 +217,11 @@ export function createSettings({ mount, onChange, onOpenChange }) {
     setOptions(next) {
       current = normalize(next);
       paint();
+    },
+    /** The last `world` message: `on` fills the checkbox, `available` enables it. */
+    setWorld(next) {
+      world = next ?? null;
+      paintWorld();
     },
     open,
     close,

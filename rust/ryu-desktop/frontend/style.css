@@ -921,6 +921,19 @@ input.invalid { border-color: var(--danger); }
   transform: rotate(45deg);
 }
 
+.roomcard .world-tag {
+  flex: none;
+  font: 550 8.5px/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--live);
+  border: 1px solid var(--line-strong);
+  background: var(--sunk);
+  border-radius: 999px;
+  padding: 3px 6px;
+  white-space: nowrap;
+}
+
 .roomcard .mons { display: flex; flex-direction: column; gap: 5px; margin-top: 9px; }
 
 .roomcard .mon {

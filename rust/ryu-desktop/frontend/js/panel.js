@@ -54,6 +54,7 @@ export function createPanel(root, actions = {}) {
       paused: id('chip-paused'),
       speed: id('chip-speed'),
       pad: id('chip-pad'),
+      world: id('chip-world'),
     },
   };
 
@@ -69,7 +70,7 @@ export function createPanel(root, actions = {}) {
     const model = binder(state);
     document.documentElement.dataset.state = model.battle ? 'battle' : 'world';
     const key = JSON.stringify([
-      model, state.paused, state.speed, state.pad, state.trades ?? [], chooser,
+      model, state.paused, state.speed, state.pad, state.world ?? null, state.trades ?? [], chooser,
     ]);
     if (key === lastKey) {
       syncTradeFocus();
@@ -156,7 +157,11 @@ export function createPanel(root, actions = {}) {
     for (const [name, node] of Object.entries(el.chips)) {
       const chip = chips.find((candidate) => candidate.key === name);
       node.hidden = !chip;
-      if (chip) node.textContent = chip.label;
+      if (chip) {
+        node.textContent = chip.label;
+        if (chip.title) node.title = chip.title;
+        else node.removeAttribute('title');
+      }
     }
     // The flag alone means "in a fight whose field has not been read": say so, rather than show
     // an empty spread.
@@ -763,6 +768,13 @@ function roomCard(friend, onTrade) {
   badges.append(count);
 
   head.append(who, badges);
+  if (friend.onMap) {
+    const tag = document.createElement('span');
+    tag.className = 'world-tag';
+    tag.setAttribute('data-world-tag', 'on-map');
+    tag.textContent = 'on your map';
+    head.append(tag);
+  }
   if (friend.online) {
     const trade = document.createElement('button');
     trade.type = 'button';
