@@ -414,3 +414,9 @@ function textOr(value) {
   const text = String(value).trim();
   return text === '' ? null : text;
 }
+
+/** A trade command the backend refused, shown on the panel's error line. */
+export function commandError(state, command, err) {
+  const text = err instanceof Error ? err.message : String(err ?? `${command} failed`);
+  return { ...state, error: `Trade: ${text}` };
+}

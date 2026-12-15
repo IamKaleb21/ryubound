@@ -210,7 +210,8 @@ test('each role and phase allows only its own actions', () => {
   assert.equal(canCancel(answeredPartner), true);
 
   const confirmed = at({ phase: 'confirmed' });
-  assert.equal(canCancel(confirmed), true);
+  // Data is being exchanged: the backend may already be prepared and then refuses a cancel.
+  assert.equal(canCancel(confirmed), false);
   assert.equal(canConfirm(confirmed), false);
 
   const written = at({ phase: 'written', get: tepig });
@@ -311,4 +312,12 @@ test('the page dispatch keeps trades beside the room state', () => {
   });
   assert.deepEqual(next.trades, state.trades, 'a room message does not touch trades');
   assert.equal(binder(next).friends.length, 1, 'the room still reads as before');
+});
+
+test('a refused trade command is shown in the panel error line', async () => {
+  const { initial, commandError } = await import('../js/messages.js');
+  const state = commandError(initial('Ana'), 'trade_offer', 'that Pokémon is already in another open trade');
+  assert.equal(state.error, 'Trade: that Pokémon is already in another open trade');
+  const fromError = commandError(initial('Ana'), 'trade_cancel', new Error('already prepared'));
+  assert.equal(fromError.error, 'Trade: already prepared');
 });

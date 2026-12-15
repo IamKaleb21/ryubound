@@ -24,7 +24,7 @@ import { createLauncher } from './launcher.js';
 import { createGame } from './game.js';
 import { createPanel } from './panel.js';
 import { createSettings } from './settings.js';
-import { apply, initial } from './messages.js';
+import { apply, commandError, initial } from './messages.js';
 import { dismissTrade } from './trades.js';
 import { battleMessages, emptyInfo, fixtureName, worldMessages } from './fixture.js';
 import { DEFAULTS, fromQuery, nextLayout, readSaved, writeSaved } from './layout.js';
@@ -51,18 +51,27 @@ let state = initial(youName);
 const LAYOUT_FROM_URL = Object.keys(DEFAULTS).some((key) => query.has(key));
 let options = LAYOUT_FROM_URL ? fromQuery(query) : readSaved();
 
+/** A refused trade command: shown on the panel's error line, and kept in the console. */
+function refused(command) {
+  return (err) => {
+    console.error(command, err);
+    state = commandError(state, command, err);
+    panel.render(state);
+  };
+}
+
 const panel = createPanel(document.getElementById('panel'), {
   offer: (to, slot) => {
-    api.tradeOffer(to, slot).catch((err) => console.error('trade_offer', err));
+    api.tradeOffer(to, slot).catch(refused('trade_offer'));
   },
   answer: (id, slot) => {
-    api.tradeAnswer(id, slot).catch((err) => console.error('trade_answer', err));
+    api.tradeAnswer(id, slot).catch(refused('trade_answer'));
   },
   confirm: (id) => {
-    api.tradeConfirm(id).catch((err) => console.error('trade_confirm', err));
+    api.tradeConfirm(id).catch(refused('trade_confirm'));
   },
   cancel: (id) => {
-    api.tradeCancel(id).catch((err) => console.error('trade_cancel', err));
+    api.tradeCancel(id).catch(refused('trade_cancel'));
   },
   dismiss: (id) => {
     state = { ...state, trades: dismissTrade(state.trades, id) };

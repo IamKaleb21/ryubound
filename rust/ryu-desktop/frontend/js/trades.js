@@ -14,7 +14,7 @@ export const PHASES = [
 
 const PHASE_SET = new Set(PHASES);
 // Cancellable until it is written: once the bytes are in RAM, the trade runs to saved.
-const CANCELLABLE = new Set(['offered', 'answered', 'confirmed']);
+const CANCELLABLE = new Set(['offered', 'answered']);
 const TERMINAL = new Set(['saved', 'declined', 'cancelled', 'failed']);
 
 /** One trade record as the page keeps it, or null when the message cannot be read. */
@@ -89,7 +89,7 @@ export function canConfirm(trade) {
   return Boolean(trade) && trade.role === 'proposer' && trade.phase === 'answered';
 }
 
-/** Any open trade can be cancelled until it is written. */
+/** A trade can be cancelled until data is exchanged (from `confirmed` on, a side may be prepared). */
 export function canCancel(trade) {
   return Boolean(trade) && CANCELLABLE.has(trade.phase);
 }
