@@ -12,6 +12,8 @@
 //!   page's text path.
 
 pub mod ghost;
+pub mod ingame;
+pub mod link_contract;
 pub mod pos;
 pub mod romcache;
 pub mod runtime;

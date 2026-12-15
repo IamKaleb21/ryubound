@@ -24,7 +24,7 @@ export function normalizeTrade(raw) {
   if (id === '') return null;
   if (raw.role !== 'proposer' && raw.role !== 'partner') return null;
   if (!PHASE_SET.has(raw.phase)) return null;
-  return {
+  const trade = {
     id,
     role: raw.role,
     partner: textOr(raw.partner) ?? '',
@@ -33,6 +33,15 @@ export function normalizeTrade(raw) {
     get: monOrNull(raw.get),
     error: textOr(raw.error),
   };
+  // Optional field for trades driven by the game's own screens (step 3): old Binder trades keep
+  // the shape they always had.
+  if (raw.via === 'game') trade.via = 'game';
+  return trade;
+}
+
+/** Whether this trade was started by talking to a friend's ghost in the field. */
+export function isGameTrade(trade) {
+  return Boolean(trade) && trade.via === 'game';
 }
 
 /**
@@ -81,11 +90,13 @@ export function dismissTrade(trades, id) {
 
 /** The partner must pick a Pokémon of their own, or decline. */
 export function canAnswer(trade) {
+  if (isGameTrade(trade)) return false;
   return Boolean(trade) && trade.role === 'partner' && trade.phase === 'offered';
 }
 
 /** The proposer accepts the partner's pick. */
 export function canConfirm(trade) {
+  if (isGameTrade(trade)) return false;
   return Boolean(trade) && trade.role === 'proposer' && trade.phase === 'answered';
 }
 
@@ -123,6 +134,14 @@ export function tradeMons(trade) {
 export function tradeText(trade) {
   if (!trade) return '';
   const partner = trade.partner || 'your friend';
+  if (isGameTrade(trade)) {
+    if (trade.phase === 'offered' && trade.role === 'partner') {
+      return `Talk to ${partner} on the map to choose your Pokémon`;
+    }
+    if (trade.phase === 'offered' || trade.phase === 'answered') {
+      return `Waiting for ${partner} to choose\u2026`;
+    }
+  }
   switch (trade.phase) {
     case 'offered':
       return trade.role === 'proposer'

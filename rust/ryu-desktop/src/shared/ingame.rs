@@ -1,0 +1,1491 @@
+//! The in-game trade flow (step 3): the one-frame ghost trigger, the script variable bridge, the
+//! received-Pokémon scan and the written/fallback decision.
+//!
+//! Everything here is pure and unit-tested; the emulator thread only maps the decisions to RAM
+//! writes and to the step-1 trade engine (protocol, journal, executor untouched).
+
+use crate::emu::ram::{self, DS_RAM_END, DS_RAM_START, PartyLayout, RamSource, RamView};
+use crate::trade::executor::{DUPLICATE_ERROR, WritePlan, ZoneTable};
+use crate::trade::journal::{Entry, JournalPhase};
+use crate::trade::protocol::{Phase, Role};
+
+use super::ghost::RamWrite;
+use super::link_contract::{
+    self, OfferRecord, TRADE_SCRIPT_ID, VAR_GO, VAR_PICKED, VAR_SLOT,
+};
+use super::pos::LocalPlayer;
+
+/// The sentinel grid tile (`(200, 200)`).
+pub const SENTINEL_GRID: (u16, u16) = (200, 200);
+/// Frames to wait for the parked ScriptWork to appear after poking the ghost; then restore.
+pub const TRIGGER_WAIT_FRAMES: u64 = 30;
+/// Frames the in-game negotiation may wait for the friend (~120 s at 60 fps).
+pub const WAIT_TIMEOUT_FRAMES: u64 = 7200;
+/// Frames after VAR_GO=1 during which the received copies are overwritten (the display latches
+/// at ~326 frames in the spike; the two copies appear from ~frame 21).
+pub const SCAN_FRAMES: u64 = 340;
+
+/// The grid tile of a 16.16/tiles coordinate: the game centers tile `n` at `n + 0.5`, so the tile
+/// is its floor (`7.5 -> 7`).
+#[must_use]
+pub fn tile_floor(value: f64) -> i32 {
+    value.floor() as i32
+}
+
+/// One live ghost object's drawn position, from the field object's fixed world coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhostInFront {
+    pub friend: String,
+    pub uid: u16,
+    pub sprite: u16,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The friend's ghost standing in the tile the player faces when A is pressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerTarget {
+    pub friend: String,
+    pub uid: u16,
+    pub sprite: u16,
+    pub tile: (u16, u16),
+}
+
+/// The tile the player faces: one step in the facing direction (0 up, 1 down, 2 left, 3 right).
+#[must_use]
+pub fn facing_tile(player: &LocalPlayer) -> (i32, i32) {
+    let (x, y) = (tile_floor(player.x), tile_floor(player.y));
+    match player.facing {
+        0 => (x, y - 1),
+        1 => (x, y + 1),
+        2 => (x - 1, y),
+        _ => (x + 1, y),
+    }
+}
+
+/// The ghost drawn in the player's facing tile, or `None` when there is not exactly one.
+#[must_use]
+pub fn find_trigger_target(player: &LocalPlayer, ghosts: &[GhostInFront]) -> Option<TriggerTarget> {
+    let facing = facing_tile(player);
+    let mut matches = ghosts
+        .iter()
+        .filter(|ghost| {
+            tile_floor(ghost.x) == facing.0 && tile_floor(ghost.y) == facing.1
+        });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(TriggerTarget {
+        friend: first.friend.clone(),
+        uid: first.uid,
+        sprite: first.sprite,
+        tile: (u16::try_from(facing.0).ok()?, u16::try_from(facing.1).ok()?),
+    })
+}
+
+/// What the trigger told the trade bridge this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Poked { friend: String },
+    Restored,
+}
+
+/// One RAM action of the trigger state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerAction {
+    Poke { uid: u16, sprite: u16, tile: (u16, u16) },
+    Restore { uid: u16, sprite: u16 },
+}
+
+/// What one frame before the emulator runs asks the shared world to do.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TriggerStep {
+    pub actions: Vec<TriggerAction>,
+    /// Set when this frame poked a friend's ghost (the bridge arms for that friend).
+    pub started: Option<String>,
+    /// Set when this frame restored the grid (the bridge stops waiting to arm).
+    pub restored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TriggerState {
+    Idle,
+    Poked { target: TriggerTarget, frame: u64 },
+}
+
+/// The pure trigger state machine: one-frame grid poke + script id, restore once ScriptWork is
+/// active (or after [`TRIGGER_WAIT_FRAMES`] as a safety net).
+pub struct GhostTrigger {
+    state: TriggerState,
+}
+
+impl Default for GhostTrigger {
+    fn default() -> Self {
+        GhostTrigger::new()
+    }
+}
+
+impl GhostTrigger {
+    #[must_use]
+    pub fn new() -> GhostTrigger {
+        GhostTrigger {
+            state: TriggerState::Idle,
+        }
+    }
+
+    /// Whether a poke is waiting for ScriptWork / restore.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        !matches!(self.state, TriggerState::Idle)
+    }
+
+    /// Decide this frame's trigger actions. `candidate` is the ghost in front when A is pressed.
+    pub fn step(
+        &mut self,
+        frame: u64,
+        a_pressed: bool,
+        enabled: bool,
+        script_active: bool,
+        candidate: Option<TriggerTarget>,
+    ) -> TriggerStep {
+        match self.state.clone() {
+            TriggerState::Idle => {
+                if !enabled || script_active || !a_pressed {
+                    return TriggerStep::default();
+                }
+                let Some(target) = candidate else {
+                    return TriggerStep::default();
+                };
+                let actions = vec![TriggerAction::Poke {
+                    uid: target.uid,
+                    sprite: target.sprite,
+                    tile: target.tile,
+                }];
+                let started = Some(target.friend.clone());
+                self.state = TriggerState::Poked { target, frame };
+                TriggerStep {
+                    actions,
+                    started,
+                    restored: false,
+                }
+            }
+            TriggerState::Poked { target, frame: poked } => {
+                let restore = !enabled
+                    || script_active
+                    || frame.saturating_sub(poked) > TRIGGER_WAIT_FRAMES;
+                if restore {
+                    self.state = TriggerState::Idle;
+                    TriggerStep {
+                        actions: vec![TriggerAction::Restore {
+                            uid: target.uid,
+                            sprite: target.sprite,
+                        }],
+                        started: None,
+                        restored: true,
+                    }
+                } else {
+                    TriggerStep::default()
+                }
+            }
+        }
+    }
+}
+
+/// The live ghost object offsets the trigger touches (grid x/y as `u32` and the script id).
+const OBJECT_GRID_X: u32 = 0x40;
+const OBJECT_GRID_Y: u32 = 0x44;
+const OBJECT_SCRIPT_ID: u32 = 0x18;
+
+/// Map trigger actions to exact ghost-object RAM writes (only `+0x40/+0x44` grid and `+0x18`
+/// script id; never any other object).
+#[must_use]
+pub fn plan_trigger_writes(ram: &[u8], actions: &[TriggerAction]) -> Vec<RamWrite> {
+    let mut out = Vec::new();
+    for action in actions {
+        match action {
+            TriggerAction::Poke {
+                uid,
+                sprite,
+                tile,
+            } => {
+                let Some(base) = super::ghost::find_ghost_object(ram, *uid, *sprite) else {
+                    continue;
+                };
+                out.push(RamWrite {
+                    addr: base + OBJECT_GRID_X,
+                    bytes: u32::from(tile.0).to_le_bytes().to_vec(),
+                });
+                out.push(RamWrite {
+                    addr: base + OBJECT_GRID_Y,
+                    bytes: u32::from(tile.1).to_le_bytes().to_vec(),
+                });
+                out.push(RamWrite {
+                    addr: base + OBJECT_SCRIPT_ID,
+                    bytes: TRADE_SCRIPT_ID.to_le_bytes().to_vec(),
+                });
+            }
+            TriggerAction::Restore { uid, sprite } => {
+                let Some(base) = super::ghost::find_ghost_object(ram, *uid, *sprite) else {
+                    continue;
+                };
+                out.push(RamWrite {
+                    addr: base + OBJECT_GRID_X,
+                    bytes: u32::from(SENTINEL_GRID.0).to_le_bytes().to_vec(),
+                });
+                out.push(RamWrite {
+                    addr: base + OBJECT_GRID_Y,
+                    bytes: u32::from(SENTINEL_GRID.1).to_le_bytes().to_vec(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The active trade script's variables read from RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptSnapshot {
+    pub base: u32,
+    pub picked: u16,
+    pub slot: u16,
+    pub go: u16,
+}
+
+/// Read the active trade ScriptWork and its three variables; `None` when the trade script is not
+/// standing in RAM.
+#[must_use]
+pub fn read_script(ram: &[u8]) -> Option<ScriptSnapshot> {
+    let base = link_contract::find_trade_script_work(ram)?;
+    Some(ScriptSnapshot {
+        base,
+        picked: link_contract::read_var(ram, base, VAR_PICKED)?,
+        slot: link_contract::read_var(ram, base, VAR_SLOT)?,
+        go: link_contract::read_var(ram, base, VAR_GO)?,
+    })
+}
+
+/// One live trade from the step-1 engine, as the bridge needs to see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameTradeObs {
+    pub id: String,
+    pub partner: String,
+    pub role: Role,
+    pub phase: Phase,
+    pub via: Option<String>,
+    /// The durable journal record reached `committed` (or beyond).
+    pub committed: bool,
+    /// A journal record exists (prepared/committed/written/saved).
+    pub prepared: bool,
+}
+
+/// One frame of observations for the bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameObservation {
+    pub script: Option<ScriptSnapshot>,
+    pub friend_present: bool,
+    pub trades: Vec<GameTradeObs>,
+}
+
+/// What the bridge asks the runtime to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameEffect {
+    /// Write VAR_GO (`1` trade, `2` cancel/end) into the trade ScriptWork.
+    SetGo(u16),
+    /// Offer our picked slot to the friend (id chosen by the runtime).
+    Offer { id: String, to: String, slot: u8 },
+    /// Answer the friend's open in-game offer with our picked slot.
+    Answer { id: String, slot: u8 },
+    /// The proposer confirms automatically once the partner answered.
+    Confirm { id: String },
+    /// Cancel the trade before prepare (step 1's cancel rules still apply).
+    Cancel { id: String },
+    /// VAR_GO=1 was written: start overwriting the received copies with the committed bytes.
+    BeginInject { id: String, slot: u8 },
+    /// The script ended: verify the party slot (or fall back to the executor raw write).
+    Verify { id: String, slot: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BridgeState {
+    Idle,
+    Armed { friend: String, since: u64 },
+    Selecting { friend: String },
+    Negotiating {
+        friend: String,
+        slot: u8,
+        trade_id: Option<String>,
+        since: u64,
+        confirm_sent: bool,
+        last_phase: Option<Phase>,
+    },
+    Trading {
+        friend: String,
+        slot: u8,
+        trade_id: String,
+    },
+}
+
+/// The pure script-variable / protocol bridge for one in-game trade.
+pub struct GameBridge {
+    state: BridgeState,
+}
+
+impl Default for GameBridge {
+    fn default() -> Self {
+        GameBridge::new()
+    }
+}
+
+impl GameBridge {
+    #[must_use]
+    pub fn new() -> GameBridge {
+        GameBridge {
+            state: BridgeState::Idle,
+        }
+    }
+
+    /// The runtime poked a friend's ghost: wait for the trade script to stand in RAM.
+    pub fn arm(&mut self, friend: String, frame: u64) {
+        if matches!(self.state, BridgeState::Idle) {
+            self.state = BridgeState::Armed {
+                friend,
+                since: frame,
+            };
+        }
+    }
+
+    /// The runtime restored the grid before the script appeared: stop arming.
+    pub fn disarm(&mut self) {
+        if matches!(self.state, BridgeState::Armed { .. }) {
+            self.state = BridgeState::Idle;
+        }
+    }
+
+    /// Whether the bridge is driving a trade (any non-idle state).
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        !matches!(self.state, BridgeState::Idle)
+    }
+
+    /// The friend the bridge is currently driving, when any.
+    #[must_use]
+    pub fn pending_friend(&self) -> Option<&str> {
+        match &self.state {
+            BridgeState::Armed { friend, .. }
+            | BridgeState::Selecting { friend }
+            | BridgeState::Negotiating { friend, .. }
+            | BridgeState::Trading { friend, .. } => Some(friend.as_str()),
+            BridgeState::Idle => None,
+        }
+    }
+
+    /// Abort the in-game flow because a command was refused (offer/answer failed): end the script
+    /// and cancel the trade when it was started before prepare.
+    pub fn abort(&mut self, _frame: u64) -> Vec<GameEffect> {
+        let mut effects = Vec::new();
+        if let BridgeState::Negotiating { trade_id, .. } = &self.state
+            && let Some(id) = trade_id
+        {
+            effects.push(GameEffect::Cancel { id: id.clone() });
+        }
+        if !matches!(self.state, BridgeState::Idle) {
+            effects.push(GameEffect::SetGo(2));
+        }
+        self.state = BridgeState::Idle;
+        effects
+    }
+
+    /// Observe one frame and return the effects to perform. `new_trade_id` is used only when the
+    /// bridge sends its own offer.
+    pub fn observe(
+        &mut self,
+        frame: u64,
+        obs: &GameObservation,
+        new_trade_id: &str,
+    ) -> Vec<GameEffect> {
+        match self.state.clone() {
+            BridgeState::Idle => Vec::new(),
+            BridgeState::Armed { friend, since } => {
+                if obs.script.is_some() {
+                    self.state = BridgeState::Selecting { friend };
+                } else if frame.saturating_sub(since) > TRIGGER_WAIT_FRAMES {
+                    self.state = BridgeState::Idle;
+                }
+                Vec::new()
+            }
+            BridgeState::Selecting { friend } => {
+                let Some(script) = obs.script else {
+                    // The party screen was cancelled (script ended before picking): no trade.
+                    self.state = BridgeState::Idle;
+                    return Vec::new();
+                };
+                if !obs.friend_present {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                }
+                // The page cancelled the friend's open in-game offer while the party screen waits.
+                let cancelled = obs.trades.iter().any(|trade| {
+                    trade.partner == friend
+                        && trade.via.as_deref() == Some("game")
+                        && matches!(
+                            trade.phase,
+                            Phase::Declined | Phase::Cancelled | Phase::Failed
+                        )
+                });
+                if cancelled {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                }
+                if script.picked == 0 {
+                    return Vec::new();
+                }
+                if script.picked != 1 {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                }
+                let Ok(slot) = u8::try_from(script.slot) else {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                };
+                if usize::from(slot) >= crate::trade::protocol::SLOT_COUNT {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                }
+                let incoming = obs.trades.iter().find(|trade| {
+                    trade.partner == friend
+                        && trade.role == Role::Partner
+                        && trade.phase == Phase::Offered
+                        && trade.via.as_deref() == Some("game")
+                });
+                if let Some(trade) = incoming {
+                    let id = trade.id.clone();
+                    self.state = BridgeState::Negotiating {
+                        friend,
+                        slot,
+                        trade_id: Some(id.clone()),
+                        since: frame,
+                        confirm_sent: false,
+                        last_phase: Some(Phase::Offered),
+                    };
+                    vec![GameEffect::Answer { id, slot }]
+                } else {
+                    let id = new_trade_id.to_string();
+                    self.state = BridgeState::Negotiating {
+                        friend: friend.clone(),
+                        slot,
+                        trade_id: Some(id.clone()),
+                        since: frame,
+                        confirm_sent: false,
+                        last_phase: None,
+                    };
+                    vec![GameEffect::Offer {
+                        id,
+                        to: friend,
+                        slot,
+                    }]
+                }
+            }
+            BridgeState::Negotiating {
+                friend,
+                slot,
+                trade_id,
+                since,
+                mut confirm_sent,
+                mut last_phase,
+            } => {
+                let found = trade_id
+                    .as_ref()
+                    .and_then(|id| obs.trades.iter().find(|trade| &trade.id == id))
+                    .or_else(|| {
+                        obs.trades.iter().find(|trade| {
+                            trade.partner == friend
+                                && matches!(
+                                    trade.phase,
+                                    Phase::Offered
+                                        | Phase::Answered
+                                        | Phase::Confirmed
+                                        | Phase::Written
+                                        | Phase::Saved
+                                )
+                        })
+                    });
+                if obs.script.is_none() {
+                    let mut effects = Vec::new();
+                    if let Some(trade) = found
+                        && matches!(trade.phase, Phase::Offered | Phase::Answered)
+                        && !trade.prepared
+                    {
+                        effects.push(GameEffect::Cancel {
+                            id: trade.id.clone(),
+                        });
+                    }
+                    self.state = BridgeState::Idle;
+                    return effects;
+                }
+                let Some(trade) = found else {
+                    if !obs.friend_present
+                        || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES
+                    {
+                        self.state = BridgeState::Idle;
+                        return vec![GameEffect::SetGo(2)];
+                    }
+                    self.state = BridgeState::Negotiating {
+                        friend,
+                        slot,
+                        trade_id,
+                        since,
+                        confirm_sent,
+                        last_phase,
+                    };
+                    return Vec::new();
+                };
+                let id = trade.id.clone();
+                let pre_prepare = matches!(trade.phase, Phase::Offered | Phase::Answered)
+                    && !trade.prepared;
+                if matches!(
+                    trade.phase,
+                    Phase::Declined | Phase::Cancelled | Phase::Failed
+                ) {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::SetGo(2)];
+                }
+                if trade.committed {
+                    self.state = BridgeState::Trading {
+                        friend,
+                        slot,
+                        trade_id: id.clone(),
+                    };
+                    return vec![
+                        GameEffect::SetGo(1),
+                        GameEffect::BeginInject { id, slot },
+                    ];
+                }
+                if !obs.friend_present || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES {
+                    let mut effects = vec![GameEffect::SetGo(2)];
+                    if pre_prepare {
+                        effects.push(GameEffect::Cancel { id: id.clone() });
+                    }
+                    self.state = BridgeState::Idle;
+                    return effects;
+                }
+                if last_phase != Some(trade.phase) {
+                    last_phase = Some(trade.phase);
+                    let confirm = !confirm_sent
+                        && trade.role == Role::Proposer
+                        && trade.phase == Phase::Answered;
+                    if confirm {
+                        confirm_sent = true;
+                    }
+                    self.state = BridgeState::Negotiating {
+                        friend,
+                        slot,
+                        trade_id: Some(id.clone()),
+                        since: frame,
+                        confirm_sent,
+                        last_phase,
+                    };
+                    if confirm {
+                        return vec![GameEffect::Confirm { id }];
+                    }
+                    return Vec::new();
+                }
+                self.state = BridgeState::Negotiating {
+                    friend,
+                    slot,
+                    trade_id: Some(id),
+                    since,
+                    confirm_sent,
+                    last_phase,
+                };
+                Vec::new()
+            }
+            BridgeState::Trading {
+                friend: _,
+                slot,
+                trade_id,
+            } => {
+                if let Some(script) = obs.script {
+                    if script.go != 1 {
+                        vec![GameEffect::SetGo(1)]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.state = BridgeState::Idle;
+                    vec![GameEffect::Verify {
+                        id: trade_id,
+                        slot,
+                    }]
+                }
+            }
+        }
+    }
+}
+
+const BLOCK_POSITION: [[usize; 4]; 24] = [
+    [0, 1, 2, 3],
+    [0, 1, 3, 2],
+    [0, 2, 1, 3],
+    [0, 3, 1, 2],
+    [0, 2, 3, 1],
+    [0, 3, 2, 1],
+    [1, 0, 2, 3],
+    [1, 0, 3, 2],
+    [2, 0, 1, 3],
+    [3, 0, 1, 2],
+    [2, 0, 3, 1],
+    [3, 0, 2, 1],
+    [1, 2, 0, 3],
+    [1, 3, 0, 2],
+    [2, 1, 0, 3],
+    [3, 1, 0, 2],
+    [2, 3, 0, 1],
+    [3, 2, 0, 1],
+    [1, 2, 3, 0],
+    [1, 3, 2, 0],
+    [2, 1, 3, 0],
+    [3, 1, 2, 0],
+    [2, 3, 1, 0],
+    [3, 2, 1, 0],
+];
+
+const CRYPT_MULT: u32 = 0x41c6_4e6d;
+const CRYPT_ADD: u32 = 0x6073;
+const BLOCKS_START: usize = 8;
+const BLOCK_SIZE: usize = 32;
+/// The primary and shadow party ranges (offsets from the save-block pointer): never overwritten.
+const PARTY_PRIMARY_OFFSET: u32 = 0x197F8;
+const PARTY_SHADOW_OFFSET: u32 = 0x5FC1C;
+const PTY_PTR_ADDR: u32 = 0x0200_0024;
+
+fn crypt_stream_tables() -> ([u32; 64], [u32; 64]) {
+    let mut a = [0u32; 64];
+    let mut b = [0u32; 64];
+    let (mut ma, mut mb) = (CRYPT_MULT, CRYPT_ADD);
+    for i in 0..64 {
+        a[i] = ma;
+        b[i] = mb;
+        ma = ma.wrapping_mul(CRYPT_MULT);
+        mb = mb.wrapping_mul(CRYPT_MULT).wrapping_add(CRYPT_ADD);
+    }
+    (a, b)
+}
+
+fn crypt_key(a: &[u32; 64], b: &[u32; 64], word: usize, seed: u16) -> u16 {
+    let value = u32::from(seed)
+        .wrapping_mul(a[word])
+        .wrapping_add(b[word]);
+    (value >> 16) as u16
+}
+
+fn u16_ram(ram: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([ram[at], ram[at + 1]])
+}
+
+fn u32_ram(ram: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([ram[at], ram[at + 1], ram[at + 2], ram[at + 3]])
+}
+
+/// The received-Pokémon scan: every 220-byte window in main RAM that decrypts with a valid
+/// checksum to `offer.species` and `offer.trainer_id` (low 16 bits of the OT id) outside the
+/// primary and shadow party ranges becomes a write of `received` over it.
+#[must_use]
+pub fn plan_received_writes(
+    ram: &[u8],
+    offer: OfferRecord,
+    received: &[u8; 220],
+) -> Vec<RamWrite> {
+    let mut out = Vec::new();
+    if ram.len() < 220 {
+        return out;
+    }
+    let (a, b) = crypt_stream_tables();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let ptr = u32_ram(ram, (PTY_PTR_ADDR - DS_RAM_START) as usize);
+    if (DS_RAM_START..DS_RAM_END).contains(&ptr) {
+        for offset in [PARTY_PRIMARY_OFFSET, PARTY_SHADOW_OFFSET] {
+            if let Some(start) = ptr.checked_add(offset)
+                && let Some(end) = start.checked_add(ram::PARTY_SLOT_LEN as u32 * 6)
+            {
+                ranges.push((start, end));
+            }
+        }
+    }
+    let mut at = 0usize;
+    while at + 220 <= ram.len() {
+        let addr = DS_RAM_START + at as u32;
+        let end = addr + 220;
+        if ranges.iter().any(|&(start, stop)| addr < stop && end > start) {
+            at += 2;
+            continue;
+        }
+        let pid = u32_ram(ram, at);
+        let chk = u16_ram(ram, at + 6);
+        if pid == 0 && chk == 0 {
+            at += 2;
+            continue;
+        }
+        let idx = (((pid >> 13) & 31) % 24) as usize;
+        let phys = BLOCK_POSITION[idx][0];
+        let block_at = BLOCKS_START + phys * BLOCK_SIZE;
+        let species = u16_ram(ram, at + block_at) ^ crypt_key(&a, &b, phys * 16, chk);
+        if species == offer.species {
+            let tid = u16_ram(ram, at + block_at + 4) ^ crypt_key(&a, &b, phys * 16 + 2, chk);
+            if tid == offer.trainer_id {
+                // Verify the full checksum before accepting (cheap: only after the species/TID hit).
+                let mut sum = 0u16;
+                for word in 0..64 {
+                    let cipher = u16_ram(ram, at + BLOCKS_START + word * 2);
+                    let plain = cipher ^ crypt_key(&a, &b, word, chk);
+                    sum = sum.wrapping_add(plain);
+                }
+                if sum == chk {
+                    out.push(RamWrite {
+                        addr,
+                        bytes: received.to_vec(),
+                    });
+                }
+            }
+        }
+        at += 2;
+    }
+    out
+}
+
+/// What to do with a committed in-game trade once the trade script has ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterScript {
+    /// The journal record is already `written` or `saved`; nothing to do.
+    AlreadyWritten,
+    /// The party slot already holds the received bytes: mark the journal `written`.
+    MarkWritten { addr: u32, slot: u8 },
+    /// The game did not leave the received bytes in the slot: fall back to the executor raw write
+    /// of that slot (same gate and checks).
+    Fallback(WritePlan),
+    /// Not safe to write yet (battle/menu/party unreadable); retry later.
+    Wait(String),
+    /// A received Pokémon with the same PID is already in another slot.
+    Blocked(String),
+    /// The committed record cannot be applied (invalid bytes/entry/slot); fail the trade.
+    Refuse(String),
+}
+
+/// Decide whether the game left the received bytes in the party slot, or whether step 1's executor
+/// must write the slot itself (same safe-state gate and journal checks).
+pub fn decide_after_script(
+    ram: &[u8],
+    layout: PartyLayout,
+    game_code: &[u8],
+    battle: Option<&ryu_core::battle::BattleFlag>,
+    zones: Option<&dyn ZoneTable>,
+    entry: &Entry,
+    tables: Option<&serde_json::Value>,
+) -> AfterScript {
+    if matches!(entry.phase, JournalPhase::Written | JournalPhase::Saved) {
+        return AfterScript::AlreadyWritten;
+    }
+    if entry.phase != JournalPhase::Committed {
+        return AfterScript::Refuse(format!(
+            "the journal record for {} is not committed",
+            entry.id
+        ));
+    }
+    let received = match crate::trade::slot_from_hex(&entry.received_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return AfterScript::Refuse(format!("the received bytes are not a party slot: {err}"));
+        }
+    };
+    if let Err(err) =
+        crate::trade::validate::validate_received(&received, entry.received_pid, tables)
+    {
+        return AfterScript::Refuse(format!("the received Pokémon is not usable: {err}"));
+    }
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = match ram::read_party(&view, layout) {
+        Ok(dump) => dump,
+        Err(err) => {
+            return AfterScript::Wait(format!(
+                "the party is not readable: {}",
+                ram::describe_error(err)
+            ));
+        }
+    };
+    if !(1..=6).contains(&dump.count) {
+        return AfterScript::Wait(format!("the party count {} is not usable", dump.count));
+    }
+    let slot = usize::from(entry.slot);
+    if slot >= ram::PARTY_SLOT_COUNT || u32::try_from(slot).is_ok_and(|s| s >= dump.count) {
+        return AfterScript::Refuse(format!(
+            "your offered Pokémon is no longer in slot {}",
+            entry.slot
+        ));
+    }
+    let Some(addr) = dump
+        .ptr
+        .checked_add(layout.slots_offset)
+        .and_then(|base| base.checked_add(u32::from(entry.slot) * ram::PARTY_SLOT_LEN as u32))
+    else {
+        return AfterScript::Refuse("the party slot address overflows".to_string());
+    };
+    if dump.slots[slot] == received {
+        return AfterScript::MarkWritten {
+            addr,
+            slot: entry.slot,
+        };
+    }
+    let active = usize::try_from(dump.count).unwrap_or(0).min(ram::PARTY_SLOT_COUNT);
+    if (0..active).any(|i| {
+        i != slot && crate::trade::executor::pid_of(&dump.slots[i]) == Some(entry.received_pid)
+    }) {
+        return AfterScript::Blocked(DUPLICATE_ERROR.to_string());
+    }
+    if let Err(reason) =
+        crate::trade::executor::safe_to_write(ram, layout, game_code, battle, zones)
+    {
+        return AfterScript::Wait(reason);
+    }
+    AfterScript::Fallback(WritePlan {
+        addr,
+        slot: entry.slot,
+        bytes: received.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emu::ram::{BOUNDLESS, PARTY_PTR_ADDR, layout_for_game_code};
+    use crate::trade::executor::{self, ZoneTable};
+    use crate::trade::hex_encode;
+    use crate::trade::identity::SaveIdentity;
+    use crate::trade::test_support::slot_bytes;
+
+    const GAME_CODE: &[u8] = b"IMWE";
+    const PTR: u32 = 0x0220_0000;
+    const BATTLE_AT: u32 = 0x0230_0000;
+    const ZONE_COPY: u32 = 0x5232C;
+    const OVERLAY80_AT: u32 = 0x021EA860;
+    const OVERLAY80_SIG: [u8; 32] = [
+        0x01, 0x60, 0x70, 0x47, 0x00, 0x4B, 0x18, 0x47, 0x61, 0xA8, 0x1E, 0x02, 0x70, 0xB5, 0x84,
+        0xB0, 0x05, 0x1C, 0x29, 0x89, 0x1D, 0x48, 0x60, 0xF6, 0xDB, 0xF8, 0x04, 0x1C, 0xA8, 0x69,
+        0x2C, 0xF6,
+    ];
+    const PARTY_OVERLAY_AT: u32 = 0x0219_9A00;
+    const PARTY_OVERLAY_SIG: [u8; 32] = [
+        0xF8, 0xB5, 0x0D, 0x1C, 0x06, 0x1C, 0x28, 0x68, 0x14, 0x1C, 0x00, 0x28, 0x02, 0xD0, 0x01,
+        0x28, 0x14, 0xD0, 0x1A, 0xE0, 0x03, 0x22, 0x01, 0x20, 0x17, 0x21, 0x12, 0x04, 0x01, 0x27,
+        0xA0, 0xF6,
+    ];
+
+    struct FakeZones(&'static [u16]);
+
+    impl ZoneTable for FakeZones {
+        fn names(&self, zone: u16) -> bool {
+            self.0.contains(&zone)
+        }
+    }
+
+    fn zones() -> FakeZones {
+        FakeZones(&[443])
+    }
+
+    fn layout() -> PartyLayout {
+        layout_for_game_code(GAME_CODE)
+    }
+
+    fn battle_flag() -> ryu_core::battle::BattleFlag {
+        ryu_core::battle::BattleFlag {
+            addr: BATTLE_AT,
+            at: BATTLE_AT,
+            bytes: vec![1, 2, 3, 4],
+            overlay: 167,
+            family: "b2w2".into(),
+        }
+    }
+
+    fn off(addr: u32) -> usize {
+        (addr - DS_RAM_START) as usize
+    }
+
+    fn put16(ram: &mut [u8], addr: u32, value: u16) {
+        ram[off(addr)..off(addr) + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(ram: &mut [u8], addr: u32, value: u32) {
+        ram[off(addr)..off(addr) + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_bytes(ram: &mut [u8], addr: u32, bytes: &[u8]) {
+        ram[off(addr)..off(addr) + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn safe_ram_with(slots: &[[u8; 220]]) -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        put32(&mut ram_bytes, PARTY_PTR_ADDR, PTR);
+        put32(&mut ram_bytes, PTR + layout().count_offset, slots.len() as u32);
+        let base = PTR + layout().slots_offset;
+        for (i, slot) in slots.iter().enumerate() {
+            put_bytes(&mut ram_bytes, base + i as u32 * 220, slot);
+        }
+        put16(&mut ram_bytes, PTR + ZONE_COPY + 0x30, 443);
+        put_bytes(&mut ram_bytes, OVERLAY80_AT, &OVERLAY80_SIG);
+        ram_bytes
+    }
+
+    fn player(x: f64, y: f64, facing: u8) -> LocalPlayer {
+        LocalPlayer {
+            zone: 443,
+            x,
+            y,
+            facing,
+            sprite: 240,
+            moving: false,
+        }
+    }
+
+    fn ghost(friend: &str, uid: u16, x: f64, y: f64) -> GhostInFront {
+        GhostInFront {
+            friend: friend.to_string(),
+            uid,
+            sprite: 240,
+            x,
+            y,
+        }
+    }
+
+    fn target(friend: &str) -> TriggerTarget {
+        TriggerTarget {
+            friend: friend.to_string(),
+            uid: 0xc1,
+            sprite: 240,
+            tile: (7, 18),
+        }
+    }
+
+    #[test]
+    fn the_trigger_finds_only_the_ghost_real_tile_in_front_of_the_player() {
+        // The friend stands on tile (7,18) centered at 7.5,18.5; the player on (7,19) facing up.
+        let front = find_trigger_target(
+            &player(7.5, 19.5, 0),
+            &[ghost("ana", 0xc1, 7.5, 18.5)],
+        );
+        assert_eq!(
+            front,
+            Some(TriggerTarget {
+                friend: "ana".into(),
+                uid: 0xc1,
+                sprite: 240,
+                tile: (7, 18),
+            })
+        );
+        // Facing another direction does not see the ghost.
+        assert_eq!(
+            find_trigger_target(&player(7.5, 19.5, 1), &[ghost("ana", 0xc1, 7.5, 18.5)]),
+            None
+        );
+        // A ghost on another tile is not the one in front.
+        assert_eq!(
+            find_trigger_target(&player(7.5, 19.5, 0), &[ghost("ana", 0xc1, 8.5, 18.5)]),
+            None
+        );
+        // Two ghosts in the same tile are ambiguous: never pick one.
+        assert_eq!(
+            find_trigger_target(
+                &player(7.5, 19.5, 0),
+                &[ghost("ana", 0xc1, 7.5, 18.5), ghost("bea", 0xc2, 7.5, 18.5)]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_trigger_pokes_once_restores_when_the_script_runs_and_times_out_safely() {
+        let mut trigger = GhostTrigger::new();
+        // Not pressed: nothing.
+        assert_eq!(
+            trigger.step(0, false, true, false, Some(target("ana"))),
+            TriggerStep::default()
+        );
+        // Pressed with a friend in front: poke grid and script id and report the friend.
+        let step = trigger.step(1, true, true, false, Some(target("ana")));
+        assert_eq!(
+            step.actions,
+            vec![TriggerAction::Poke {
+                uid: 0xc1,
+                sprite: 240,
+                tile: (7, 18)
+            }]
+        );
+        assert_eq!(step.started, Some("ana".to_string()));
+        // Holding A again the next frame does not poke a second time.
+        assert!(trigger.step(2, true, true, false, Some(target("ana"))).actions.is_empty());
+        // Once ScriptWork runs (next frame), the grid goes back to the sentinel.
+        let restored = trigger.step(3, false, true, true, None);
+        assert_eq!(
+            restored.actions,
+            vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]
+        );
+        assert!(restored.restored);
+        // Back to idle: A can trigger again.
+        let again = trigger.step(4, true, true, false, Some(target("ana")));
+        assert_eq!(again.started, Some("ana".to_string()));
+
+        // If the script never starts, the grid is restored after the safety window.
+        assert!(trigger.step(5, false, true, false, None).actions.is_empty());
+        let timeout = trigger.step(4 + TRIGGER_WAIT_FRAMES + 1, false, true, false, None);
+        assert_eq!(
+            timeout.actions,
+            vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]
+        );
+
+        // Shared world off: never poke, and restore a pending poke.
+        let mut off = GhostTrigger::new();
+        assert_eq!(
+            off.step(0, true, false, false, Some(target("ana"))),
+            TriggerStep::default()
+        );
+        off.step(1, true, true, false, Some(target("ana")));
+        let restored = off.step(2, false, false, false, None);
+        assert_eq!(
+            restored.actions,
+            vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]
+        );
+        // No ghost in front: no poke even with A pressed.
+        let mut none = GhostTrigger::new();
+        assert_eq!(
+            none.step(0, true, true, false, None),
+            TriggerStep::default()
+        );
+    }
+
+    fn ghost_ram() -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; 0x0028_8000];
+        let other = super::super::pos::FIELD_OBJECT_BASE;
+        put32(&mut ram_bytes, other + 0x04, 3);
+        put16(&mut ram_bytes, other + 0x0c, 2);
+        put32(&mut ram_bytes, other + 0x10, 77);
+        put16(&mut ram_bytes, other + 0x40, 11);
+        put16(&mut ram_bytes, other + 0x44, 16);
+        let base = other + 10 * super::super::pos::FIELD_OBJECT_STRIDE;
+        put32(&mut ram_bytes, base + 0x04, 3);
+        put16(&mut ram_bytes, base + 0x0c, 0xc1);
+        put32(&mut ram_bytes, base + 0x10, 240);
+        put16(&mut ram_bytes, base + 0x18, 0);
+        put16(&mut ram_bytes, base + 0x40, 200);
+        put16(&mut ram_bytes, base + 0x44, 200);
+        ram_bytes
+    }
+
+    #[test]
+    fn the_trigger_writes_only_the_ghost_grid_and_script_id() {
+        let ram_bytes = ghost_ram();
+        let base = super::super::pos::FIELD_OBJECT_BASE + 10 * super::super::pos::FIELD_OBJECT_STRIDE;
+        let poke = plan_trigger_writes(
+            &ram_bytes,
+            &[TriggerAction::Poke {
+                uid: 0xc1,
+                sprite: 240,
+                tile: (7, 18),
+            }],
+        );
+        let mut after = ram_bytes.clone();
+        for write in &poke {
+            put_bytes(&mut after, write.addr, &write.bytes);
+        }
+        assert_eq!(u16::from_le_bytes([after[off(base + 0x18)], after[off(base + 0x18) + 1]]), 10250);
+        assert_eq!(u32::from_le_bytes(after[off(base + 0x40)..off(base + 0x40) + 4].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(after[off(base + 0x44)..off(base + 0x44) + 4].try_into().unwrap()), 18);
+        // Only the ghost object's grid/script fields changed.
+        let mut before_rest = ram_bytes.clone();
+        before_rest[off(base)..off(base + 0x100)].copy_from_slice(&after[off(base)..off(base + 0x100)]);
+        assert_eq!(before_rest, after, "nothing outside the ghost slot changed");
+
+        let restore = plan_trigger_writes(
+            &after,
+            &[TriggerAction::Restore {
+                uid: 0xc1,
+                sprite: 240,
+            }],
+        );
+        let mut back = after.clone();
+        for write in &restore {
+            put_bytes(&mut back, write.addr, &write.bytes);
+        }
+        assert_eq!(u32::from_le_bytes(back[off(base + 0x40)..off(base + 0x40) + 4].try_into().unwrap()), 200);
+        assert_eq!(u32::from_le_bytes(back[off(base + 0x44)..off(base + 0x44) + 4].try_into().unwrap()), 200);
+        assert_eq!(back[off(base + 0x18)], 0x0a, "the script id is not restored");
+        // A ghost object with the wrong sprite is never touched.
+        assert!(plan_trigger_writes(
+            &ram_bytes,
+            &[TriggerAction::Poke {
+                uid: 0xc1,
+                sprite: 239,
+                tile: (7, 18)
+            }]
+        )
+        .is_empty());
+    }
+
+    fn script_ram(picked: u16, slot: u16, go: u16) -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        let base = 0x0228_CB4C;
+        put32(&mut ram_bytes, base, link_contract::SCRIPT_WORK_MAGIC);
+        put16(&mut ram_bytes, base + 4, TRADE_SCRIPT_ID);
+        put16(&mut ram_bytes, base + 0x9C, picked);
+        put16(&mut ram_bytes, base + 0xBC, slot);
+        put16(&mut ram_bytes, base + 0xBE, go);
+        ram_bytes
+    }
+
+    #[test]
+    fn the_trade_script_variables_are_read_from_the_active_script_work() {
+        let mut ram_bytes = script_ram(1, 2, 0);
+        let script = read_script(&ram_bytes).expect("trade script work");
+        assert_eq!(script.base, 0x0228_CB4C);
+        assert_eq!((script.picked, script.slot, script.go), (1, 2, 0));
+        // The Name Rater script is not the trade script.
+        put16(&mut ram_bytes, 0x0228_CB4C + 4, 2225);
+        assert_eq!(read_script(&ram_bytes), None);
+    }
+
+    fn trade_obs(
+        id: &str,
+        role: Role,
+        phase: Phase,
+        via: Option<&str>,
+        committed: bool,
+        prepared: bool,
+    ) -> GameTradeObs {
+        GameTradeObs {
+            id: id.to_string(),
+            partner: "ana".into(),
+            role,
+            phase,
+            via: via.map(str::to_string),
+            committed,
+            prepared,
+        }
+    }
+
+    fn obs(script: Option<ScriptSnapshot>, friend_present: bool, trades: Vec<GameTradeObs>) -> GameObservation {
+        GameObservation {
+            script,
+            friend_present,
+            trades,
+        }
+    }
+
+    fn snap(picked: u16, slot: u16, go: u16) -> Option<ScriptSnapshot> {
+        Some(ScriptSnapshot {
+            base: 0x0228_CB4C,
+            picked,
+            slot,
+            go,
+        })
+    }
+
+    #[test]
+    fn picking_answers_an_open_in_game_offer_from_the_friend_instead_of_offering() {
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        // Armed: nothing until the script stands in RAM.
+        assert!(bridge.observe(1, &obs(None, true, vec![]), "t_new").is_empty());
+        assert!(bridge.observe(2, &obs(snap(0, 0, 0), true, vec![]), "t_new").is_empty());
+
+        // The friend's in-game offer is open to us: picking answers it with our slot.
+        let incoming = trade_obs("t_friend", Role::Partner, Phase::Offered, Some("game"), false, false);
+        let effects = bridge.observe(3, &obs(snap(1, 2, 0), true, vec![incoming]), "t_new");
+        assert_eq!(
+            effects,
+            vec![GameEffect::Answer {
+                id: "t_friend".into(),
+                slot: 2
+            }]
+        );
+        // A normal Binder offer is not an in-game offer: we send our own.
+        let mut other = GameBridge::new();
+        other.arm("ana".into(), 0);
+        other.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        let binder = trade_obs("t_binder", Role::Partner, Phase::Offered, None, false, false);
+        let effects = other.observe(2, &obs(snap(1, 1, 0), true, vec![binder]), "t_new");
+        assert_eq!(
+            effects,
+            vec![GameEffect::Offer {
+                id: "t_new".into(),
+                to: "ana".into(),
+                slot: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn the_proposer_confirms_automatically_and_var_go_is_one_only_after_commit() {
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        let effects = bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        assert_eq!(
+            effects,
+            vec![GameEffect::Offer {
+                id: "t_new".into(),
+                to: "ana".into(),
+                slot: 0
+            }]
+        );
+
+        // Offered: still waiting, no confirm, no VAR_GO.
+        let offered = trade_obs("t_new", Role::Proposer, Phase::Offered, Some("game"), false, false);
+        assert!(bridge.observe(3, &obs(snap(1, 0, 0), true, vec![offered]), "t").is_empty());
+
+        // Both picked: the proposer confirms without a page click (once).
+        let answered = trade_obs("t_new", Role::Proposer, Phase::Answered, Some("game"), false, false);
+        let effects = bridge.observe(4, &obs(snap(1, 0, 0), true, vec![answered.clone()]), "t");
+        assert_eq!(effects, vec![GameEffect::Confirm { id: "t_new".into() }]);
+        assert!(bridge.observe(5, &obs(snap(1, 0, 0), true, vec![answered]), "t").is_empty());
+
+        // Data exchanged but NOT durably committed: no VAR_GO yet.
+        let in_doubt = trade_obs("t_new", Role::Proposer, Phase::Confirmed, Some("game"), false, true);
+        assert!(bridge.observe(6, &obs(snap(1, 0, 0), true, vec![in_doubt]), "t").is_empty());
+
+        // Committed: VAR_GO=1 and injection starts.
+        let committed = trade_obs("t_new", Role::Proposer, Phase::Confirmed, Some("game"), true, true);
+        let effects = bridge.observe(7, &obs(snap(1, 0, 0), true, vec![committed]), "t");
+        assert_eq!(
+            effects,
+            vec![
+                GameEffect::SetGo(1),
+                GameEffect::BeginInject {
+                    id: "t_new".into(),
+                    slot: 0
+                }
+            ]
+        );
+        // While the script runs with VAR_GO=1, no repeat write.
+        assert!(bridge.observe(8, &obs(snap(1, 0, 1), true, vec![]), "t").is_empty());
+        // When the script ends, verify the slot (or fall back to the executor).
+        let done = bridge.observe(9, &obs(None, true, vec![]), "t");
+        assert_eq!(
+            done,
+            vec![GameEffect::Verify {
+                id: "t_new".into(),
+                slot: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn timeout_decline_failure_and_friend_leaving_end_the_script_and_cancel_before_prepare() {
+        // Timeout waiting for the friend.
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        let offered = trade_obs("t_new", Role::Proposer, Phase::Offered, Some("game"), false, false);
+        assert!(bridge.observe(3, &obs(snap(1, 0, 0), true, vec![offered.clone()]), "t").is_empty());
+        assert!(bridge
+            .observe(3 + WAIT_TIMEOUT_FRAMES - 1, &obs(snap(1, 0, 0), true, vec![offered.clone()]), "t")
+            .is_empty());
+        let timed_out = bridge.observe(3 + WAIT_TIMEOUT_FRAMES, &obs(snap(1, 0, 0), true, vec![offered]), "t");
+        assert_eq!(
+            timed_out,
+            vec![
+                GameEffect::SetGo(2),
+                GameEffect::Cancel {
+                    id: "t_new".into()
+                }
+            ]
+        );
+
+        // A prepared trade is not cancelled (step 1's cancel rules), but the script still ends.
+        let mut prepared = GameBridge::new();
+        prepared.arm("ana".into(), 0);
+        prepared.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        prepared.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        let in_doubt = trade_obs("t_new", Role::Proposer, Phase::Answered, Some("game"), false, true);
+        prepared.observe(3, &obs(snap(1, 0, 0), true, vec![in_doubt.clone()]), "t");
+        let effects = prepared.observe(3 + WAIT_TIMEOUT_FRAMES, &obs(snap(1, 0, 0), true, vec![in_doubt]), "t");
+        assert_eq!(effects, vec![GameEffect::SetGo(2)]);
+
+        // Cancelled, declined or failed trade: VAR_GO=2 only (the trade is already terminal).
+        for phase in [Phase::Cancelled, Phase::Declined, Phase::Failed] {
+            let mut bridge = GameBridge::new();
+            bridge.arm("ana".into(), 0);
+            bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+            bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+            let ended = trade_obs("t_new", Role::Proposer, phase, Some("game"), false, false);
+            let effects = bridge.observe(3, &obs(snap(1, 0, 0), true, vec![ended]), "t");
+            assert_eq!(effects, vec![GameEffect::SetGo(2)], "{phase:?}");
+        }
+
+        // The friend leaving the room while waiting cancels before prepare.
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        let offered = trade_obs("t_new", Role::Proposer, Phase::Offered, Some("game"), false, false);
+        bridge.observe(3, &obs(snap(1, 0, 0), true, vec![offered.clone()]), "t");
+        let left = bridge.observe(4, &obs(snap(1, 0, 0), false, vec![offered]), "t");
+        assert_eq!(
+            left,
+            vec![
+                GameEffect::SetGo(2),
+                GameEffect::Cancel {
+                    id: "t_new".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelling_the_party_screen_or_the_trigger_times_out_to_idle() {
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        // No script appears after the trigger poke: idle after the wait window.
+        assert!(bridge.observe(TRIGGER_WAIT_FRAMES + 1, &obs(None, true, vec![]), "t").is_empty());
+        assert!(!bridge.busy(), "the armed wait expires");
+        // Script appears, then the player cancels the party select (script ends, picked=0): idle,
+        // no trade and no VAR_GO write.
+        bridge.arm("bea".into(), 10);
+        bridge.observe(11, &obs(snap(0, 0, 0), true, vec![]), "t");
+        let effects = bridge.observe(12, &obs(None, true, vec![]), "t");
+        assert!(effects.is_empty());
+        assert!(!bridge.busy());
+        let _ = BOUNDLESS;
+    }
+
+    #[test]
+    fn the_received_scan_writes_every_matching_copy_outside_both_party_ranges() {
+        let mut ram_bytes = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        let ptr = 0x0223_9CC4u32;
+        put32(&mut ram_bytes, PARTY_PTR_ADDR, ptr);
+        let offer = OfferRecord {
+            species: 25,
+            trainer_id: 7,
+        };
+        // PID 0x1111 -> shuffle index 0, so the species/TID live in the first physical block.
+        let matching = slot_bytes(0x1111, 25);
+        let received = slot_bytes(0x2222, 26);
+        let first = 0x021C_924C;
+        let second = 0x0229_0180;
+        put_bytes(&mut ram_bytes, first, &matching);
+        put_bytes(&mut ram_bytes, second, &matching);
+        // A valid matching record inside the primary party range is excluded.
+        put_bytes(&mut ram_bytes, ptr + 0x197F8 + 220, &matching);
+        // And inside the shadow party range.
+        put_bytes(&mut ram_bytes, ptr + 0x5FC1C, &matching);
+        // Right species/TID but a bad checksum (byte 0x80 is outside the first block): rejected.
+        let mut bad = matching;
+        bad[0x80] ^= 0xFF;
+        put_bytes(&mut ram_bytes, 0x0221_0000, &bad);
+        // The received record itself (different species) is not a match.
+        put_bytes(&mut ram_bytes, 0x0222_0000, &received);
+
+        let writes = plan_received_writes(&ram_bytes, offer, &received);
+        let addrs: Vec<u32> = writes.iter().map(|w| w.addr).collect();
+        assert_eq!(addrs, vec![first, second]);
+        for write in &writes {
+            assert_eq!(write.bytes, received.to_vec());
+        }
+        let mut after = ram_bytes.clone();
+        for write in &writes {
+            put_bytes(&mut after, write.addr, &write.bytes);
+        }
+        // The excluded and invalid copies stay as they were.
+        assert_eq!(
+            &after[off(ptr + 0x197F8 + 220)..off(ptr + 0x197F8 + 220) + 220],
+            matching.as_slice()
+        );
+        assert_eq!(&after[off(0x0221_0000)..off(0x0221_0000) + 220], bad.as_slice());
+        // After the overwrite no matching copy remains.
+        assert!(plan_received_writes(&after, offer, &received).is_empty());
+    }
+
+    fn entry_for(phase: JournalPhase, given_pid: u32, received_pid: u32, slot: u8, received: [u8; 220]) -> Entry {
+        Entry {
+            id: "t1".into(),
+            partner: "ana".into(),
+            slot,
+            given_pid,
+            given_bytes: hex_encode(&slot_bytes(given_pid, 25)),
+            received_pid,
+            received_bytes: hex_encode(&received),
+            phase,
+            received_slot: 0,
+            role: "proposer".into(),
+            save: SaveIdentity::default(),
+        }
+    }
+
+    #[test]
+    fn the_script_end_marks_written_when_the_slot_matches_and_falls_back_when_injection_missed() {
+        let given = slot_bytes(0x1111, 25);
+        let received = slot_bytes(0x2222, 26);
+        let entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
+        let flag = battle_flag();
+
+        // Injection worked: the game left the received bytes in the slot -> mark written, no write.
+        let mut ram_equal = safe_ram_with(&[received, given]);
+        assert_eq!(
+            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None),
+            AfterScript::MarkWritten {
+                addr: PTR + layout().slots_offset,
+                slot: 0
+            }
+        );
+
+        // Injection missed: the game left its own trade record (or the given mon) in the slot ->
+        // the executor raw write is planned for the chosen slot.
+        ram_equal = safe_ram_with(&[given, slot_bytes(0x3333, 25)]);
+        match decide_after_script(
+            &ram_equal,
+            layout(),
+            GAME_CODE,
+            Some(&flag),
+            Some(&zones()),
+            &entry,
+            None,
+        ) {
+            AfterScript::Fallback(plan) => {
+                assert_eq!(plan.addr, PTR + layout().slots_offset);
+                assert_eq!(plan.slot, 0);
+                assert_eq!(plan.bytes, received.to_vec());
+            }
+            other => panic!("expected a fallback write, got {other:?}"),
+        }
+
+        // The safe-state gate still applies to the fallback write.
+        let mut menu = safe_ram_with(&[given, slot_bytes(0x3333, 25)]);
+        put_bytes(&mut menu, PARTY_OVERLAY_AT, &PARTY_OVERLAY_SIG);
+        assert!(matches!(
+            decide_after_script(&menu, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None),
+            AfterScript::Wait(_)
+        ));
+
+        // A received PID already in another party slot blocks the write.
+        let dup = safe_ram_with(&[given, received, slot_bytes(0x4444, 25)]);
+        let dup_entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
+        match decide_after_script(&dup, layout(), GAME_CODE, Some(&flag), Some(&zones()), &dup_entry, None) {
+            AfterScript::Blocked(err) => assert!(err.contains("duplicate"), "{err}"),
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let _ = DUPLICATE_ERROR;
+
+        // An already-written/saved entry needs nothing.
+        for phase in [JournalPhase::Written, JournalPhase::Saved] {
+            let done = entry_for(phase, 0x1111, 0x2222, 0, received);
+            assert_eq!(
+                decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &done, None),
+                AfterScript::AlreadyWritten
+            );
+        }
+        // A non-committed entry is refused.
+        let prepared = entry_for(JournalPhase::Prepared, 0x1111, 0x2222, 0, received);
+        assert!(matches!(
+            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &prepared, None),
+            AfterScript::Refuse(_)
+        ));
+        let _ = (executor::DUPLICATE_ERROR, VAR_PICKED, VAR_SLOT, VAR_GO);
+    }
+}

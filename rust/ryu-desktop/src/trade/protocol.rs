@@ -64,6 +64,10 @@ pub struct TradeView {
     pub get: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Optional provenance: `"game"` for a trade started from the field by talking to a ghost;
+    /// absent for a Binder trade (the L8 contract's optional field).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl Role {
@@ -163,6 +167,7 @@ struct Trade {
     give: Option<Mon>,
     get: Option<Mon>,
     error: Option<String>,
+    via: Option<String>,
     seen: HashSet<String>,
     pending: Vec<Pending>,
     last_progress: Duration,
@@ -187,6 +192,7 @@ impl Trade {
             give: self.give.as_ref().map(|mon| mon.json.clone()),
             get: self.get.as_ref().map(|mon| mon.json.clone()),
             error: self.error.clone(),
+            via: self.via.clone(),
         }
     }
 
@@ -414,6 +420,28 @@ impl Engine {
         give: Mon,
         now: Duration,
     ) -> Result<Vec<Effect>, String> {
+        self.offer_with_via(id, to, give, None, now)
+    }
+
+    /// Create a proposer trade started by the in-game flow (the page shows `via: "game"`).
+    pub fn offer_game(
+        &mut self,
+        id: String,
+        to: String,
+        give: Mon,
+        now: Duration,
+    ) -> Result<Vec<Effect>, String> {
+        self.offer_with_via(id, to, give, Some("game".to_string()), now)
+    }
+
+    fn offer_with_via(
+        &mut self,
+        id: String,
+        to: String,
+        give: Mon,
+        via: Option<String>,
+        now: Duration,
+    ) -> Result<Vec<Effect>, String> {
         if self.trades.iter().any(|t| t.id == id) || self.journaled.contains(&id) {
             return Err(format!("a trade with id {id} already exists"));
         }
@@ -429,6 +457,7 @@ impl Engine {
             give: Some(give.clone()),
             get: None,
             error: None,
+            via: via.clone(),
             seen: HashSet::new(),
             pending: Vec::new(),
             last_progress: now,
@@ -442,17 +471,16 @@ impl Engine {
             abort_pending: false,
             last_status: None,
         };
-        trade.send(
-            "offer",
-            json!({
-                "kind": "offer",
-                "id": id,
-                "give": give.json,
-                "pid": give.pid,
-            }),
-            now,
-            &mut effects,
-        );
+        let mut body = json!({
+            "kind": "offer",
+            "id": id,
+            "give": give.json,
+            "pid": give.pid,
+        });
+        if let Some(via) = &via {
+            body["via"] = json!(via);
+        }
+        trade.send("offer", body, now, &mut effects);
         trade.page(&mut effects);
         self.trades.push(trade);
         Ok(effects)
@@ -825,6 +853,11 @@ impl Engine {
         let Some(get) = peer_mon(give_json, pid) else {
             return Vec::new();
         };
+        let via = obj
+            .get("via")
+            .and_then(Value::as_str)
+            .filter(|via| *via == "game")
+            .map(str::to_string);
         let trade = Trade {
             id: id.to_string(),
             role: Role::Partner,
@@ -833,6 +866,7 @@ impl Engine {
             give: None,
             get: Some(get),
             error: None,
+            via,
             seen: HashSet::from(["offer".to_string()]),
             pending: Vec::new(),
             last_progress: now,
@@ -2235,5 +2269,73 @@ mod tests {
         let view = pages(&effects).into_iter().next().expect("failed event");
         assert_eq!(view.phase, Phase::Failed);
         assert!(view.error.as_deref().unwrap_or("").to_lowercase().contains("pid"));
+    }
+}
+
+#[cfg(test)]
+mod via_tests {
+    use super::*;
+    use crate::trade::test_support::{mon, slot_bytes};
+
+    fn mon_with(slot: u8, pid: u32) -> Mon {
+        let mut mon = mon(pid, slot);
+        mon.json["slot"] = json!(slot);
+        mon
+    }
+
+    fn message_of(effects: &[Effect], kind: &str) -> Value {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Relay { body, .. } if body["trade"]["kind"].as_str() == Some(kind) => {
+                    Some(body.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no relay message of kind {kind} in {effects:?}"))
+    }
+
+    #[test]
+    fn a_game_offer_carries_via_game_to_the_partner_and_the_page() {
+        let mut proposer = Engine::new(None);
+        let give = mon_with(0, 0x1111);
+        let effects = proposer
+            .offer_game("t1".into(), "ana".into(), give, Duration::from_millis(0))
+            .expect("game offer");
+        let offer = message_of(&effects, "offer");
+        assert_eq!(offer["trade"]["via"], "game");
+        let page = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Page(view) => Some(view.json()),
+                _ => None,
+            })
+            .expect("page view");
+        assert_eq!(page["via"], "game");
+
+        let mut partner = Engine::new(None);
+        partner.receive("bob", &offer, Duration::from_millis(0));
+        assert_eq!(
+            partner.view("t1").expect("received trade").via.as_deref(),
+            Some("game"),
+            "the partner sees the trade as an in-game trade"
+        );
+
+        // A plain Binder offer keeps the old message and page shape (no via field).
+        let mut plain = Engine::new(None);
+        let effects = plain
+            .offer("t2".into(), "ana".into(), mon_with(0, 0x2222), Duration::from_millis(0))
+            .expect("offer");
+        let offer = message_of(&effects, "offer");
+        assert!(offer["trade"].get("via").is_none(), "{offer}");
+        let page = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Page(view) => Some(view.json()),
+                _ => None,
+            })
+            .expect("page view");
+        assert!(page.get("via").is_none(), "{page}");
+        let _ = slot_bytes;
     }
 }
