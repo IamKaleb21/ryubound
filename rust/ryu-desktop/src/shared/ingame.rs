@@ -310,7 +310,9 @@ pub enum GameEffect {
 enum BridgeState {
     Idle,
     Armed { friend: String, since: u64 },
-    Selecting { friend: String },
+    /// The party screen is open. `open` holds the friend's in-game trades seen non-terminal
+    /// during this selection: only those ending now cancel it (earlier trades never do).
+    Selecting { friend: String, open: Vec<String> },
     Negotiating {
         friend: String,
         slot: u8,
@@ -373,7 +375,7 @@ impl GameBridge {
     pub fn pending_friend(&self) -> Option<&str> {
         match &self.state {
             BridgeState::Armed { friend, .. }
-            | BridgeState::Selecting { friend }
+            | BridgeState::Selecting { friend, .. }
             | BridgeState::Negotiating { friend, .. }
             | BridgeState::Trading { friend, .. } => Some(friend.as_str()),
             BridgeState::Idle => None,
@@ -408,13 +410,26 @@ impl GameBridge {
             BridgeState::Idle => Vec::new(),
             BridgeState::Armed { friend, since } => {
                 if obs.script.is_some() {
-                    self.state = BridgeState::Selecting { friend };
+                    let open = obs
+                        .trades
+                        .iter()
+                        .filter(|trade| {
+                            trade.partner == friend
+                                && trade.via.as_deref() == Some("game")
+                                && !matches!(
+                                    trade.phase,
+                                    Phase::Declined | Phase::Cancelled | Phase::Failed
+                                )
+                        })
+                        .map(|trade| trade.id.clone())
+                        .collect();
+                    self.state = BridgeState::Selecting { friend, open };
                 } else if frame.saturating_sub(since) > TRIGGER_WAIT_FRAMES {
                     self.state = BridgeState::Idle;
                 }
                 Vec::new()
             }
-            BridgeState::Selecting { friend } => {
+            BridgeState::Selecting { friend, mut open } => {
                 let Some(script) = obs.script else {
                     // The party screen was cancelled (script ended before picking): no trade.
                     self.state = BridgeState::Idle;
@@ -424,20 +439,32 @@ impl GameBridge {
                     self.state = BridgeState::Idle;
                     return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
-                // The page cancelled the friend's open in-game offer while the party screen waits.
+                // The page cancelled an in-game offer of the friend's that was open during this
+                // selection. Trades that had already ended before it are history, not a cancel.
+                let terminal = |phase: Phase| {
+                    matches!(phase, Phase::Declined | Phase::Cancelled | Phase::Failed)
+                };
                 let cancelled = obs.trades.iter().any(|trade| {
                     trade.partner == friend
                         && trade.via.as_deref() == Some("game")
-                        && matches!(
-                            trade.phase,
-                            Phase::Declined | Phase::Cancelled | Phase::Failed
-                        )
+                        && terminal(trade.phase)
+                        && open.contains(&trade.id)
                 });
                 if cancelled {
                     self.state = BridgeState::Idle;
                     return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
+                for trade in &obs.trades {
+                    if trade.partner == friend
+                        && trade.via.as_deref() == Some("game")
+                        && !terminal(trade.phase)
+                        && !open.contains(&trade.id)
+                    {
+                        open.push(trade.id.clone());
+                    }
+                }
                 if script.picked == 0 {
+                    self.state = BridgeState::Selecting { friend, open };
                     return Vec::new();
                 }
                 if script.picked != 1 {
@@ -494,22 +521,11 @@ impl GameBridge {
                 mut confirm_sent,
                 mut last_phase,
             } => {
+                // Only this selection's own trade counts: an earlier trade with the same friend
+                // (even a committed one) must never stand in for an offer not listed yet.
                 let found = trade_id
                     .as_ref()
-                    .and_then(|id| obs.trades.iter().find(|trade| &trade.id == id))
-                    .or_else(|| {
-                        obs.trades.iter().find(|trade| {
-                            trade.partner == friend
-                                && matches!(
-                                    trade.phase,
-                                    Phase::Offered
-                                        | Phase::Answered
-                                        | Phase::Confirmed
-                                        | Phase::Written
-                                        | Phase::Saved
-                                )
-                        })
-                    });
+                    .and_then(|id| obs.trades.iter().find(|trade| &trade.id == id));
                 if obs.script.is_none() {
                     let mut effects = Vec::new();
                     if let Some(trade) = found
@@ -606,7 +622,7 @@ impl GameBridge {
                 trade_id,
             } => {
                 if let Some(script) = obs.script {
-                    if script.go != 1 {
+                    if script.go != VAR_GO_TRADE {
                         vec![GameEffect::SetGo(VAR_GO_TRADE)]
                     } else {
                         Vec::new()
@@ -1184,6 +1200,51 @@ mod tests {
             slot,
             go,
         })
+    }
+
+    #[test]
+    fn an_earlier_cancelled_in_game_trade_does_not_cancel_a_new_selection() {
+        let stale = trade_obs("t_old", Role::Proposer, Phase::Cancelled, Some("game"), false, false);
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![stale.clone()]), "t_new");
+        assert!(bridge.observe(2, &obs(snap(0, 0, 0), true, vec![stale.clone()]), "t_new").is_empty());
+        let effects = bridge.observe(3, &obs(snap(1, 2, 0), true, vec![stale]), "t_new");
+        assert_eq!(
+            effects,
+            vec![GameEffect::Offer {
+                id: "t_new".into(),
+                to: "ana".into(),
+                slot: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn a_friend_offer_cancelled_while_the_party_screen_waits_ends_the_script() {
+        let open = trade_obs("t_in", Role::Partner, Phase::Offered, Some("game"), false, false);
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![open]), "t_new");
+        bridge.observe(2, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        let gone = trade_obs("t_in", Role::Partner, Phase::Cancelled, Some("game"), false, false);
+        let effects = bridge.observe(3, &obs(snap(0, 0, 0), true, vec![gone]), "t_new");
+        assert_eq!(effects, vec![GameEffect::SetGo(VAR_GO_CANCEL)]);
+    }
+
+    #[test]
+    fn an_earlier_saved_trade_never_stands_in_for_a_new_offer() {
+        let old = trade_obs("t_old", Role::Proposer, Phase::Saved, Some("game"), true, true);
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![old.clone()]), "t_new");
+        let offered = bridge.observe(2, &obs(snap(1, 0, 0), true, vec![old.clone()]), "t_new");
+        assert!(matches!(offered.as_slice(), [GameEffect::Offer { id, .. }] if id == "t_new"));
+        // The new offer is not in the trade list yet: the old committed trade must not start one.
+        for frame in 3..10 {
+            let effects = bridge.observe(frame, &obs(snap(1, 0, 0), true, vec![old.clone()]), "t");
+            assert!(effects.is_empty(), "frame {frame}: {effects:?}");
+        }
     }
 
     #[test]
