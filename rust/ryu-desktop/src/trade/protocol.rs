@@ -1,6 +1,7 @@
 //! The pure app<->app trade protocol: two players agree on a one-for-one party trade, exchange each
-//! slot's raw encrypted 220-byte record, and both commit to the write. No I/O and no clock reads:
-//! every method takes the current time in as a [`Duration`] and returns the effects to perform.
+//! slot's raw encrypted 220-byte record, journal `prepared`, and commit with a `status` handshake
+//! before either side may write. No I/O and no clock reads: every method takes the current time in
+//! as a [`Duration`] and returns the effects to perform.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -101,6 +102,14 @@ pub enum Effect {
     Relay { to: String, body: Value },
     /// Journal this trade as `prepared` durably, then call `Engine::prepared` to send the ack.
     Prepare(Box<WriteJob>),
+    /// Journal this trade as `committed` durably, then call `Engine::journal_committed`.
+    Commit(String),
+    /// Journal this trade as `aborted` durably (creating the entry from `job` when no journal
+    /// record exists yet), then call `Engine::journal_aborted`.
+    Abort {
+        id: String,
+        job: Option<Box<WriteJob>>,
+    },
 }
 
 /// Everything the executor needs to write one confirmed trade.
@@ -115,6 +124,23 @@ pub struct WriteJob {
     pub received_bytes: [u8; SLOT_LEN],
     pub received_slot: u8,
     pub role: Role,
+}
+
+/// The journal state a recovered or answered trade reports for the status protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalState {
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+/// One journaled trade as the engine needs it to answer `status`/`data`/`ack` after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalNote {
+    pub id: String,
+    pub partner: String,
+    pub state: JournalState,
+    pub received_hex: String,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +166,11 @@ struct Trade {
     confirm_received: bool,
     own_data_acked: bool,
     own_prepared: bool,
+    own_committed: bool,
+    own_aborted: bool,
+    commit_pending: bool,
+    abort_pending: bool,
+    last_status: Option<Duration>,
 }
 
 impl Trade {
@@ -184,6 +215,27 @@ impl Trade {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Recovered {
+    note: JournalNote,
+    pending_effect: bool,
+    last_status: Option<Duration>,
+}
+
+fn status_answer_effect(to: &str, id: &str, state: &str) -> Effect {
+    Effect::Relay {
+        to: to.to_string(),
+        body: json!({ "trade": { "kind": "status", "id": id, "state": state } }),
+    }
+}
+
+fn status_request_effect(to: &str, id: &str) -> Effect {
+    Effect::Relay {
+        to: to.to_string(),
+        body: json!({ "trade": { "kind": "status", "id": id } }),
+    }
+}
+
 /// The pure trade state machine.
 pub struct Engine {
     /// `party5` tables (`{"sp5": ...}`) used to validate received records; `None` for retail
@@ -194,6 +246,9 @@ pub struct Engine {
     party_pids: Vec<u32>,
     /// Trade ids already in the journal (or terminal); a replayed offer never enters as new.
     journaled: HashSet<String>,
+    /// Journaled trades from this or an earlier session, for status/data/ack answers and the
+    /// in-doubt status poll.
+    recovered: Vec<Recovered>,
 }
 
 /// Build a `data` message body.
@@ -260,7 +315,7 @@ fn check_confirmed(trade: &mut Trade, now: Duration, effects: &mut Vec<Effect>) 
     }
     let Some(give) = &trade.give else { return };
     let Some(get) = &trade.get else { return };
-    if give.bytes.is_none() || get.bytes.is_none() || !trade.own_prepared || !trade.own_data_acked {
+    if give.bytes.is_none() || get.bytes.is_none() || !trade.own_prepared || !trade.own_committed {
         return;
     }
     if matches!(trade.role, Role::Proposer) && !trade.confirm_sent {
@@ -284,6 +339,21 @@ impl Engine {
             trades: Vec::new(),
             party_pids: Vec::new(),
             journaled: HashSet::new(),
+            recovered: Vec::new(),
+        }
+    }
+
+    /// Load journaled trades for status/data/ack answers and in-doubt polling.
+    pub fn seed_journal(&mut self, notes: impl IntoIterator<Item = JournalNote>) {
+        for note in notes {
+            self.journaled.insert(note.id.clone());
+            if !self.recovered.iter().any(|recovered| recovered.note.id == note.id) {
+                self.recovered.push(Recovered {
+                    note,
+                    pending_effect: false,
+                    last_status: None,
+                });
+            }
         }
     }
 
@@ -355,6 +425,11 @@ impl Engine {
             confirm_received: false,
             own_data_acked: false,
             own_prepared: false,
+            own_committed: false,
+            own_aborted: false,
+            commit_pending: false,
+            abort_pending: false,
+            last_status: None,
         };
         trade.send(
             "offer",
@@ -508,18 +583,44 @@ impl Engine {
         let Some(id) = obj.get("id").and_then(Value::as_str) else {
             return Vec::new();
         };
+        if kind == "status" {
+            return match obj.get("state").and_then(Value::as_str) {
+                Some(state) => self.receive_status_answer(from, id, state, now),
+                None => self.receive_status_request(from, id, now),
+            };
+        }
         if kind == "ack" {
-            return self.receive_ack(
-                from,
-                id,
-                obj.get("of").and_then(Value::as_str),
-                now,
-            );
+            let of = obj.get("of").and_then(Value::as_str);
+            if self.trades.iter().any(|t| t.id == id) {
+                return self.receive_ack(from, id, of, now);
+            }
+            if let Some(rec) = self.recovered.iter_mut().find(|r| r.note.id == id) {
+                if from != rec.note.partner {
+                    return Vec::new();
+                }
+                if of == Some("data")
+                    && rec.note.state == JournalState::Prepared
+                    && !rec.pending_effect
+                {
+                    rec.pending_effect = true;
+                    return vec![Effect::Commit(id.to_string())];
+                }
+            }
+            return Vec::new();
+        }
+        if kind == "data" && !self.trades.iter().any(|t| t.id == id) {
+            return self.receive_recovered_data(from, id, obj);
         }
 
         if let Some(index) = self.trades.iter().position(|t| t.id == id) {
             let trade = &self.trades[index];
-            if trade.phase == Phase::Failed || from != trade.partner {
+            if from != trade.partner {
+                return Vec::new();
+            }
+            if trade.phase == Phase::Failed {
+                if kind == "data" && trade.own_aborted {
+                    return vec![status_answer_effect(from, id, "aborted")];
+                }
                 return Vec::new();
             }
             if trade.seen.contains(kind) {
@@ -543,6 +644,149 @@ impl Engine {
             "done" => self.receive_done(from, id, now),
             "cancel" => self.receive_cancel(from, id, now),
             _ => Vec::new(),
+        }
+    }
+
+    fn receive_status_request(&mut self, from: &str, id: &str, now: Duration) -> Vec<Effect> {
+        if let Some(index) = self.trades.iter().position(|t| t.id == id) {
+            if from != self.trades[index].partner {
+                return Vec::new();
+            }
+            let state = if self.trades[index].own_committed
+                || matches!(
+                    self.trades[index].phase,
+                    Phase::Confirmed | Phase::Written | Phase::Saved
+                )
+            {
+                "committed"
+            } else if self.trades[index].own_prepared && !self.trades[index].own_aborted {
+                "prepared"
+            } else if matches!(
+                self.trades[index].phase,
+                Phase::Failed | Phase::Cancelled | Phase::Declined
+            ) || self.trades[index].own_aborted
+            {
+                "aborted"
+            } else {
+                // The id is ours but never prepared: abort it locally and answer unknown.
+                let mut effects = Vec::new();
+                let trade = &mut self.trades[index];
+                if let Some(job) = write_job(trade) {
+                    effects.push(Effect::Abort {
+                        id: id.to_string(),
+                        job: Some(Box::new(job)),
+                    });
+                }
+                fail_trade(
+                    trade,
+                    "the partner checked the trade before it was prepared".to_string(),
+                    now,
+                    &mut effects,
+                );
+                effects.push(status_answer_effect(from, id, "unknown"));
+                return effects;
+            };
+            return vec![status_answer_effect(from, id, state)];
+        }
+        if let Some(rec) = self.recovered.iter().find(|r| r.note.id == id) {
+            if from != rec.note.partner {
+                return Vec::new();
+            }
+            let state = match rec.note.state {
+                JournalState::Prepared => "prepared",
+                JournalState::Committed => "committed",
+                JournalState::Aborted => "aborted",
+            };
+            return vec![status_answer_effect(from, id, state)];
+        }
+        vec![status_answer_effect(from, id, "unknown")]
+    }
+
+    fn receive_status_answer(
+        &mut self,
+        from: &str,
+        id: &str,
+        state: &str,
+        now: Duration,
+    ) -> Vec<Effect> {
+        if let Some(trade) = self.trades.iter_mut().find(|t| t.id == id) {
+            if from != trade.partner {
+                return Vec::new();
+            }
+            if !trade.own_prepared
+                || trade.own_committed
+                || trade.commit_pending
+                || trade.abort_pending
+            {
+                return Vec::new();
+            }
+            return match state {
+                "prepared" | "committed" => {
+                    trade.commit_pending = true;
+                    trade.last_progress = now;
+                    vec![Effect::Commit(id.to_string())]
+                }
+                "aborted" | "unknown" => {
+                    trade.abort_pending = true;
+                    vec![Effect::Abort {
+                        id: id.to_string(),
+                        job: None,
+                    }]
+                }
+                _ => Vec::new(),
+            };
+        }
+        if let Some(rec) = self.recovered.iter_mut().find(|r| r.note.id == id) {
+            if from != rec.note.partner
+                || rec.note.state != JournalState::Prepared
+                || rec.pending_effect
+            {
+                return Vec::new();
+            }
+            return match state {
+                "prepared" | "committed" => {
+                    rec.pending_effect = true;
+                    vec![Effect::Commit(id.to_string())]
+                }
+                "aborted" | "unknown" => {
+                    rec.pending_effect = true;
+                    vec![Effect::Abort {
+                        id: id.to_string(),
+                        job: None,
+                    }]
+                }
+                _ => Vec::new(),
+            };
+        }
+        Vec::new()
+    }
+
+    fn receive_recovered_data(
+        &mut self,
+        from: &str,
+        id: &str,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Vec<Effect> {
+        let Some(rec) = self.recovered.iter().find(|r| r.note.id == id) else {
+            return Vec::new();
+        };
+        if from != rec.note.partner {
+            return Vec::new();
+        }
+        match rec.note.state {
+            JournalState::Prepared | JournalState::Committed => {
+                let same = obj.get("bytes").and_then(Value::as_str)
+                    == Some(rec.note.received_hex.as_str());
+                if same {
+                    vec![Effect::Relay {
+                        to: from.to_string(),
+                        body: json!({ "trade": { "kind": "ack", "id": id, "of": "data" } }),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            JournalState::Aborted => vec![status_answer_effect(from, id, "aborted")],
         }
     }
 
@@ -584,6 +828,11 @@ impl Engine {
             confirm_received: false,
             own_data_acked: false,
             own_prepared: false,
+            own_committed: false,
+            own_aborted: false,
+            commit_pending: false,
+            abort_pending: false,
+            last_status: None,
         };
         let mut effects = vec![trade.ack("offer")];
         trade.page(&mut effects);
@@ -722,7 +971,8 @@ impl Engine {
         }
     }
 
-    /// The runtime durably journaled this trade as `prepared`: send the data ack now.
+    /// The runtime durably journaled this trade as `prepared`: send the data ack now and wait for
+    /// the partner's ack of our data (or a status answer) before committing.
     pub fn prepared(&mut self, id: &str, now: Duration) -> Vec<Effect> {
         let Some(trade) = self.trades.iter_mut().find(|t| t.id == id) else {
             return Vec::new();
@@ -739,8 +989,85 @@ impl Engine {
         trade.own_prepared = true;
         trade.last_progress = now;
         let mut effects = vec![trade.ack("data")];
-        check_confirmed(trade, now, &mut effects);
+        if trade.own_data_acked {
+            if !trade.own_committed && !trade.commit_pending {
+                trade.commit_pending = true;
+                effects.push(Effect::Commit(id.to_string()));
+            }
+        } else {
+            trade.error = Some(format!(
+                "Waiting for {} to finish the trade",
+                trade.partner
+            ));
+            trade.last_status = Some(now);
+            trade.page(&mut effects);
+        }
         self.journaled.insert(id.to_string());
+        effects
+    }
+
+    /// The runtime durably journaled this trade as `committed`: it may now be written.
+    pub fn journal_committed(&mut self, id: &str, now: Duration) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(trade) = self.trades.iter_mut().find(|t| t.id == id)
+            && trade.own_prepared
+            && !trade.own_committed
+        {
+            trade.own_committed = true;
+            trade.own_data_acked = true;
+            trade.commit_pending = false;
+            trade.error = None;
+            trade.last_progress = now;
+            check_confirmed(trade, now, &mut effects);
+        }
+        if let Some(rec) = self.recovered.iter_mut().find(|r| r.note.id == id) {
+            rec.note.state = JournalState::Committed;
+            rec.pending_effect = false;
+        }
+        self.journaled.insert(id.to_string());
+        effects
+    }
+
+    /// The runtime durably journaled this trade as `aborted`.
+    pub fn journal_aborted(&mut self, id: &str, now: Duration) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(trade) = self.trades.iter_mut().find(|t| t.id == id)
+            && !matches!(trade.phase, Phase::Written | Phase::Saved)
+        {
+            trade.own_aborted = true;
+            trade.abort_pending = false;
+            fail_trade(
+                trade,
+                "the partner did not prepare the trade".to_string(),
+                now,
+                &mut effects,
+            );
+        }
+        if let Some(rec) = self.recovered.iter_mut().find(|r| r.note.id == id) {
+            rec.note.state = JournalState::Aborted;
+            rec.pending_effect = false;
+        }
+        effects
+    }
+
+    /// Surface a non-terminal error text on an active trade (duplicate received PID at write time).
+    pub fn block(&mut self, id: &str, error: String, now: Duration) -> Vec<Effect> {
+        let Some(trade) = self.trades.iter_mut().find(|t| t.id == id) else {
+            return Vec::new();
+        };
+        if matches!(
+            trade.phase,
+            Phase::Written | Phase::Saved | Phase::Failed | Phase::Cancelled | Phase::Declined
+        ) {
+            return Vec::new();
+        }
+        if trade.error.as_deref() == Some(error.as_str()) {
+            return Vec::new();
+        }
+        trade.error = Some(error);
+        trade.last_progress = now;
+        let mut effects = Vec::new();
+        trade.page(&mut effects);
         effects
     }
 
@@ -795,15 +1122,24 @@ impl Engine {
         }
         trade.pending.retain(|pending| pending.kind != of);
         trade.last_progress = now;
-        if of == "data" {
-            trade.own_data_acked = true;
+        if of != "data" {
+            return Vec::new();
         }
-        let mut effects = Vec::new();
-        check_confirmed(trade, now, &mut effects);
-        effects
+        if !trade.own_prepared {
+            // The partner prepared and acked our data before we prepared: remember it; preparing
+            // will emit the durable commit right after our prepared record.
+            trade.own_data_acked = true;
+            return Vec::new();
+        }
+        if !trade.own_committed && !trade.commit_pending {
+            trade.commit_pending = true;
+            return vec![Effect::Commit(id.to_string())];
+        }
+        Vec::new()
     }
 
-    /// Resend unacknowledged messages and fail trades that stopped progressing.
+    /// Resend unacknowledged messages, poll `status` while in doubt, and fail trades that stopped
+    /// progressing before preparing.
     pub fn tick(&mut self, now: Duration) -> Vec<Effect> {
         let mut effects = Vec::new();
         for trade in &mut self.trades {
@@ -824,6 +1160,24 @@ impl Engine {
             {
                 trade.clear_pending();
             }
+            if trade.own_prepared
+                && !trade.own_committed
+                && !trade.commit_pending
+                && !trade.abort_pending
+            {
+                let due = trade
+                    .last_status
+                    .is_none_or(|last| now.saturating_sub(last) >= RESEND_EVERY);
+                if due {
+                    trade.last_status = Some(now);
+                    effects.push(status_request_effect(&trade.partner, &trade.id));
+                }
+                let waiting = format!("Waiting for {} to finish the trade", trade.partner);
+                if trade.error.as_deref() != Some(waiting.as_str()) {
+                    trade.error = Some(waiting);
+                    trade.page(&mut effects);
+                }
+            }
             let partner = trade.partner.clone();
             for pending in &mut trade.pending {
                 if now.saturating_sub(pending.last_sent) >= RESEND_EVERY {
@@ -833,6 +1187,18 @@ impl Engine {
                         body: json!({ "trade": pending.body }),
                     });
                 }
+            }
+        }
+        for rec in &mut self.recovered {
+            if rec.note.state != JournalState::Prepared || rec.pending_effect {
+                continue;
+            }
+            let due = rec
+                .last_status
+                .is_none_or(|last| now.saturating_sub(last) >= RESEND_EVERY);
+            if due {
+                rec.last_status = Some(now);
+                effects.push(status_request_effect(&rec.note.partner, &rec.note.id));
             }
         }
         effects
@@ -909,7 +1275,9 @@ mod tests {
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Relay { to, body } => Some((to.clone(), body.clone())),
-                Effect::Page(_) | Effect::Prepare(_) => None,
+                Effect::Page(_) | Effect::Prepare(_) | Effect::Commit(_) | Effect::Abort { .. } => {
+                    None
+                }
             })
             .collect()
     }
@@ -919,7 +1287,10 @@ mod tests {
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Page(view) => Some(view.clone()),
-                Effect::Relay { .. } | Effect::Prepare(_) => None,
+                Effect::Relay { .. }
+                | Effect::Prepare(_)
+                | Effect::Commit(_)
+                | Effect::Abort { .. } => None,
             })
             .collect()
     }
@@ -1075,13 +1446,17 @@ mod tests {
         let effects = partner.prepared("t1", t2);
         let ack_q_data = ack_for(&effects, "data");
 
-        // Both data messages acknowledged: both become confirmed.
+        // Both data messages acknowledged: each journals committed durably, then becomes confirmed.
         let effects = proposer.receive("ana", &ack_q_data, t2);
+        assert_eq!(effects, vec![Effect::Commit("t1".into())]);
+        let effects = proposer.journal_committed("t1", t2);
         let view = pages(&effects)[0].clone();
         assert_eq!(view.phase, Phase::Confirmed);
         assert_eq!(view.give, Some(mon_json(0x1111, 0)));
         assert_eq!(view.get, Some(mon_json(0x2222, 2)));
         let effects = partner.receive("bob", &ack_p_data, t2);
+        assert_eq!(effects, vec![Effect::Commit("t1".into())]);
+        let effects = partner.journal_committed("t1", t2);
         assert_eq!(pages(&effects)[0].phase, Phase::Confirmed);
 
         // The write job has both PIDs and raw bytes.
@@ -1373,8 +1748,271 @@ mod tests {
         let effects = partner.prepared("t1", t);
         let ack_from_partner = ack_for(&effects, "data");
         let effects = proposer.receive("ana", &ack_from_partner, t);
+        assert_eq!(effects, vec![Effect::Commit("t1".into())]);
+        assert!(
+            proposer.pending_writes().is_empty(),
+            "no write until the committed record is durable"
+        );
+        let effects = proposer.journal_committed("t1", t);
         assert_eq!(pages(&effects)[0].phase, Phase::Confirmed);
         assert_eq!(proposer.pending_writes().len(), 1);
+    }
+
+    fn status_request_of(effects: &[Effect]) -> Value {
+        relays(effects)
+            .into_iter()
+            .find_map(|(_, body)| {
+                let trade = &body["trade"];
+                (trade["kind"].as_str() == Some("status") && trade.get("state").is_none())
+                    .then_some(body)
+            })
+            .unwrap_or_else(|| panic!("no status request in {effects:?}"))
+    }
+
+    fn status_answer_of(effects: &[Effect], state: &str) -> Value {
+        relays(effects)
+            .into_iter()
+            .find_map(|(_, body)| {
+                let trade = &body["trade"];
+                (trade["kind"].as_str() == Some("status")
+                    && trade["state"].as_str() == Some(state))
+                .then_some(body)
+            })
+            .unwrap_or_else(|| panic!("no status answer {state} in {effects:?}"))
+    }
+
+    fn abort_of(effects: &[Effect]) -> Option<WriteJob> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Abort { job, .. } => job.as_ref().map(|job| (**job).clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_prepared_uncommitted_entry_waits_in_doubt_and_unknown_aborts_both_sides() {
+        let (mut proposer, mut partner, data_p, data_q) = to_data_exchange();
+        let t = Duration::from_secs(1);
+        let effects = proposer.receive("ana", &data_q, t);
+        let job = prepare_of(&effects).expect("prepared job");
+        let effects = proposer.prepared("t1", t);
+        let waiting = pages(&effects).into_iter().next().expect("waiting page event");
+        assert_eq!(
+            waiting.error.as_deref(),
+            Some("Waiting for ana to finish the trade")
+        );
+        assert!(
+            proposer.pending_writes().is_empty(),
+            "no RAM write while in doubt"
+        );
+
+        // A restarts with only its durable prepared journal; it sends status{id} to the partner.
+        let mut a_restarted = Engine::new(None);
+        a_restarted.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "ana".into(),
+            state: JournalState::Prepared,
+            received_hex: super::super::hex_encode(&job.received_bytes),
+        }));
+        let effects = a_restarted.tick(Duration::from_millis(0));
+        let request = status_request_of(&effects);
+        assert_eq!(request["trade"]["id"], "t1");
+
+        // B received A's data but never prepared: it aborts locally (with its job so it can be
+        // journaled aborted) and answers unknown.
+        let effects = partner.receive("bob", &data_p, t);
+        assert!(prepare_of(&effects).is_some());
+        let status_request = json!({ "trade": { "kind": "status", "id": "t1" } });
+        let effects = partner.receive("bob", &status_request, t);
+        let abort_job = abort_of(&effects).expect("partner aborts with a journalable job");
+        assert_eq!(abort_job.id, "t1");
+        let unknown = status_answer_of(&effects, "unknown");
+        assert_eq!(unknown["trade"]["id"], "t1");
+        assert_eq!(
+            partner.view("t1").expect("trade").phase,
+            Phase::Failed,
+            "the non-prepared partner is aborted too"
+        );
+
+        // A receives unknown: it must journal aborted and never write.
+        let effects = a_restarted.receive("ana", &unknown, Duration::from_secs(2));
+        assert!(
+            effects.iter().any(|effect| matches!(effect, Effect::Abort { id, .. } if id == "t1")),
+            "unknown aborts the prepared entry"
+        );
+        assert!(pages(&effects).is_empty());
+        assert!(
+            a_restarted.tick(Duration::from_secs(4)).iter().all(|effect| {
+                !matches!(effect, Effect::Relay { body, .. }
+                    if body["trade"]["kind"] == "status")
+            }),
+            "an aborted entry stops polling"
+        );
+    }
+
+    #[test]
+    fn both_prepared_with_lost_final_ack_commit_from_status_and_writes() {
+        let (_proposer, _partner, _data_p, _data_q) = to_data_exchange();
+        let received_hex = super::super::hex_encode(&slot_bytes(0x2222, 25));
+        let mut a_restarted = Engine::new(None);
+        a_restarted.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "ana".into(),
+            state: JournalState::Prepared,
+            received_hex: received_hex.clone(),
+        }));
+        let mut b_restarted = Engine::new(None);
+        b_restarted.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "bob".into(),
+            state: JournalState::Committed,
+            received_hex: super::super::hex_encode(&slot_bytes(0x1111, 25)),
+        }));
+
+        let effects = a_restarted.tick(Duration::from_millis(0));
+        let request = status_request_of(&effects);
+        let effects = b_restarted.receive("bob", &request, Duration::from_millis(0));
+        let committed = status_answer_of(&effects, "committed");
+        let effects = a_restarted.receive("ana", &committed, Duration::from_secs(2));
+        assert!(
+            effects.contains(&Effect::Commit("t1".into())),
+            "a committed status answer emits the durable commit: {effects:?}"
+        );
+        assert!(pages(&effects).is_empty());
+        // Once journaled committed, enforcement can write the received slot (no partner message).
+        let job = WriteJob {
+            id: "t1".into(),
+            partner: "ana".into(),
+            slot: 0,
+            given_pid: 0x1111,
+            given_bytes: slot_bytes(0x1111, 25),
+            received_pid: 0x2222,
+            received_bytes: slot_bytes(0x2222, 25),
+            received_slot: 2,
+            role: Role::Proposer,
+        };
+        let save = SaveIdentity {
+            path: "/games/copy.sav".into(),
+            tid: 7,
+            sid: 9,
+            name: "Kaehre".into(),
+        };
+        let mut entry = Entry::prepared(&job, save);
+        let layout = crate::emu::ram::layout_for_game_code(b"IMWE");
+        let ptr = crate::emu::ram::DS_RAM_START + 0x100;
+        let mut memory =
+            vec![0u8; (0x100 + layout.slots_offset as usize) + 220 * 6];
+        memory[0x24..0x28].copy_from_slice(&ptr.to_le_bytes());
+        let count_at = 0x100 + layout.count_offset as usize;
+        memory[count_at..count_at + 4].copy_from_slice(&1u32.to_le_bytes());
+        let slot_at = 0x100 + layout.slots_offset as usize;
+        memory[slot_at..slot_at + 220].copy_from_slice(&slot_bytes(0x1111, 25));
+        assert!(
+            crate::trade::executor::reconcile_plan(&memory, layout, &entry, None)
+                .expect("no error")
+                .is_none(),
+            "prepared in doubt never writes"
+        );
+        entry.phase = crate::trade::journal::JournalPhase::Committed;
+        let plan = crate::trade::executor::reconcile_plan(&memory, layout, &entry, None)
+            .expect("no error")
+            .expect("a committed entry writes");
+        assert_eq!(plan.bytes, slot_bytes(0x2222, 25));
+        // A prepared-status answer works too: both prepared commits the requester.
+        let mut a2 = Engine::new(None);
+        a2.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "ana".into(),
+            state: JournalState::Prepared,
+            received_hex: super::super::hex_encode(&slot_bytes(0x2222, 25)),
+        }));
+        let request = status_request_of(&a2.tick(Duration::from_millis(0)));
+        let effects = a2.receive(
+            "ana",
+            &json!({ "trade": { "kind": "status", "id": "t1", "state": "prepared" } }),
+            Duration::from_secs(1),
+        );
+        assert!(effects.contains(&Effect::Commit("t1".into())));
+        let _ = request;
+    }
+
+    #[test]
+    fn blocking_a_duplicate_surfaces_the_error_without_ending_the_trade() {
+        let mut engine = Engine::new(None);
+        let now = Duration::from_millis(0);
+        engine
+            .offer("t1".into(), "ana".into(), mon(0x1111, 0), now)
+            .expect("offer");
+        let effects = engine.block(
+            "t1",
+            crate::trade::executor::DUPLICATE_ERROR.to_string(),
+            now,
+        );
+        let view = pages(&effects)[0].clone();
+        assert_eq!(view.phase, Phase::Offered);
+        assert_eq!(
+            view.error.as_deref(),
+            Some(crate::trade::executor::DUPLICATE_ERROR)
+        );
+        assert_ne!(phase_of(&engine, "t1"), Phase::Failed);
+    }
+
+    #[test]
+    fn a_replayed_data_for_a_committed_journal_id_is_answered_with_ack_only() {
+        let received = slot_bytes(0x2222, 25);
+        let mut engine = Engine::new(None);
+        engine.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "ana".into(),
+            state: JournalState::Committed,
+            received_hex: super::super::hex_encode(&received),
+        }));
+        let data = json!({ "trade": {
+            "kind": "data",
+            "id": "t1",
+            "bytes": super::super::hex_encode(&received),
+        } });
+        let effects = engine.receive("ana", &data, Duration::from_secs(1));
+        assert_eq!(effects.len(), 1, "ack only: {effects:?}");
+        match &effects[0] {
+            Effect::Relay { to, body } => {
+                assert_eq!(to, "ana");
+                assert_eq!(
+                    *body,
+                    json!({ "trade": { "kind": "ack", "id": "t1", "of": "data" } })
+                );
+            }
+            other => panic!("expected the ack relay, got {other:?}"),
+        }
+        // A status request is answered from the journal, and only by the partner.
+        let request = json!({ "trade": { "kind": "status", "id": "t1" } });
+        assert!(engine.receive("mallory", &request, Duration::from_secs(1)).is_empty());
+        let effects = engine.receive("ana", &request, Duration::from_secs(1));
+        assert_eq!(status_answer_of(&effects, "committed")["trade"]["id"], "t1");
+
+        // A replayed ack for a committed id changes nothing.
+        let ack = json!({ "trade": { "kind": "ack", "id": "t1", "of": "data" } });
+        assert!(engine.receive("ana", &ack, Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn a_recovered_prepared_journal_id_answers_status_data_and_ack() {
+        let received = slot_bytes(0x2222, 25);
+        let mut engine = Engine::new(None);
+        engine.seed_journal(std::iter::once(JournalNote {
+            id: "t1".into(),
+            partner: "ana".into(),
+            state: JournalState::Prepared,
+            received_hex: super::super::hex_encode(&received),
+        }));
+        let request = json!({ "trade": { "kind": "status", "id": "t1" } });
+        let effects = engine.receive("ana", &request, Duration::from_millis(0));
+        assert_eq!(status_answer_of(&effects, "prepared")["trade"]["id"], "t1");
+        let data = json!({ "trade": { "kind": "data", "id": "t1", "bytes": super::super::hex_encode(&received) } });
+        let effects = engine.receive("ana", &data, Duration::from_millis(0));
+        assert_eq!(ack_for(&effects, "data")["trade"]["id"], "t1");
+        let ack = json!({ "trade": { "kind": "ack", "id": "t1", "of": "data" } });
+        let effects = engine.receive("ana", &ack, Duration::from_millis(0));
+        assert!(effects.contains(&Effect::Commit("t1".into())));
     }
 
     #[test]

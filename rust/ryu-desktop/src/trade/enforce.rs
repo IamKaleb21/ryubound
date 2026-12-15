@@ -462,8 +462,12 @@ mod tests {
         for &(bx, slot, pid) in boxes {
             write_record(&mut save, 0x400 + bx * 0x1000 + slot * 136, 136, pid);
         }
-        let region = save[0x18E00..0x19330].to_vec();
-        save[0xC5000 + 0x18E00..0xC5000 + 0x19330].copy_from_slice(&region);
+        let regions = (
+            save[0x18E00..0x19330].to_vec(),
+            save[0x400..0x18400].to_vec(),
+        );
+        save[0xC5000 + 0x18E00..0xC5000 + 0x19330].copy_from_slice(&regions.0);
+        save[0xC5000 + 0x400..0xC5000 + 0x18400].copy_from_slice(&regions.1);
         save
     }
 
@@ -509,6 +513,16 @@ mod tests {
     fn save_check_waits_when_the_party_mirror_disagrees() {
         let mut save = save_with(&[0x9999], &[]);
         save[0xC5000 + 0x18E08] ^= 0x01;
+        assert_eq!(
+            executor::save_eligible(&save, &entry(0x1111, 0x9999)),
+            crate::trade::executor::SaveVerdict::NotSettled
+        );
+    }
+
+    #[test]
+    fn save_check_waits_when_the_box_mirror_disagrees() {
+        let mut save = save_with(&[0x2222], &[(3, 7, 0x9999)]);
+        save[0xC5000 + 0x400 + 3 * 0x1000 + 7 * 136] ^= 0x01;
         assert_eq!(
             executor::save_eligible(&save, &entry(0x1111, 0x9999)),
             crate::trade::executor::SaveVerdict::NotSettled

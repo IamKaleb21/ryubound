@@ -1,6 +1,6 @@
 //! The trade journal: an append-only JSONL record bound to one save, fsynced after every append.
-//! A trade is durably `prepared` before its data is acknowledged and before any RAM write; a torn
-//! final line is dropped before new lines are appended.
+//! A trade is durably `prepared` before its data is acknowledged and `committed` before any RAM
+//! write; entries are parsed line by line from bytes so a torn UTF-8 tail never hides earlier lines.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,14 +14,17 @@ fn default_role() -> String {
     "proposer".to_string()
 }
 
-/// The journal's own phases: `pending` (legacy, before the RAM write), `prepared` (durably recorded
-/// before the data ack and before any RAM write), `written` (RAM verified), `saved` (the battery
-/// save persisted it and settled).
+/// The journal's own phases: `pending` (legacy), `prepared` (I durably hold the partner's data),
+/// `committed` (the partner acked my data, so it is prepared too; the only phase a RAM write or
+/// enforcement may act on), `aborted` (the partner was not prepared), `written` (RAM verified),
+/// `saved` (the battery save persisted it and settled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JournalPhase {
     Pending,
     Prepared,
+    Committed,
+    Aborted,
     Written,
     Saved,
 }
@@ -87,6 +90,24 @@ impl Entry {
         }
     }
 
+    /// An aborted line for a trade that never reached `prepared` on this side (the partner checked
+    /// it and it was not prepared on both sides).
+    pub fn aborted(job: &WriteJob, save: SaveIdentity) -> Entry {
+        Entry {
+            id: job.id.clone(),
+            partner: job.partner.clone(),
+            slot: job.slot,
+            given_pid: job.given_pid,
+            given_bytes: super::hex_encode(&job.given_bytes),
+            received_pid: job.received_pid,
+            received_bytes: super::hex_encode(&job.received_bytes),
+            phase: JournalPhase::Aborted,
+            received_slot: job.received_slot,
+            role: job.role.as_str().to_string(),
+            save,
+        }
+    }
+
     fn same_trade(&self, other: &Entry) -> bool {
         self.id == other.id
             && self.partner == other.partner
@@ -116,7 +137,8 @@ impl Journal {
         &self.path
     }
 
-    /// Drop a partial final line (no trailing newline) so the next append is a valid line.
+    /// Repair a non-newline-terminated tail: a valid final entry gets its newline back; a torn
+    /// (invalid UTF-8 or unparseable) final line is dropped. Runs before every append.
     fn repair_torn_tail(&self) -> Result<(), String> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -126,11 +148,23 @@ impl Journal {
         if bytes.is_empty() || bytes.last() == Some(&b'\n') {
             return Ok(());
         }
-        let keep = bytes
+        let tail_start = bytes
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |at| at + 1);
-        crate::emu::sram::write_atomic(&self.path, &bytes[..keep])
+        let tail = &bytes[tail_start..];
+        let valid = std::str::from_utf8(tail)
+            .ok()
+            .map(str::trim)
+            .is_some_and(|text| !text.is_empty() && serde_json::from_str::<Entry>(text).is_ok());
+        let fixed = if valid {
+            let mut fixed = bytes;
+            fixed.push(b'\n');
+            fixed
+        } else {
+            bytes[..tail_start].to_vec()
+        };
+        crate::emu::sram::write_atomic(&self.path, &fixed)
             .map_err(|err| format!("cannot repair {}: {err}", self.path.display()))
     }
 
@@ -154,20 +188,52 @@ impl Journal {
             .map_err(|err| format!("cannot write {}: {err}", self.path.display()))
     }
 
-    /// The latest line for each id, in first-seen order.
+    /// The latest line for each id, in first-seen order. Reads bytes line by line: a torn
+    /// non-newline-terminated final line that is invalid UTF-8 or unparseable is dropped; any other
+    /// bad line is reported and skipped without blocking the rest.
     pub fn entries(&self) -> Result<Vec<Entry>, String> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(format!("cannot read {}: {err}", self.path.display())),
         };
         let mut entries: Vec<Entry> = Vec::new();
-        for (line_no, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
+        let mut start = 0usize;
+        let mut line_no = 0usize;
+        while start < bytes.len() {
+            let newline = bytes[start..].iter().position(|byte| *byte == b'\n');
+            let (end, terminated) = match newline {
+                Some(pos) => (start + pos, true),
+                None => (bytes.len(), false),
+            };
+            let segment = &bytes[start..end];
+            let is_final_unterminated = !terminated;
+            start = if terminated { end + 1 } else { bytes.len() };
+            line_no += 1;
+            if segment.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Entry>(line) {
+            let Ok(text) = std::str::from_utf8(segment) else {
+                if is_final_unterminated {
+                    eprintln!(
+                        "trade journal {}:{}: dropped a torn final line (invalid UTF-8)",
+                        self.path.display(),
+                        line_no
+                    );
+                } else {
+                    eprintln!(
+                        "trade journal {}:{}: ignored a malformed line (invalid UTF-8)",
+                        self.path.display(),
+                        line_no
+                    );
+                }
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Entry>(text) {
                 Ok(entry) => {
                     if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
                         *existing = entry;
@@ -175,11 +241,21 @@ impl Journal {
                         entries.push(entry);
                     }
                 }
-                Err(err) => eprintln!(
-                    "trade journal {}:{}: ignored a malformed line ({err})",
-                    self.path.display(),
-                    line_no + 1
-                ),
+                Err(err) => {
+                    if is_final_unterminated {
+                        eprintln!(
+                            "trade journal {}:{}: dropped a torn final line ({err})",
+                            self.path.display(),
+                            line_no
+                        );
+                    } else {
+                        eprintln!(
+                            "trade journal {}:{}: ignored a malformed line ({err})",
+                            self.path.display(),
+                            line_no
+                        );
+                    }
+                }
             }
         }
         Ok(entries)
@@ -344,6 +420,43 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
         assert_eq!(journal.entries().expect("entries").len(), 2);
+    }
+
+    #[test]
+    fn a_torn_utf8_tail_still_recovers_earlier_entries_and_is_repaired() {
+        let dir = TempDir::new("journal-torn-utf8");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let first = serde_json::to_string(&Entry::pending(&job("t1"))).expect("json");
+        let mut bytes = format!("{first}\n").into_bytes();
+        // A cut inside a multi-byte UTF-8 character, with no trailing newline.
+        bytes.extend_from_slice(&[b'{', b'"', 0xC3]);
+        std::fs::write(journal.path(), &bytes).expect("torn utf8");
+        let entries = journal.entries().expect("earlier entries survive a torn UTF-8 tail");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "t1");
+
+        journal.append(&Entry::pending(&job("t2"))).expect("append");
+        let text = std::fs::read_to_string(journal.path()).expect("read");
+        let ids: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<Entry>(line).expect("valid line").id)
+            .collect();
+        assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
+    }
+
+    #[test]
+    fn a_malformed_middle_line_is_reported_and_skipped_without_blocking_the_rest() {
+        let dir = TempDir::new("journal-middle");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let first = serde_json::to_string(&Entry::pending(&job("t1"))).expect("json");
+        let last = serde_json::to_string(&Entry::pending(&job("t2"))).expect("json");
+        let mut bytes = format!("{first}\n").into_bytes();
+        bytes.extend_from_slice(&[b'n', b'o', b't', b' ', 0xC3, b'\n']);
+        bytes.extend_from_slice(format!("{last}\n").as_bytes());
+        std::fs::write(journal.path(), bytes).expect("middle");
+        let entries = journal.entries().expect("rest recovers");
+        let ids: Vec<String> = entries.into_iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
     }
 
     #[test]

@@ -43,7 +43,14 @@ pub enum Plan {
     Wait(String),
     /// This trade cannot be written safely; fail it with this error.
     Refuse(String),
+    /// The write is paused until the player resolves a duplicate (the received PID is already in
+    /// the party); keep the trade committed and retry later.
+    Blocked(String),
 }
+
+/// The page's error text while a would-be received Pokémon is already in the party.
+pub const DUPLICATE_ERROR: &str =
+    "A Pokémon you would receive is already in your party; resolve the duplicate to finish the trade.";
 
 /// The PID at the front of a raw party slot.
 pub fn pid_of(slot: &[u8]) -> Option<u32> {
@@ -193,6 +200,10 @@ pub fn plan_write(
     let Ok(dump) = ram::read_party(&view, layout) else {
         return Plan::Wait("the party is not readable".to_string());
     };
+    let active = usize::try_from(dump.count).unwrap_or(0).min(ram::PARTY_SLOT_COUNT);
+    if (0..active).any(|i| pid_of(&dump.slots[i]) == Some(job.received_pid)) {
+        return Plan::Blocked(DUPLICATE_ERROR.to_string());
+    }
     let slot = usize::from(job.slot);
     if slot >= ram::PARTY_SLOT_COUNT || u32::try_from(slot).is_ok_and(|s| s >= dump.count) {
         return Plan::Refuse(format!(
@@ -221,8 +232,8 @@ pub fn plan_write(
     })
 }
 
-/// Write the bytes of a trade whose `prepared` record is durably in the journal, read them back,
-/// then mark the journal written. A trade with no durable prepared record is refused before RAM is
+/// Write the bytes of a trade whose `committed` record is durably in the journal, read them back,
+/// then mark the journal written. A trade with no durable committed record is refused before RAM is
 /// touched.
 pub fn execute<R: RamAccess>(
     journal: &Journal,
@@ -233,9 +244,9 @@ pub fn execute<R: RamAccess>(
     let latest = journal
         .latest(&entry.id)?
         .ok_or_else(|| format!("no prepared journal record for {}", entry.id))?;
-    if latest.phase != JournalPhase::Prepared {
+    if latest.phase != JournalPhase::Committed {
         return Err(format!(
-            "the journal record for {} is not prepared",
+            "the journal record for {} is not committed",
             entry.id
         ));
     }
@@ -282,9 +293,9 @@ pub enum SaveVerdict {
 }
 
 /// Check the battery save bytes the `Saver` just wrote: require the canonical body and its mirror
-/// at +0xC5000 to agree on the party region, then look for the received PID and the given PID in
-/// the canonical party and boxes (empty records with all-zero PID and checksum skipped). This is
-/// the single Part B replacement point for verifying `saved` against the flushed `.sav`.
+/// at +0xC5000 to agree on the party region and the boxes region, then look for the received PID
+/// and the given PID in the canonical party and boxes (empty records with all-zero PID and checksum
+/// skipped).
 pub fn save_eligible(save: &[u8], entry: &Entry) -> SaveVerdict {
     const PARTY_REGION_START: usize = 0x18E00;
     const PARTY_REGION_END: usize = 0x19330;
@@ -297,13 +308,22 @@ pub fn save_eligible(save: &[u8], entry: &Entry) -> SaveVerdict {
     const BOX_SLOTS: usize = 30;
     const BOX_SLOT_LEN: usize = 136;
 
+    const BOXES_REGION_START: usize = 0x400;
+    const BOXES_REGION_END: usize = 0x400 + BOX_COUNT * BOX_STRIDE;
     let Some(canonical) = save.get(PARTY_REGION_START..PARTY_REGION_END) else {
         return SaveVerdict::NotSettled;
     };
     let Some(mirrored) = save.get(MIRROR + PARTY_REGION_START..MIRROR + PARTY_REGION_END) else {
         return SaveVerdict::NotSettled;
     };
-    if canonical != mirrored {
+    let Some(canonical_boxes) = save.get(BOXES_REGION_START..BOXES_REGION_END) else {
+        return SaveVerdict::NotSettled;
+    };
+    let Some(mirrored_boxes) = save.get(MIRROR + BOXES_REGION_START..MIRROR + BOXES_REGION_END)
+    else {
+        return SaveVerdict::NotSettled;
+    };
+    if canonical != mirrored || canonical_boxes != mirrored_boxes {
         return SaveVerdict::NotSettled;
     }
     let count = u32::from_le_bytes([
@@ -366,7 +386,10 @@ pub fn reconcile_plan(
     entry: &Entry,
     tables: Option<&Value>,
 ) -> Result<Option<WritePlan>, String> {
-    if entry.phase == JournalPhase::Saved {
+    if !matches!(
+        entry.phase,
+        JournalPhase::Committed | JournalPhase::Written
+    ) {
         return Ok(None);
     }
     let bytes = super::slot_from_hex(&entry.received_bytes)?;
@@ -529,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_ready_plan_writes_only_the_primary_slot_of_the_offered_pokemon() {
-        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let ram_bytes = safe_ram(&[0x1111, 0x3333]);
         let job = job(0x1111, 0x2222, 0);
         let Plan::Ready(plan) = plan_write(
             &ram_bytes,
@@ -553,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_changed_own_slot_refuses_the_write() {
-        let ram_bytes = safe_ram(&[0x3333, 0x2222]);
+        let ram_bytes = safe_ram(&[0x3333, 0x4444]);
         let write_job = job(0x1111, 0x2222, 0);
         assert!(matches!(
             plan_write(
@@ -583,6 +606,26 @@ mod tests {
             ),
             Plan::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn a_received_pid_already_in_the_party_blocks_the_write() {
+        // The clone was withdrawn from its box into the party before the write.
+        let ram_bytes = safe_ram(&[0x1111, 0x2222]);
+        let job = job(0x1111, 0x2222, 0);
+        let plan = plan_write(
+            &ram_bytes,
+            layout(),
+            GAME_CODE,
+            Some(&battle_flag()),
+            Some(&zones()),
+            &job,
+            None,
+        );
+        match plan {
+            Plan::Blocked(error) => assert!(error.contains("duplicate"), "{error}"),
+            other => panic!("expected Blocked, got {other:?}"),
+        }
     }
 
     #[test]
@@ -671,16 +714,27 @@ mod tests {
         };
         let entry = Entry::prepared(&job, save);
 
-        // Without a durable prepared record the write is refused.
+        // Without a durable committed record the write is refused.
         let mut refused = FakeRam {
             ram: ram_bytes.clone(),
             journal: journal.clone(),
             phase_at_write: None,
         };
         assert!(execute(&journal, &entry, &plan, &mut refused).is_err());
-        assert_eq!(refused.phase_at_write, None, "no RAM write without prepared");
+        assert_eq!(refused.phase_at_write, None, "no RAM write without committed");
 
         journal.append(&entry).expect("prepared");
+        let mut prepared_only = FakeRam {
+            ram: ram_bytes.clone(),
+            journal: journal.clone(),
+            phase_at_write: None,
+        };
+        assert!(
+            execute(&journal, &entry, &plan, &mut prepared_only).is_err(),
+            "a prepared but uncommitted entry is not written"
+        );
+        assert_eq!(prepared_only.phase_at_write, None);
+        journal.mark("t1", JournalPhase::Committed).expect("committed");
         let mut fake = FakeRam {
             ram: ram_bytes,
             journal: journal.clone(),
@@ -690,8 +744,8 @@ mod tests {
 
         assert_eq!(
             fake.phase_at_write,
-            Some(JournalPhase::Prepared),
-            "the prepared line existed before the RAM write"
+            Some(JournalPhase::Committed),
+            "the committed line existed before the RAM write"
         );
         assert_eq!(
             &fake.ram[off(plan.addr)..off(plan.addr) + 220],
@@ -752,9 +806,16 @@ mod tests {
         assert_eq!(plan.addr, PTR + layout().slots_offset);
         assert_eq!(plan.bytes, slot_bytes(0x9999, 25));
 
-        // Also a pending entry (journal written before the RAM write) is re-applied.
-        let pending = entry_with(0x1111, 0x9999, JournalPhase::Pending);
-        assert!(reconcile_plan(&ram_bytes, layout(), &pending, None).unwrap().is_some());
+        // A committed entry is re-applied too; prepared/pending ones are not (no write in doubt).
+        let committed = entry_with(0x1111, 0x9999, JournalPhase::Committed);
+        assert!(reconcile_plan(&ram_bytes, layout(), &committed, None).unwrap().is_some());
+        for phase in [JournalPhase::Prepared, JournalPhase::Pending, JournalPhase::Aborted] {
+            let other = entry_with(0x1111, 0x9999, phase);
+            assert!(
+                reconcile_plan(&ram_bytes, layout(), &other, None).unwrap().is_none(),
+                "{phase:?} must not be enforced"
+            );
+        }
     }
 
     #[test]

@@ -19,7 +19,9 @@ use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
 use crate::trade::executor::{self, Plan, RamAccess, SaveVerdict, ZoneTable};
 use crate::trade::identity::{self, SaveIdentity, entries_for_save};
 use crate::trade::journal::{Entry, Journal, JournalPhase};
-use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView, WriteJob};
+use crate::trade::protocol::{
+    self, Action, Effect, Engine, JournalNote, JournalState, Mon, TradeView, WriteJob,
+};
 use crate::trade::recovery;
 
 /// Access to real DS main RAM through the core's memory map / system RAM.
@@ -51,6 +53,7 @@ pub struct TradeRuntime {
     save_path: Option<PathBuf>,
     identity: Option<SaveIdentity>,
     recovery_done: bool,
+    duplicate_notified: std::collections::HashSet<String>,
     stable: StableGate,
     enforcer: Enforcer,
     save_gate: SaveGate,
@@ -82,7 +85,22 @@ impl TradeRuntime {
         }
         let mut engine = Engine::new(tables.clone());
         if let Ok(entries) = journal.entries() {
-            engine.note_journaled(entries.into_iter().map(|entry| entry.id));
+            let notes = entries.into_iter().map(|entry| {
+                let state = match entry.phase {
+                    JournalPhase::Prepared => JournalState::Prepared,
+                    JournalPhase::Committed | JournalPhase::Written | JournalPhase::Saved => {
+                        JournalState::Committed
+                    }
+                    JournalPhase::Aborted | JournalPhase::Pending => JournalState::Aborted,
+                };
+                JournalNote {
+                    id: entry.id,
+                    partner: entry.partner,
+                    state,
+                    received_hex: entry.received_bytes,
+                }
+            });
+            engine.seed_journal(notes);
         }
         eprintln!("trade: journal at {}", journal.path().display());
         TradeRuntime {
@@ -98,6 +116,7 @@ impl TradeRuntime {
             save_path,
             identity: None,
             recovery_done: false,
+            duplicate_notified: std::collections::HashSet::new(),
             stable: StableGate::new(),
             enforcer: Enforcer::new(),
             save_gate: SaveGate::new(),
@@ -149,7 +168,7 @@ impl TradeRuntime {
         );
         if stable {
             if self.enforcer.due(frame) {
-                refresh |= self.enforce(emu, feed);
+                refresh |= self.enforce(emu, feed, hub);
             }
             refresh |= self.execute_confirmed(emu, feed, hub, now);
             self.publish_recovery(emu, hub);
@@ -197,10 +216,12 @@ impl TradeRuntime {
         };
         let save_bytes = self.read_save_file();
         let mut eligible = Vec::new();
-        for entry in entries
-            .into_iter()
-            .filter(|entry| entry.phase != JournalPhase::Saved)
-        {
+        for entry in entries.into_iter().filter(|entry| {
+            matches!(
+                entry.phase,
+                JournalPhase::Committed | JournalPhase::Written
+            )
+        }) {
             let Some(bytes) = save_bytes.as_ref() else {
                 break;
             };
@@ -235,7 +256,10 @@ impl TradeRuntime {
         for id in ids {
             let Some(entry) = entries.iter().find(|entry| {
                 entry.id == id
-                    && entry.phase != JournalPhase::Saved
+                    && matches!(
+                        entry.phase,
+                        JournalPhase::Committed | JournalPhase::Written
+                    )
                     && identity
                         .as_ref()
                         .is_none_or(|identity| identity.matches(&entry.save))
@@ -395,8 +419,8 @@ impl TradeRuntime {
         Ok(())
     }
 
-    /// Run effects, handing a durable `prepared` journal write before the engine sends its data
-    /// ack.
+    /// Run effects, handing durable journal writes (prepared, committed, aborted) in order before
+    /// the engine continues.
     fn apply_effects(&mut self, emu: &Emulator, hub: &Hub, effects: Vec<Effect>, now: Duration) {
         let mut queue: VecDeque<Effect> = effects.into_iter().collect();
         while let Some(effect) = queue.pop_front() {
@@ -417,6 +441,48 @@ impl TradeRuntime {
                         queue.extend(next);
                     }
                 },
+                Effect::Commit(id) => match self.journal.mark(&id, JournalPhase::Committed) {
+                    Ok(()) => {
+                        let active = self.engine.has_trade(&id);
+                        let next = self.engine.journal_committed(&id, now);
+                        queue.extend(next);
+                        if !active {
+                            self.publish_recovered_entry(emu, hub, &id);
+                        }
+                    }
+                    Err(err) => eprintln!("trade: cannot journal committed for {id}: {err}"),
+                },
+                Effect::Abort { id, job } => {
+                    let result = if self
+                        .journal
+                        .latest(&id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        self.journal.mark(&id, JournalPhase::Aborted)
+                    } else if let Some(job) = job {
+                        match self.current_identity(emu) {
+                            Some(identity) => {
+                                self.journal.append(&Entry::aborted(&job, identity))
+                            }
+                            None => Err("the save identity is not readable".to_string()),
+                        }
+                    } else {
+                        Err("no journal entry to abort".to_string())
+                    };
+                    match result {
+                        Ok(()) => {
+                            let active = self.engine.has_trade(&id);
+                            let next = self.engine.journal_aborted(&id, now);
+                            queue.extend(next);
+                            if !active {
+                                self.publish_aborted_entry(emu, hub, &id);
+                            }
+                        }
+                        Err(err) => eprintln!("trade: cannot journal aborted for {id}: {err}"),
+                    }
+                }
                 Effect::Page(view) => {
                     hub.publish_text(
                         json!({ "type": "trade", "trade": view.json() }).to_string(),
@@ -429,6 +495,40 @@ impl TradeRuntime {
                 }
             }
         }
+    }
+
+    fn publish_recovered_entry(&mut self, emu: &Emulator, hub: &Hub, id: &str) {
+        let Some(identity) = self.current_identity(emu) else {
+            return;
+        };
+        let Ok(Some(entry)) = self.journal.latest(id) else {
+            return;
+        };
+        let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
+            return;
+        };
+        if let Some(trade) = recovery::recovery_trades(
+            std::slice::from_ref(&entry),
+            &identity,
+            &pids,
+            self.tables.as_ref(),
+        )
+        .into_iter()
+        .next()
+        {
+            hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
+        }
+    }
+
+    fn publish_aborted_entry(&mut self, emu: &Emulator, hub: &Hub, id: &str) {
+        let Ok(Some(entry)) = self.journal.latest(id) else {
+            return;
+        };
+        let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
+            return;
+        };
+        let trade = recovery::aborted_trade(&entry, &pids, self.tables.as_ref());
+        hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
     }
 
     /// Publish Binder reminders from the journal once the session is in a stable overworld.
@@ -490,6 +590,10 @@ impl TradeRuntime {
             };
             match plan {
                 Plan::Wait(_) => {}
+                Plan::Blocked(err) => {
+                    let effects = self.engine.block(&job.id, err, now);
+                    self.apply_effects(emu, hub, effects, now);
+                }
                 Plan::Refuse(err) => {
                     let effects = self.engine.fail(&job.id, err, now);
                     self.apply_effects(emu, hub, effects, now);
@@ -509,7 +613,7 @@ impl TradeRuntime {
                         Ok(None) => {
                             let effects = self.engine.fail(
                                 &job.id,
-                                "the trade is not durably prepared in the journal".to_string(),
+                                "the trade is not durably committed in the journal".to_string(),
                                 now,
                             );
                             self.apply_effects(emu, hub, effects, now);
@@ -525,7 +629,7 @@ impl TradeRuntime {
                             continue;
                         }
                     };
-                    if entry.phase != JournalPhase::Prepared
+                    if entry.phase != JournalPhase::Committed
                         || !save_identity.matches(&entry.save)
                         || entry.partner != job.partner
                         || entry.slot != job.slot
@@ -539,7 +643,7 @@ impl TradeRuntime {
                     {
                         let effects = self.engine.fail(
                             &job.id,
-                            "the prepared journal record does not match this trade".to_string(),
+                            "the committed journal record does not match this trade".to_string(),
                             now,
                         );
                         self.apply_effects(emu, hub, effects, now);
@@ -578,7 +682,7 @@ impl TradeRuntime {
         refresh
     }
 
-    fn enforce(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>) -> bool {
+    fn enforce(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>, hub: &Hub) -> bool {
         let Some(identity) = self.current_identity(emu) else {
             return false;
         };
@@ -590,11 +694,27 @@ impl TradeRuntime {
             }
         };
         let mut refresh = false;
-        for entry in entries_for_save(&entries, &identity)
+        let candidates: Vec<Entry> = entries_for_save(&entries, &identity)
             .into_iter()
-            .filter(|entry| entry.phase != JournalPhase::Saved)
+            .filter(|entry| {
+                matches!(
+                    entry.phase,
+                    JournalPhase::Committed | JournalPhase::Written
+                )
+            })
             .filter(|entry| !self.engine.awaiting_protocol_write(&entry.id))
-        {
+            .collect();
+        for entry in candidates {
+            if entry.phase == JournalPhase::Committed {
+                let pids = executor::party_pids(ram_view(emu).data, self.layout).unwrap_or_default();
+                if pids.contains(&entry.received_pid) {
+                    if self.duplicate_notified.insert(entry.id.clone()) {
+                        self.publish_recovered_entry(emu, hub, &entry.id);
+                    }
+                    continue;
+                }
+                self.duplicate_notified.remove(&entry.id);
+            }
             let plan =
                 executor::reconcile_plan(ram_view(emu).data, self.layout, &entry, self.tables.as_ref());
             match plan {

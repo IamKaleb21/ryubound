@@ -300,7 +300,8 @@ entry of `me.party` plus `slot` (0-5).
 App-to-app messages travel over the relay's addressed `to`/`from` messages in the body
 `{"trade":{"kind":...}}`: `offer{give,pid}`, `answer{give,pid}` or `answer{decline:true}`,
 `confirm`, `data{bytes}` (the 220-byte raw encrypted slot as 440 hex digits), `done`, `cancel`,
-`ack{of}` (`of` is the kind being acknowledged). Every message is resent every 2 s until the next
+`ack{of}` (`of` is the kind being acknowledged), and `status{id}` with the answer
+`status{id,state:"prepared"|"committed"|"aborted"|"unknown"}`. Every message is resent every 2 s until the next
 step or an ack; duplicates are ignored by `(id, kind)`; a trade with no progress for 30 s fails.
 `confirmed` means both raw slots crossed and were acknowledged; `done` is sent after the RAM write.
 Received bytes must decrypt with a valid checksum (through `ryu-core`'s `party5` reader) and carry
@@ -315,8 +316,10 @@ PID), enforces its own safe-state gate, reservation and cancel rules, and refuse
 that is already in its party.
 
 Before any RAM write the trade is durably recorded in `$XDG_DATA_HOME/ryubound/trades.jsonl` (one
-JSON line per event; the latest line per `id` wins), fsynced after every append. A torn final line
-(no trailing newline) is dropped before the next append:
+JSON line per event; the latest line per `id` wins), fsynced after every append. The journal is
+read as bytes line by line: a non-newline-terminated final line that is invalid UTF-8 or
+unparseable is dropped (a valid one gets its newline repaired) before the next append; any other
+bad line is reported and skipped without blocking the rest.
 
 ```json
 {"id":"t1","partner":"ana","slot":0,"given_pid":286331153,"given_bytes":"...",
@@ -325,9 +328,10 @@ JSON line per event; the latest line per `id` wins), fsynced after every append.
  "save":{"path":"/games/copy.sav","tid":1264,"sid":21239,"name":"Kaehre"}}
 ```
 
-Phases in the journal are `pending` (legacy), `prepared` (durably recorded before the data ack and
-before any RAM write), `written` (RAM verified) and `saved` (the flushed battery save holds the
-trade and settled). Entries are bound to a save identity: the save file path plus the trainer
+Phases in the journal are `pending` (legacy), `prepared` (I durably hold the partner's data,
+recorded before the data ack), `committed` (the partner acked my data, so it is prepared too; the
+only phase a RAM write or enforcement may act on), `aborted` (the partner was not prepared),
+`written` (RAM verified) and `saved` (the flushed battery save holds the trade and settled). Entries are bound to a save identity: the save file path plus the trainer
 block's name, TID and SID (`ptr+0x19DF4`, `ptr+0x19E04`, `ptr+0x19E06`), and only entries of the
 running save are enforced or restored. Legacy entries from the earlier stopgap (empty `name`) still
 match by path and TID/SID. Trade ids are random 128-bit values; a replayed offer for an id already
@@ -336,14 +340,22 @@ refused.
 
 **Two-phase commit.** On receiving the partner's valid `data`, a side first journals `prepared`
 (both raw slots, both PIDs, both slots, partner, trade id and save identity) and fsyncs it, and
-only then sends the data `ack`. It writes RAM only after its own `prepared` is durable and the
-partner has acknowledged its data (which the partner sends only after preparing too). After
-`prepared`, `cancel` is refused by both the command and incoming messages; every prepared entry is
-completed by that player's own enforcement in this or any later session, so a lost final ack or
-`done` no longer matters for safety. Before prepare, cancel and timeout work as before. While a
-trade is open (`offered` through `prepared`), its offered slot/PID cannot be offered or answered in
-another trade; incoming `data` for a PID already in the receiver's party fails that trade before
-prepare. An `ack` or any trade message is accepted only from the trade's partner.
+only then sends the data `ack`. When that side later receives the partner's ack of its own data
+(which the partner sends only after preparing), it journals `committed` durably before anything is
+written. Enforcement and every RAM write act only on `committed` (or already `written`) entries;
+nothing writes while a trade is in doubt. While a `prepared` entry is not `committed` — after a
+restart, or whenever the partner's ack is missing — the app sends `status{id}` until answered and
+surfaces `Waiting for <partner> to finish the trade` in the trade's existing `error` field. The
+partner answers from its engine/journal: `prepared` or `committed` makes the requester journal
+`committed` and proceed; `aborted` or `unknown` makes it journal `aborted`, and a partner that has
+the id aborts its own record too (it can only be unknown/not-prepared there, never committed).
+Every side answers `status`, replays of `data` and `ack` for ids already in its journal from the
+journal; replayed `data` for a committed id is answered with an ack and not processed again. After
+`prepared`, `cancel` is refused by both the command and incoming messages. Before prepare, cancel
+and timeout work as before. While a trade is open (`offered` through `prepared`), its offered
+slot/PID cannot be offered or answered in another trade; incoming `data` for a PID already in the
+receiver's party fails that trade before prepare. An `ack`, `status` or any trade message is
+accepted only from the trade's partner.
 
 A safe state is a **stable in-field state** (Boundless Black 2 / `IMWE` only; any other game code
 refuses to write): the overlay-80 32-byte signature stands at `0x021EA860`, the battle flag is off,
@@ -353,18 +365,22 @@ bag signature absent at `0x021998C0`). That state must hold continuously for `ST
 emulated frames (~3 s at 59.8 fps; `trade/enforce.rs`). Both confirmed writes and enforcement use
 the same gate. The executor writes only into the primary party slot (`ptr + slots_offset + slot *
 220`, never the shadow copy), only if that slot still holds the offered PID, only when the durable
-`prepared` record matches, and verifies the bytes read back before marking the journal `written`;
-the reporter is told to `forget` its cache so the page shows the new team.
+`committed` record matches, and verifies the bytes read back before marking the journal `written`;
+the reporter is told to `forget` its cache so the page shows the new team. At write time the
+received PID is checked again: if a Pokémon with that PID is already in the party, nothing is
+written, the entry stays `committed` and the existing `error` field asks the player to resolve the
+duplicate; enforcement retries later.
 
-While any journal entry for this save is not `saved`, enforcement checks every
-`ENFORCE_EVERY_FRAMES` = 120 emulated frames (~2 s) in a stable overworld (skipping a trade the
-protocol is still finishing): if the party holds the given PID and not the received PID, it
+While any `committed` or `written` journal entry for this save is not `saved`, enforcement checks
+every `ENFORCE_EVERY_FRAMES` = 120 emulated frames (~2 s) in a stable overworld (skipping a trade
+the protocol is still finishing): if the party holds the given PID and not the received PID, it
 re-applies the received bytes at the slot holding the given PID and marks the entry `written`. It
 is idempotent and keeps running, so a later game load that overwrites the primary party is healed
 again; a party that already holds the received PID, or holds neither PID, is never touched. After a
 battery-save write, the app reads the `.sav` bytes `Saver` just flushed and checks the canonical
-body against its mirror at `+0xC5000` on the party region (capacity/count/slots at `0x18E00`):
-disagreeing bodies mean the save is not settled yet and are waited on. It looks for the received
+body against its mirror at `+0xC5000` on both the party region (capacity/count/slots at `0x18E00`)
+and the boxes region (`0x400..0x18400`): disagreeing bodies mean the save is not settled yet and
+are waited on. It looks for the received
 PID (little-endian `u32` at offset 0) and the given PID in the canonical party (`count` at
 `0x18E04`, slots `0x18E08 + i*220`) and boxes (`0x400 + box*0x1000 + slot*136`, 24×30), skipping
 all-zero PID+checksum empty records. Entries with the received PID present and the given PID in
@@ -375,10 +391,12 @@ write arrives the window restarts. On exit no settle frames remain, so an entry 
 until a later session.
 
 At session start, once the game settles in the overworld, the Binder is sent a `trade` event for
-every non-saved journal entry of this save so the save reminder appears again; an entry whose
-given PID is no longer in the party is published as `failed` with an `error` asking the player to
-put that Pokémon back in the party. No page contract change is needed: these use the existing
-`trade` event and its existing `error` field.
+the journal entries of this save: a committed/written entry shows the save reminder again (or
+`failed` with an `error` asking the player to put the given Pokémon back when it is missing, or
+asking to resolve a duplicate when the received PID is already in the party); a prepared entry in
+doubt is published with the `Waiting for <partner> to finish the trade` error; saved, aborted and
+pending entries are not shown. No page contract change is needed: these use the existing `trade`
+event and its existing `error` field.
 
 Sprites are fetched at runtime by National Dex number from PokeAPI's public sprite tree
 (`raw.githubusercontent.com/PokeAPI/sprites`): generation-vii icons up to #807, then the HOME

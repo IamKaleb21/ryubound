@@ -1,6 +1,6 @@
-//! Binder recovery events from the journal: at session start every non-saved entry of this save
-//! becomes a `trade` event again, and an entry whose given Pokémon is no longer in the party gets
-//! the existing `error` field asking the player to put it back.
+//! Binder recovery events from the journal: at session start committed/written entries of this save
+//! become `trade` events again (save reminder, or an error for a missing given PID / duplicate
+//! received PID), and a prepared-but-uncommitted entry shows the waiting-for-partner error.
 
 use serde_json::{Value, json};
 
@@ -50,9 +50,34 @@ fn mon_name(mon: Option<&Value>) -> String {
     "the Pokémon you gave".to_string()
 }
 
-/// The `trade` objects the Binder shows again for the non-saved journal entries of this save.
-/// Entries whose given PID is no longer anywhere in the party are published as `failed` with an
-/// `error` asking the player to put the Pokémon back.
+fn base_trade(entry: &Entry, party_pids: &[u32], tables: Option<&Value>) -> Value {
+    let give = mon_from_hex(&entry.given_bytes, entry.given_pid, entry.slot, tables);
+    let get = mon_from_hex(
+        &entry.received_bytes,
+        entry.received_pid,
+        entry.received_slot,
+        tables,
+    );
+    let role = if entry.role == "partner" {
+        "partner"
+    } else {
+        "proposer"
+    };
+    let _ = party_pids;
+    json!({
+        "id": entry.id,
+        "role": role,
+        "partner": entry.partner,
+        "phase": "written",
+        "give": give,
+        "get": get,
+    })
+}
+
+/// The `trade` objects the Binder shows again for the journal entries of this save: committed or
+/// written entries give the save reminder (or an error when the given PID is missing or the
+/// received PID is already in the party), a prepared-but-uncommitted entry waits for the partner,
+/// and saved/aborted/pending entries are not shown.
 #[must_use]
 pub fn recovery_trades(
     entries: &[Entry],
@@ -62,40 +87,59 @@ pub fn recovery_trades(
 ) -> Vec<Value> {
     entries_for_save(entries, identity)
         .into_iter()
-        .filter(|entry| entry.phase != JournalPhase::Saved)
-        .map(|entry| {
+        .filter_map(|entry| {
             let has_given = party_pids.contains(&entry.given_pid);
             let has_received = party_pids.contains(&entry.received_pid);
-            let give = mon_from_hex(&entry.given_bytes, entry.given_pid, entry.slot, tables);
-            let get = mon_from_hex(
-                &entry.received_bytes,
-                entry.received_pid,
-                entry.received_slot,
-                tables,
-            );
-            let role = if entry.role == "partner" {
-                "partner"
-            } else {
-                "proposer"
-            };
-            let mut trade = json!({
-                "id": entry.id,
-                "role": role,
-                "partner": entry.partner,
-                "phase": "written",
-                "give": give,
-                "get": get,
-            });
-            if !has_given && !has_received {
-                trade["phase"] = json!("failed");
-                trade["error"] = json!(format!(
-                    "Put {} back in your party to finish the trade.",
-                    mon_name(trade.get("give"))
-                ));
+            let mut trade = base_trade(&entry, party_pids, tables);
+            match entry.phase {
+                JournalPhase::Saved | JournalPhase::Aborted | JournalPhase::Pending => None,
+                JournalPhase::Prepared => {
+                    trade["phase"] = json!("failed");
+                    trade["error"] = json!(format!(
+                        "Waiting for {} to finish the trade",
+                        entry.partner
+                    ));
+                    Some(trade)
+                }
+                JournalPhase::Committed => {
+                    if has_received {
+                        trade["phase"] = json!("failed");
+                        trade["error"] = json!(super::executor::DUPLICATE_ERROR);
+                    } else if !has_given {
+                        trade["phase"] = json!("failed");
+                        trade["error"] = json!(format!(
+                            "Put {} back in your party to finish the trade.",
+                            mon_name(trade.get("give"))
+                        ));
+                    }
+                    Some(trade)
+                }
+                JournalPhase::Written => {
+                    if !has_given && !has_received {
+                        trade["phase"] = json!("failed");
+                        trade["error"] = json!(format!(
+                            "Put {} back in your party to finish the trade.",
+                            mon_name(trade.get("give"))
+                        ));
+                    }
+                    Some(trade)
+                }
             }
-            trade
         })
         .collect()
+}
+
+/// The page event for an aborted journal entry.
+#[must_use]
+pub fn aborted_trade(
+    entry: &Entry,
+    party_pids: &[u32],
+    tables: Option<&Value>,
+) -> Value {
+    let mut trade = base_trade(entry, party_pids, tables);
+    trade["phase"] = json!("failed");
+    trade["error"] = json!("Trade aborted: the partner did not prepare it.");
+    trade
 }
 
 #[cfg(test)]
@@ -114,7 +158,7 @@ mod tests {
             given_bytes: hex_encode(&slot_bytes(0x1111, 25)),
             received_pid: 0x2222,
             received_bytes: hex_encode(&slot_bytes(0x2222, 25)),
-            phase: JournalPhase::Prepared,
+            phase: JournalPhase::Committed,
             received_slot: 2,
             role: "partner".into(),
             save,
@@ -133,7 +177,7 @@ mod tests {
     #[test]
     fn a_non_saved_entry_reminds_the_player_to_save() {
         let entries = vec![entry("t1", identity())];
-        let trades = recovery_trades(&entries, &identity(), &[0x2222, 0x3333], None);
+        let trades = recovery_trades(&entries, &identity(), &[0x1111, 0x3333], None);
         assert_eq!(trades.len(), 1);
         let trade = &trades[0];
         assert_eq!(trade["id"], "t1");
@@ -143,6 +187,19 @@ mod tests {
         assert_eq!(trade["give"]["slot"], 0);
         assert_eq!(trade["give"]["nickname"], "PIKA");
         assert_eq!(trade["get"]["slot"], 2);
+    }
+
+    #[test]
+    fn a_prepared_entry_waits_for_the_partner_instead_of_a_save_reminder() {
+        let mut waiting = entry("t1", identity());
+        waiting.phase = JournalPhase::Prepared;
+        let trades = recovery_trades(&[waiting], &identity(), &[0x1111, 0x2222], None);
+        let trade = &trades[0];
+        assert_eq!(trade["phase"], "failed");
+        assert_eq!(
+            trade["error"],
+            "Waiting for ana to finish the trade"
+        );
     }
 
     #[test]
