@@ -437,6 +437,9 @@ impl GameBridge {
         if !matches!(self.state, BridgeState::Idle) {
             effects.push(GameEffect::SetGo(VAR_GO_CANCEL));
         }
+        if let BridgeState::Negotiating { trade_id: Some(id), .. } = &self.state {
+            effects.push(GameEffect::Release { id: id.clone() });
+        }
         self.state = BridgeState::Idle;
         effects
     }
@@ -822,6 +825,14 @@ fn offer_copy_at(ram: &[u8], at: usize, offer: OfferRecord, a: &[u32; 64], b: &[
     sum == chk
 }
 
+/// The game's own received copies the scan saw during one trade animation: the offer record and
+/// the PIDs of the copies it overwrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameCopies {
+    pub offer: OfferRecord,
+    pub pids: Vec<u32>,
+}
+
 /// Whether one party slot holds the game's own trade record for `offer`.
 #[must_use]
 pub fn is_offer_copy(slot: &[u8; 220], offer: OfferRecord) -> bool {
@@ -858,7 +869,7 @@ pub fn decide_after_script(
     zones: Option<&dyn ZoneTable>,
     entry: &Entry,
     tables: Option<&serde_json::Value>,
-    offer: Option<OfferRecord>,
+    copies: Option<&GameCopies>,
 ) -> AfterScript {
     if matches!(entry.phase, JournalPhase::Written | JournalPhase::Saved) {
         return AfterScript::AlreadyWritten;
@@ -920,12 +931,17 @@ pub fn decide_after_script(
         return AfterScript::Blocked(DUPLICATE_ERROR.to_string());
     }
     // The fallback replaces only what this trade left in the slot: the given Pokémon (the game did
-    // not trade) or the game's own trade record (the injection missed). Anything else means the
+    // not trade) or the game's own trade record of THIS animation (same offer and a PID the scan
+    // saw; an older trade of the same offer has another PID). Anything else means the
     // party changed while waiting: never overwrite an unrelated Pokémon (step 1's executor rule).
     let occupant = &dump.slots[slot];
     let given = crate::trade::slot_from_hex(&entry.given_bytes).ok();
     let ours = given.as_ref() == Some(occupant)
-        || offer.is_some_and(|offer| is_offer_copy(occupant, offer));
+        || copies.is_some_and(|copies| {
+            is_offer_copy(occupant, copies.offer)
+                && crate::trade::executor::pid_of(occupant)
+                    .is_some_and(|pid| copies.pids.contains(&pid))
+        });
     if !ours {
         return AfterScript::Blocked(format!(
             "the Pokémon in slot {} changed while the trade waited; it was not overwritten",
@@ -1125,6 +1141,17 @@ mod tests {
     }
 
     #[test]
+    fn an_aborted_negotiation_releases_its_trade() {
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        let effects = bridge.abort(3);
+        assert!(effects.contains(&GameEffect::Release { id: "t_new".into() }), "{effects:?}");
+        assert!(!bridge.busy());
+    }
+
+    #[test]
     fn leaving_a_negotiation_releases_its_trade_to_the_normal_executor() {
         // Prepared, then the friend disconnects: the script ends and the trade id is released so a
         // later commit is written by step 1's executor instead of waiting for a game script.
@@ -1170,10 +1197,14 @@ mod tests {
         let received = slot_bytes(0x2222, 26);
         let entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
         let flag = battle_flag();
-        let offer = OfferRecord {
-            species: 30,
-            trainer_id: 7,
+        let copies = GameCopies {
+            offer: OfferRecord {
+                species: 30,
+                trainer_id: 7,
+            },
+            pids: vec![0x5555],
         };
+        let offer = &copies;
         // The game's own trade record in the slot (injection missed): fallback.
         let record = safe_ram_with(&[slot_bytes(0x5555, 30), slot_bytes(0x3333, 27)]);
         assert!(matches!(
@@ -1192,7 +1223,14 @@ mod tests {
             AfterScript::Blocked(err) => assert!(err.contains("slot 0"), "{err}"),
             other => panic!("expected Blocked, got {other:?}"),
         }
-        // Without the offer record only the given Pokémon allows the fallback.
+        // An older trade Pokémon of the same offer (same species and TID, another PID) moved into
+        // the slot is not this animation's copy.
+        let owned = safe_ram_with(&[slot_bytes(0x6666, 30), given]);
+        assert!(matches!(
+            decide_after_script(&owned, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(offer)),
+            AfterScript::Blocked(_)
+        ));
+        // Without the copies seen this animation only the given Pokémon allows the fallback.
         let record = safe_ram_with(&[slot_bytes(0x5555, 30), slot_bytes(0x3333, 27)]);
         assert!(matches!(
             decide_after_script(&record, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, None),

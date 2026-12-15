@@ -49,12 +49,16 @@ impl RamAccess for RealRam<'_> {
 struct GameInject {
     started: u64,
     received: [u8; 220],
+    /// PIDs of the game's received copies the scan overwrote in this animation.
+    seen_pids: Vec<u32>,
 }
 
 /// The in-game trade whose script ended and whose party slot is being verified / fallback-written.
 #[derive(Clone, Debug)]
 struct PendingVerify {
     id: String,
+    /// PIDs of the game's received copies seen during the animation (fallback identity check).
+    seen_pids: Vec<u32>,
 }
 
 /// Everything trading needs on the emulator thread for one session.
@@ -276,8 +280,12 @@ impl TradeRuntime {
                     self.game_deferred.remove(&id);
                 }
                 GameEffect::Verify { id, slot: _ } => {
-                    self.inject = None;
-                    self.pending_verify = Some(PendingVerify { id });
+                    let seen_pids = self
+                        .inject
+                        .take()
+                        .map(|inject| inject.seen_pids)
+                        .unwrap_or_default();
+                    self.pending_verify = Some(PendingVerify { id, seen_pids });
                 }
             }
         }
@@ -311,6 +319,7 @@ impl TradeRuntime {
         self.inject = Some(GameInject {
             started: frame,
             received,
+            seen_pids: Vec::new(),
         });
     }
 
@@ -331,6 +340,14 @@ impl TradeRuntime {
             ingame::plan_received_writes(view.data, offer, &received)
         };
         for write in writes {
+            let pid = ram_view(emu)
+                .bytes_at(write.addr, 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            if let (Some(pid), Some(inject)) = (pid, self.inject.as_mut())
+                && !inject.seen_pids.contains(&pid)
+            {
+                inject.seen_pids.push(pid);
+            }
             match write_ram(emu, write.addr, &write.bytes) {
                 Ok(()) => eprintln!("trade: overwrote received copy at 0x{:08X}", write.addr),
                 Err(err) => eprintln!("trade: cannot overwrite 0x{:08X}: {err}", write.addr),
@@ -360,6 +377,10 @@ impl TradeRuntime {
             return false;
         }
         let zones = self.places.as_ref().map(|places| places as &dyn ZoneTable);
+        let copies = self.offer_record.map(|offer| ingame::GameCopies {
+            offer,
+            pids: pending.seen_pids.clone(),
+        });
         let decision = {
             let view = ram_view(emu);
             ingame::decide_after_script(
@@ -370,7 +391,7 @@ impl TradeRuntime {
                 zones,
                 &entry,
                 self.tables.as_ref(),
-                self.offer_record,
+                copies.as_ref(),
             )
         };
         match decision {
