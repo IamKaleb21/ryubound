@@ -249,6 +249,15 @@ impl GhostDriver {
         self.hide_all()
     }
 
+    /// The switched-off hide plan, gated by the same field gate as every other ghost write: when
+    /// the field gate fails, write nothing and keep the pending hide until the field holds again.
+    pub fn deactivate_in_field(&mut self, zone: Option<u32>) -> Vec<GhostWrite> {
+        if zone.is_none() {
+            return Vec::new();
+        }
+        self.deactivate()
+    }
+
     fn hide_all(&mut self) -> Vec<GhostWrite> {
         if !self.in_field && self.current.iter().all(|c| c.x == SENTINEL_TILE && c.y == SENTINEL_TILE)
         {

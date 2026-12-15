@@ -38,8 +38,10 @@ pub fn run(config: &Config) -> Result<(), String> {
     let (core_rom, world_available) = crate::shared::runtime::patched_rom(&config.rom);
     let mut emu = Emulator::create(&config.core, &core_rom);
     // The save goes in before the first frame, as RetroArch loads `.srm` files.
+    let mut cleaning = crate::shared::saveclean::SaveCleaning::ALLOWED;
     if let Some(sav) = &config.sav {
         let start = crate::shared::saveclean::start_save(sav, config.backup_dir.as_deref());
+        cleaning = start.cleaning;
         if config.backup_dir.is_some() {
             match start.backup {
                 Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
@@ -103,6 +105,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         None,
         world_available,
     );
+    world.set_cleaning(cleaning);
 
     if let Some(socket) = &config.control {
         // The closed-loop driver: paused between commands, one JSON line back per command.
@@ -140,7 +143,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         world.pump(&mut emu, frame, true, &mut saver, None, &[]);
     }
     if saver.is_some() {
-        crate::shared::saveclean::clean_before_final_flush(&mut emu, "headless exit");
+        world.before_final_flush(&mut emu, "headless exit");
     }
     if let Some(mut saver) = saver
         && !saver.flush(&emu)?
@@ -173,4 +176,28 @@ fn serve_control(
     _world: crate::shared::runtime::WorldRuntime,
 ) -> Result<(), String> {
     Err("--control needs a Unix socket, which this platform does not have".to_string())
+}
+
+#[cfg(test)]
+mod verifier_failed_backup_exit {
+    use super::*;
+
+    #[test]
+    #[ignore = "real copied ROM, ghost save and melonDS"]
+    fn verifier_failed_backup_prevents_exit_cleanup_rewrite() {
+        let env = |s| PathBuf::from(std::env::var_os(s).unwrap());
+        let dir = crate::launcher::scratch::TempDir::new("failed-backup-exit");
+        let sav = dir.file("game.sav");
+        let backup = dir.file("backup");
+        let before = std::fs::read(env("RYU_GHOST_SAVE")).unwrap();
+        std::fs::write(&sav, &before).unwrap();
+        std::fs::write(&backup, b"not a directory").unwrap();
+        run(&Config {
+            core: env("RYU_CORE"), rom: env("RYU_ROM"), sav: Some(sav.clone()),
+            backup_dir: Some(backup), load_state: None, script: Vec::new(), control: None,
+        }).unwrap();
+        let after = std::fs::read(&sav).unwrap();
+        let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 0, "save changed despite failed backup and no game save");
+    }
 }

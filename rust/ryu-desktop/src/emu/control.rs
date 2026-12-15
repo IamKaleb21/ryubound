@@ -370,7 +370,7 @@ impl Session {
             }
             Command::Quit => {
                 self.done = true;
-                crate::shared::saveclean::clean_before_final_flush(emu, "quit");
+                self.world.before_final_flush(emu, "quit");
                 if let Some(saver) = saver.as_mut() {
                     let _ = saver.flush(emu);
                 }
@@ -522,7 +522,7 @@ pub fn serve(
         }
     }
     if saver.is_some() {
-        crate::shared::saveclean::clean_before_final_flush(emu, "control exit");
+        session.world.before_final_flush(emu, "control exit");
     }
     if let Some(saver) = saver.as_mut() {
         let _ = saver.flush(emu);

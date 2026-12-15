@@ -105,11 +105,63 @@ pub fn clean_at_start(sav: &Path) -> StartClean {
     }
 }
 
+/// The single session-level "cleaning allowed" flag, decided once at session start. Only a
+/// session whose start backup succeeded may clean a save at any time; every runtime clean goes
+/// through [`SaveCleaning::clean_core`] (or [`SaveCleaning::before_final_flush`]) which checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveCleaning {
+    allowed: bool,
+}
+
+impl SaveCleaning {
+    pub const ALLOWED: SaveCleaning = SaveCleaning { allowed: true };
+    pub const DISABLED: SaveCleaning = SaveCleaning { allowed: false };
+
+    /// Whether this session may clean at all.
+    #[must_use]
+    pub fn is_allowed(self) -> bool {
+        self.allowed
+    }
+
+    /// The single cleaning entry point for the core's save RAM: returns `None` when cleaning is
+    /// disabled for this session, otherwise the validated clean outcome.
+    pub fn clean_core(self, emu: &mut Emulator) -> Option<CleanOutcome> {
+        if !self.allowed {
+            return None;
+        }
+        Some(clean_core_save_now(emu))
+    }
+
+    /// Clean the core's save RAM right before a final flush when allowed; when cleaning is
+    /// disabled, leave the game's bytes untouched and log why.
+    pub fn before_final_flush(self, emu: &mut Emulator, reason: &str) {
+        let Some(outcome) = self.clean_core(emu) else {
+            eprintln!(
+                "world: save cleaning is disabled for this session because there is no backup; flushing the game's bytes unchanged ({reason})"
+            );
+            return;
+        };
+        match outcome {
+            CleanOutcome::Cleaned { removed, .. } => {
+                eprintln!("world: removed {removed} ghost record(s) before the final flush ({reason})");
+            }
+            CleanOutcome::Unchanged => {}
+            CleanOutcome::Invalid(err) => {
+                eprintln!(
+                    "world: save not cleaned before the final flush ({reason}): {err}; flushing the game's bytes unchanged"
+                );
+            }
+        }
+    }
+}
+
 /// The session's save backup result and start cleaning, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartSave {
     pub backup: Result<Option<PathBuf>, String>,
     pub clean: StartClean,
+    /// Decided once here from whether the backup succeeded and a backup dir was configured.
+    pub cleaning: SaveCleaning,
 }
 
 fn start_save_with(
@@ -122,17 +174,29 @@ fn start_save_with(
         None => Ok(None),
     };
     // The backup must exist before cleaning may replace the save: a failed backup, or no backup
-    // directory configured at all, leaves the file untouched and says why.
+    // directory configured at all, leaves the file untouched and disables cleaning for the whole
+    // session.
+    let backup_ok = backup.is_ok() && backup_dir.is_some();
+    let cleaning = if backup_ok {
+        SaveCleaning::ALLOWED
+    } else {
+        SaveCleaning::DISABLED
+    };
     let clean = match (&backup, backup_dir.is_some()) {
         (Err(err), _) => StartClean::Refused(format!(
-            "backup failed ({err}); save left untouched"
+            "cleaning disabled for this session because there is no backup (backup failed: {err}); save left untouched"
         )),
         (Ok(_), false) => StartClean::Refused(
-            "no backup directory configured; save left untouched".to_string(),
+            "cleaning disabled for this session because there is no backup (no backup directory configured); save left untouched"
+                .to_string(),
         ),
         (Ok(_), true) => clean(sav),
     };
-    StartSave { backup, clean }
+    StartSave {
+        backup,
+        clean,
+        cleaning,
+    }
 }
 
 /// Back the save up (when a backup dir was given) and then clean the `.sav` at start, in that
@@ -145,7 +209,7 @@ pub fn start_save(sav: &Path, backup_dir: Option<&Path>) -> StartSave {
 /// Clean the core's save RAM in place with the same validated decision as after a settled save.
 /// On a valid cleaned image the cleaned bytes replace the core's save RAM; otherwise the core's
 /// bytes are left untouched.
-pub fn clean_core_save(emu: &mut Emulator) -> CleanOutcome {
+fn clean_core_save_now(emu: &mut Emulator) -> CleanOutcome {
     match plan_clean(emu.save_ram()) {
         CleanOutcome::Cleaned { bytes, removed } => match write_save_ram(emu, &bytes) {
             Ok(_) => CleanOutcome::Cleaned { bytes, removed },
@@ -154,22 +218,6 @@ pub fn clean_core_save(emu: &mut Emulator) -> CleanOutcome {
             )),
         },
         other => other,
-    }
-}
-
-/// Clean the core's save RAM right before a final flush. If the cleaning cannot validate, the
-/// game's bytes stay in the core and are flushed unchanged, with a log line.
-pub fn clean_before_final_flush(emu: &mut Emulator, reason: &str) {
-    match clean_core_save(emu) {
-        CleanOutcome::Cleaned { removed, .. } => {
-            eprintln!("world: removed {removed} ghost record(s) before the final flush ({reason})");
-        }
-        CleanOutcome::Unchanged => {}
-        CleanOutcome::Invalid(err) => {
-            eprintln!(
-                "world: save not cleaned before the final flush ({reason}): {err}; flushing the game's bytes unchanged"
-            );
-        }
     }
 }
 
@@ -302,6 +350,7 @@ mod tests {
         // Without a backup dir there is no copy, and the cleaning still runs.
         let start = start_save_with(&sav, None, |_| StartClean::Clean);
         assert_eq!(start.backup, Ok(None));
+        assert!(!start.cleaning.is_allowed());
     }
 
     #[test]

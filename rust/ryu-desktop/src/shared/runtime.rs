@@ -15,7 +15,7 @@ use super::pos::{
     self, LocalPlayer, POS_INTERVAL_FRAMES, Pos, PosEnvelope, PosSender, accept_pos,
 };
 use super::romcache;
-use super::saveclean::{self, CleanOutcome, SettleClean};
+use super::saveclean::{CleanOutcome, SaveCleaning, SettleClean};
 use crate::emu::net::{self, Direct, Incoming};
 use crate::emu::ram::{PartyLayout, layout_for_game_code};
 use crate::emu::sram::Saver;
@@ -81,6 +81,7 @@ pub struct WorldRuntime {
     battle: Option<ryu_core::battle::BattleFlag>,
     places: Option<ryu_core::places::Places>,
     available: bool,
+    cleaning: SaveCleaning,
     settle: SettleClean,
     last_status: Option<(bool, bool, Vec<String>)>,
 }
@@ -112,9 +113,23 @@ impl WorldRuntime {
             battle,
             places,
             available,
+            cleaning: SaveCleaning::ALLOWED,
             settle: SettleClean::new(),
             last_status: None,
         }
+    }
+
+    /// Set the session's cleaning flag decided at start; when disabled, log it once.
+    pub fn set_cleaning(&mut self, cleaning: SaveCleaning) {
+        self.cleaning = cleaning;
+        if !cleaning.is_allowed() {
+            eprintln!("world: save cleaning is disabled for this session because there is no backup");
+        }
+    }
+
+    /// Clean the core's save RAM right before a final flush, honoring the session flag.
+    pub fn before_final_flush(&self, emu: &mut Emulator, reason: &str) {
+        self.cleaning.before_final_flush(emu, reason);
     }
 
     /// Record a friend's position (the control driver's fake friend or a relay `pos`).
@@ -201,7 +216,7 @@ impl WorldRuntime {
             update.shown
         } else {
             self.sender.reset();
-            let writes = self.driver.deactivate();
+            let writes = self.driver.deactivate_in_field(field_zone);
             self.apply_ghost_writes(emu, &writes);
             Vec::new()
         };
@@ -237,7 +252,10 @@ impl WorldRuntime {
     }
 
     fn clean_settled_save(&mut self, emu: &mut Emulator, saver: &mut Option<Saver>) {
-        match saveclean::clean_core_save(emu) {
+        let Some(outcome) = self.cleaning.clean_core(emu) else {
+            return;
+        };
+        match outcome {
             CleanOutcome::Cleaned { removed, .. } => {
                 if let Some(saver) = saver.as_mut() {
                     match saver.flush(emu) {
@@ -346,8 +364,28 @@ mod tests {
             battle: None,
             places: None,
             available: true,
+            cleaning: SaveCleaning::ALLOWED,
             settle: SettleClean::new(),
             last_status: None,
         }
+    }
+    #[test]
+    #[ignore = "real copied ROM and melonDS"]
+    fn verifier_switch_off_during_failed_field_gate_writes_nothing() {
+        let path = |key| std::path::PathBuf::from(std::env::var_os(key).unwrap());
+        let mut emu = Emulator::create(&path("RYU_CORE"), &path("RYU_ROM"));
+        emu.run(&[]);
+        let mut runtime = test_runtime(); // no zone table => field gate is false
+        runtime.feed_pos("ana", pos(443, 10.0), 0);
+        let plan = runtime.driver.step(0, Some(443));
+        assert_eq!(plan.shown, ["ana"]);
+        let base = super::pos::FIELD_OBJECT_BASE;
+        write_ram(&mut emu, base + super::pos::OBJECT_UID, &0xc1u16.to_le_bytes()).unwrap();
+        write_ram(&mut emu, base + super::pos::OBJECT_SPRITE, &240u32.to_le_bytes()).unwrap();
+        let x = base + super::pos::OBJECT_WORLD_X;
+        let initial = 0x000a0000u32.to_le_bytes();
+        write_ram(&mut emu, x, &initial).unwrap();
+        runtime.pump(&mut emu, 1, false, &mut None, None, &[]);
+        assert_eq!(ram_view(&emu).bytes_at(x, 4), Some(initial.as_slice()));
     }
 }

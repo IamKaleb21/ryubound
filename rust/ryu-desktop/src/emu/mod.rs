@@ -162,8 +162,10 @@ fn run(
     let mut emu = Emulator::create(&config.core, &core_rom);
     // A timestamped copy of the save before the session touches it, as the window's frontend does.
     let backup_dir = config.backup_dir.clone().or_else(backup_dir_from_env);
+    let mut cleaning = crate::shared::saveclean::SaveCleaning::ALLOWED;
     if let Some(sav) = &config.sav {
         let start = crate::shared::saveclean::start_save(sav, backup_dir.as_deref());
+        cleaning = start.cleaning;
         if backup_dir.is_some() {
             match start.backup {
                 Ok(Some(copy)) => eprintln!("backup: {}", copy.display()),
@@ -252,6 +254,7 @@ fn run(
         relay_sender.clone(),
         world_available,
     );
+    world.set_cleaning(cleaning);
     let mut trade = config.trade.take().map(|inbox| {
         trade::TradeRuntime::new(
             &source_rom,
@@ -391,7 +394,7 @@ fn run(
     }
 
     if saver.is_some() {
-        crate::shared::saveclean::clean_before_final_flush(&mut emu, "session exit");
+        world.before_final_flush(&mut emu, "session exit");
     }
     if let Some(saver) = saver.as_mut() {
         match saver.flush(&emu) {
