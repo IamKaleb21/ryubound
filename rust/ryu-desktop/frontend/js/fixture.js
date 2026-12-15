@@ -152,8 +152,61 @@ const room = [
   { type: 'status', paused: false, speed: 2, pad: null },
 ];
 
-/** The overworld: three sleeves, no fight, two friends in the room. */
-export const worldMessages = [you, ...room];
+// Sample trades: one card per phase the Binder shows, with a mon shaped like a party entry plus
+// its 0-5 slot. `give`/`get` are viewer-relative (L9): give is this player's mon, get the one
+// they receive. The snapshot brings most of them; the last arrives as a single `trade` change.
+const sampleTrades = [
+  {
+    id: 'sample-offered', role: 'proposer', partner: 'nando', phase: 'offered',
+    give: { ...webito, slot: 1 }, get: null,
+  },
+  {
+    id: 'sample-incoming', role: 'partner', partner: 'willow', phase: 'offered',
+    give: null, get: { ...nando.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-answered', role: 'proposer', partner: 'nando', phase: 'answered',
+    give: { ...luke, slot: 0 }, get: { ...nando.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-partner-answered', role: 'partner', partner: 'willow', phase: 'answered',
+    give: { ...paloma, slot: 2 }, get: { ...willow.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-confirmed', role: 'proposer', partner: 'nando', phase: 'confirmed',
+    give: { ...paloma, slot: 2 }, get: { ...nando.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-written', role: 'proposer', partner: 'willow', phase: 'written',
+    give: { ...webito, slot: 1 }, get: { ...willow.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-saved', role: 'partner', partner: 'nando', phase: 'saved',
+    give: { ...luke, slot: 0 }, get: { ...nando.party[1], slot: 1 },
+  },
+  {
+    id: 'sample-declined', role: 'proposer', partner: 'willow', phase: 'declined',
+    give: { ...paloma, slot: 2 }, get: null,
+  },
+  {
+    id: 'sample-cancelled', role: 'partner', partner: 'nando', phase: 'cancelled',
+    give: null, get: { ...nando.party[0], slot: 0 },
+  },
+  {
+    id: 'sample-failed', role: 'proposer', partner: 'willow', phase: 'failed',
+    give: { ...luke, slot: 0 }, get: { ...willow.party[1], slot: 1 },
+    error: 'The other game did not answer.',
+  },
+];
+
+/** The `trade` and `trades` messages the sample pages apply (one of every phase). */
+export const tradeMessages = [
+  { type: 'trades', trades: sampleTrades.slice(0, -1) },
+  { type: 'trade', trade: sampleTrades[sampleTrades.length - 1] },
+];
+
+/** The overworld: three sleeves, no fight, two friends in the room, a sample of every trade phase. */
+export const worldMessages = [you, ...room, ...tradeMessages];
 
 /** The wild encounter: Fletchling on the left, Luke out, four moves, a 39% throw. */
 export const battleMessages = [
@@ -181,6 +234,14 @@ export const battleMessages = [
     },
   },
   ...room,
+  // While in battle, a trade that already has both picks waits for the fight to end.
+  {
+    type: 'trade',
+    trade: {
+      id: 'sample-battle-confirmed', role: 'proposer', partner: 'nando', phase: 'confirmed',
+      give: { ...luke, slot: 0 }, get: { ...nando.party[0], slot: 0 },
+    },
+  },
 ];
 
 /** The name the fixture pages play as. */

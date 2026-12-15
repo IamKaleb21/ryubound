@@ -13,6 +13,7 @@
 // can omit it or print "?", and is never filled in from a guess.
 
 import { effectiveness, formatMultiplier } from './types.js';
+import { applyTrades } from './trades.js';
 
 export const DASH = '\u2014';
 
@@ -33,6 +34,7 @@ export function initial(youName = 'you') {
     speed: 1,
     pad: null,
     error: null,
+    trades: [],
   };
 }
 
@@ -78,6 +80,12 @@ export function apply(state, message) {
       };
     case 'error':
       return { ...state, error: String(message.message ?? 'the relay reported an error') };
+    case 'trade':
+    case 'trades': {
+      // The trades reducer owns the rules; an ignored or unchanged message keeps the state object.
+      const trades = applyTrades(state.trades, message);
+      return trades === state.trades ? state : { ...state, trades };
+    }
     default:
       return state;
   }

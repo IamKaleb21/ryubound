@@ -954,6 +954,134 @@ input.invalid { border-color: var(--danger); }
 
 .roomcard .mon.dead .spr { filter: grayscale(1) brightness(0.66); opacity: 0.6; }
 
+.roomcard .hd .trade-open { flex: none; padding: 3px 9px; }
+
+/* trades ------------------------------------------------------------------------------------ */
+
+.tradecard {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  border: 1px solid #2f2346;
+  border-radius: var(--radius);
+  padding: 11px 12px;
+  background: linear-gradient(160deg, #181026, #120c1d 70%);
+}
+
+.tradecard.trade-chooser { border-color: #4a3567; background: linear-gradient(160deg, #221733, #150e22 70%); }
+
+.tradecard.is-written,
+.tradecard.is-saved { border-color: var(--gold-dim); }
+
+.tradecard.is-failed { border-color: #4e2f45; }
+
+.trade-head { display: flex; align-items: baseline; gap: 8px; }
+
+.trade-title {
+  min-width: 0;
+  font: 700 17px/1.1 var(--disp);
+  letter-spacing: 0.005em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trade-tag {
+  margin-left: auto;
+  flex: none;
+  font: 500 8.5px/1 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.trade-mons { display: flex; flex-direction: column; gap: 6px; }
+
+.tmon { display: grid; grid-template-columns: auto 38px minmax(0, 1fr); gap: 8px; align-items: center; }
+
+.tmon .k {
+  font: 500 8.5px/1 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.tmon .plate { --p: 38px; width: 38px; height: 38px; border-radius: 8px; }
+
+.tmon .plate .spr { --s: 32px; width: 32px; height: 32px; }
+
+.tmon .ti { min-width: 0; display: flex; align-items: baseline; gap: 7px; }
+
+.tmon .nm {
+  min-width: 0;
+  font: 700 16px/1 var(--disp);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tmon .lv,
+.trade-pick .lv {
+  flex: none;
+  font: 500 9px/1 var(--mono);
+  color: #cbb9dd;
+  background: #2a1d3e;
+  border-radius: 20px;
+  padding: 3px 6px;
+  letter-spacing: 0.04em;
+}
+
+.trade-picks { display: flex; flex-direction: column; gap: 5px; }
+
+.trade-pick {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #2f2346;
+  border-radius: var(--radius-sm);
+  background: #150e22;
+  color: var(--ink);
+  font-family: var(--ui);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--motion), background var(--motion);
+}
+
+.trade-pick:hover { border-color: var(--gold-dim); background: var(--card-2); }
+
+.trade-pick .plate { width: 34px; height: 34px; border-radius: 7px; }
+
+.trade-pick .plate .spr { --s: 30px; width: 30px; height: 30px; }
+
+.trade-pick .nm {
+  min-width: 0;
+  font: 600 14px/1 var(--disp);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trade-line { font: 400 11px/1.45 var(--ui); color: var(--dim); }
+
+.tradecard.is-written .trade-line { color: var(--gold); }
+
+.tradecard.is-failed .trade-line { color: var(--danger); }
+
+.trade-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.trade-actions .button { padding: 3px 9px; }
+
+.trade-confirm { background: var(--gold); border-color: var(--gold); color: var(--gold-ink); }
+
+.trade-confirm:hover:not(:disabled) { background: var(--gold-lift); }
+
+.trade-confirm:active:not(:disabled) { background: var(--gold-press); }
+
 /* the battle spread ------------------------------------------------------------------------- */
 
 .duel { display: flex; flex-direction: column; gap: 9px; }

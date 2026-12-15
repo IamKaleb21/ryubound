@@ -4,14 +4,22 @@
 // The page skeleton lives in index.html (the hooks are the ids); a state of `battle` on <html>
 // closes the world sections and opens the fight, exactly as the proposal does.
 
-import { binder, statusChips } from './messages.js';
+import { binder, monOf, statusChips } from './messages.js';
 import { sprite } from './sprites.js';
+import {
+  canAnswer,
+  canCancel,
+  canConfirm,
+  canDismiss,
+  tradeMons,
+  tradeText,
+} from './trades.js';
 import { chartable } from './types.js';
 
 const BADGE_SLOTS = 8;
 const BATTERY_CELLS = 6;
 
-export function createPanel(root) {
+export function createPanel(root, actions = {}) {
   const id = (name) => root.querySelector(`#${name}`);
   const el = {
     dot: id('panel-dot'),
@@ -37,6 +45,7 @@ export function createPanel(root) {
     switchNote: id('switch-note'),
     switchRow: id('switch-row'),
     friends: id('friends'),
+    trades: id('trades'),
     roomCount: id('room-count'),
     empty: id('empty'),
     error: id('panel-error'),
@@ -49,18 +58,71 @@ export function createPanel(root) {
   };
 
   let lastKey = '';
+  let lastState = null;
+  // The friend being offered a Pokémon while the player picks which one of their own to give.
+  let chooser = null;
+  let tradeFocused = false;
 
   /** Draw one state. Redraws only when what the binder shows changed. */
   function render(state) {
+    lastState = state;
     const model = binder(state);
     document.documentElement.dataset.state = model.battle ? 'battle' : 'world';
-    const key = JSON.stringify([model, state.paused, state.speed, state.pad]);
-    if (key === lastKey) return;
+    const key = JSON.stringify([
+      model, state.paused, state.speed, state.pad, state.trades ?? [], chooser,
+    ]);
+    if (key === lastKey) {
+      syncTradeFocus();
+      return;
+    }
     lastKey = key;
     drawTrainer(model, state);
     drawParty(model);
     drawFight(model);
     drawRoom(model);
+    drawTrades(model, state);
+    syncTradeFocus();
+  }
+
+  // A trade control that holds focus owns the keyboard; the game must not see its keys.
+  function isTradeControl(node) {
+    return Boolean(node && typeof node.closest === 'function'
+      && node.closest('#trades, .trade-open'));
+  }
+
+  function setTradeFocus(next) {
+    if (next === tradeFocused) return;
+    tradeFocused = next;
+    actions.onInputChange?.();
+  }
+
+  function syncTradeFocus() {
+    setTradeFocus(isTradeControl(document.activeElement));
+  }
+
+  root.addEventListener('focusin', (event) => {
+    setTradeFocus(isTradeControl(event.target));
+  });
+
+  root.addEventListener('focusout', (event) => {
+    if (!isTradeControl(event.target)) return;
+    setTradeFocus(isTradeControl(event.relatedTarget));
+  });
+
+  function openChooser(to) {
+    chooser = { to };
+    if (lastState) render(lastState);
+    const first = el.trades?.querySelector('button');
+    if (first && typeof first.focus === 'function') first.focus();
+    syncTradeFocus();
+    actions.onInputChange?.();
+  }
+
+  function closeChooser() {
+    chooser = null;
+    if (lastState) render(lastState);
+    syncTradeFocus();
+    actions.onInputChange?.();
   }
 
   function drawTrainer(model, state) {
@@ -153,13 +215,183 @@ export function createPanel(root) {
 
   function drawRoom(model) {
     el.roomCount.textContent = `${model.online.count} of ${model.online.total} online`;
-    el.friends.replaceChildren(...model.friends.map(roomCard));
+    el.friends.replaceChildren(...model.friends.map((friend) => roomCard(friend, openChooser)));
     el.empty.hidden = model.friends.length > 0;
     el.error.hidden = !model.error;
     if (model.error) el.error.textContent = model.error;
   }
 
-  return { render };
+  function drawTrades(model, state) {
+    if (!el.trades) return;
+    const trades = Array.isArray(state.trades) ? state.trades : [];
+    const cards = [];
+    if (chooser) cards.push(chooserCard(model, chooser));
+    for (const trade of trades) cards.push(tradeCard(trade, model));
+    el.trades.hidden = cards.length === 0;
+    el.trades.replaceChildren(...cards);
+  }
+
+  function picker(list, onPick, { tradeId = null, action = 'pick' } = {}) {
+    const row = document.createElement('div');
+    row.className = 'trade-picks';
+    list.forEach((mon, slot) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'trade-pick';
+      button.setAttribute('data-trade-slot', String(slot));
+      button.setAttribute('data-trade-action', action);
+      if (tradeId !== null) button.setAttribute('data-trade-id', tradeId);
+      button.setAttribute('aria-label', `Choose ${displayName(mon)}`);
+      button.append(plate(mon, '34'));
+      const name = document.createElement('span');
+      name.className = 'nm';
+      name.textContent = displayName(mon);
+      button.append(name, levelPill(mon));
+      button.addEventListener('click', () => onPick(slot));
+      row.append(button);
+    });
+    return row;
+  }
+
+  function actionButton(label, action, tradeId, onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = action === 'confirm'
+      ? `button small trade-act trade-${action} trade-confirm`
+      : `button ghost small trade-act trade-${action}`;
+    button.setAttribute('data-trade-action', action);
+    if (tradeId) button.setAttribute('data-trade-id', tradeId);
+    button.textContent = label;
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  function tradeCard(trade, model) {
+    const card = document.createElement('article');
+    card.className = `tradecard is-${trade.phase}`;
+    card.setAttribute('data-trade-id', trade.id);
+    card.setAttribute('data-trade-role', trade.role);
+    card.setAttribute('data-trade-phase', trade.phase);
+
+    const head = document.createElement('div');
+    head.className = 'trade-head';
+    const title = document.createElement('span');
+    title.className = 'trade-title';
+    title.textContent = `Trade with ${trade.partner || 'a friend'}`;
+    const tag = document.createElement('span');
+    tag.className = 'trade-tag';
+    tag.textContent = trade.role === 'partner' ? 'Incoming' : 'Your offer';
+    head.append(title, tag);
+    card.append(head);
+
+    const mons = document.createElement('div');
+    mons.className = 'trade-mons';
+    for (const row of tradeMons(trade)) {
+      mons.append(tradeMonRow(monOf(row.mon, tradeSlot(row.mon)), row.label));
+    }
+    if (mons.childElementCount > 0) card.append(mons);
+
+    if (canAnswer(trade)) {
+      if (model.party.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'empty-line';
+        empty.textContent = 'Your party is empty.';
+        card.append(empty);
+      } else {
+        card.append(picker(model.party, (slot) => actions.answer?.(trade.id, slot), {
+          tradeId: trade.id,
+          action: 'pick',
+        }));
+      }
+    }
+
+    const line = document.createElement('p');
+    line.className = 'trade-line';
+    line.textContent = tradeText(trade);
+    card.append(line);
+
+    const row = document.createElement('div');
+    row.className = 'trade-actions';
+    if (canAnswer(trade)) {
+      row.append(actionButton('Decline', 'decline', trade.id, () => actions.answer?.(trade.id, null)));
+    }
+    if (canConfirm(trade)) {
+      row.append(actionButton('Confirm', 'confirm', trade.id, () => actions.confirm?.(trade.id)));
+    }
+    if (canCancel(trade)) {
+      row.append(actionButton('Cancel', 'cancel', trade.id, () => actions.cancel?.(trade.id)));
+    }
+    if (canDismiss(trade)) {
+      row.append(actionButton('Dismiss', 'dismiss', trade.id, () => actions.dismiss?.(trade.id)));
+    }
+    if (row.childElementCount > 0) card.append(row);
+
+    return card;
+  }
+
+  function chooserCard(model, active) {
+    const card = document.createElement('article');
+    card.className = 'tradecard trade-chooser';
+    card.setAttribute('data-trade-to', active.to);
+
+    const head = document.createElement('div');
+    head.className = 'trade-head';
+    const title = document.createElement('span');
+    title.className = 'trade-title';
+    title.textContent = `Offer a Pokémon to ${active.to}`;
+    head.append(title);
+    card.append(head);
+
+    if (model.party.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'empty-line';
+      empty.textContent = 'Your party is empty.';
+      card.append(empty);
+    } else {
+      card.append(picker(model.party, (slot) => {
+        const to = active.to;
+        chooser = null;
+        if (lastState) render(lastState);
+        syncTradeFocus();
+        actions.onInputChange?.();
+        actions.offer?.(to, slot);
+      }, { action: 'offer' }));
+    }
+
+    const row = document.createElement('div');
+    row.className = 'trade-actions';
+    row.append(actionButton('Close', 'close', '', () => closeChooser()));
+    card.append(row);
+    return card;
+  }
+
+  return {
+    render,
+    /** True while a trade dialog holds focus or a chooser is open. */
+    inputBlocked: () => Boolean(chooser) || tradeFocused,
+  };
+}
+
+function tradeSlot(mon) {
+  const slot = mon?.slot;
+  return typeof slot === 'number' && Number.isFinite(slot) && slot >= 0 ? slot : 0;
+}
+
+/** One Pokémon on a trade card: who gives it and what it is. */
+function tradeMonRow(mon, label) {
+  const row = document.createElement('div');
+  row.className = 'tmon';
+  const tag = document.createElement('span');
+  tag.className = 'k';
+  tag.textContent = label;
+  const info = document.createElement('div');
+  info.className = 'ti';
+  const name = document.createElement('span');
+  name.className = 'nm';
+  name.textContent = displayName(mon);
+  info.append(name, levelPill(mon));
+  row.append(tag, plate(mon, '38'), info);
+  return row;
 }
 
 const DASH_NUMBER = '\u2014';
@@ -499,8 +731,8 @@ function mini(mon) {
   return card;
 }
 
-/** A friend's page in the room. */
-function roomCard(friend) {
+/** A friend's page in the room; an online friend also gets the Trade action. */
+function roomCard(friend, onTrade) {
   const card = document.createElement('section');
   card.className = 'roomcard';
   if (friend.online) card.classList.add('on');
@@ -531,6 +763,15 @@ function roomCard(friend) {
   badges.append(count);
 
   head.append(who, badges);
+  if (friend.online) {
+    const trade = document.createElement('button');
+    trade.type = 'button';
+    trade.className = 'button ghost small trade-open';
+    trade.setAttribute('data-trade-to', friend.name);
+    trade.textContent = 'Trade';
+    trade.addEventListener('click', () => onTrade(friend.name));
+    head.append(trade);
+  }
   card.append(head);
 
   if (friend.party.length > 0) {

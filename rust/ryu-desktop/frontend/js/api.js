@@ -26,6 +26,12 @@ export const api = {
   reportStats: (report) => call('report_stats', { report }, undefined),
   savePng: (data) => call('save_png', { data }, 'fixture.png'),
 
+  /** Trades: the L8 contract between the Binder and the backend (slot 0-5; null slot = decline). */
+  tradeOffer: (to, slot) => call('trade_offer', { to, slot }, { id: 'fixture-trade' }),
+  tradeAnswer: (id, slot = null) => call('trade_answer', { id, slot: slot ?? null }, undefined),
+  tradeConfirm: (id) => call('trade_confirm', { id }, undefined),
+  tradeCancel: (id) => call('trade_cancel', { id }, undefined),
+
   /** The native file dialog (tauri-plugin-dialog), with a filter and a title. */
   openFile: (options) => call('plugin:dialog|open', { options }, null),
 };

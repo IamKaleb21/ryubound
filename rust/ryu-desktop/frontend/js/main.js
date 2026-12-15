@@ -25,6 +25,7 @@ import { createGame } from './game.js';
 import { createPanel } from './panel.js';
 import { createSettings } from './settings.js';
 import { apply, initial } from './messages.js';
+import { dismissTrade } from './trades.js';
 import { battleMessages, emptyInfo, fixtureName, worldMessages } from './fixture.js';
 import { DEFAULTS, fromQuery, nextLayout, readSaved, writeSaved } from './layout.js';
 
@@ -50,7 +51,25 @@ let state = initial(youName);
 const LAYOUT_FROM_URL = Object.keys(DEFAULTS).some((key) => query.has(key));
 let options = LAYOUT_FROM_URL ? fromQuery(query) : readSaved();
 
-const panel = createPanel(document.getElementById('panel'));
+const panel = createPanel(document.getElementById('panel'), {
+  offer: (to, slot) => {
+    api.tradeOffer(to, slot).catch((err) => console.error('trade_offer', err));
+  },
+  answer: (id, slot) => {
+    api.tradeAnswer(id, slot).catch((err) => console.error('trade_answer', err));
+  },
+  confirm: (id) => {
+    api.tradeConfirm(id).catch((err) => console.error('trade_confirm', err));
+  },
+  cancel: (id) => {
+    api.tradeCancel(id).catch((err) => console.error('trade_cancel', err));
+  },
+  dismiss: (id) => {
+    state = { ...state, trades: dismissTrade(state.trades, id) };
+    panel.render(state);
+  },
+  onInputChange: () => syncInput(),
+});
 
 // The panel does not need WebGL: a webview without it still shows the room, and the fixture screens
 // (which never have a session) render in a browser that has no GPU at all.
@@ -94,8 +113,12 @@ function syncMenuState() {
   const open = settings.isOpen();
   layoutButton.setAttribute('aria-expanded', String(open && settings.isOpenAt(layoutButton)));
   stageLayoutButton.setAttribute('aria-expanded', String(open && settings.isOpenAt(stageLayoutButton)));
-  // While the menu is open the arrows belong to its controls, not to the game.
-  game.setInputEnabled(!open);
+  syncInput();
+}
+
+/** The menu and a focused/open trade dialog own the keyboard; the game must not see their keys. */
+function syncInput() {
+  game.setInputEnabled(!settings.isOpen() && !panel.inputBlocked());
 }
 
 /** Every layout change lands here: the canvas, the binder's side, and the remembered choice. */
