@@ -12,8 +12,9 @@ pub const FRIEND_SLOTS: usize = 3;
 pub const GHOST_COUNT: usize = FRIEND_SLOTS * 2;
 
 /// The uids the ghost NPCs use, in append order. They stay within one byte because the `.sav`
-/// snapshot keeps only the low byte of an object's uid (spike 4).
-pub const GHOST_UIDS: [u16; GHOST_COUNT] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5];
+/// snapshot keeps only the low byte of an object's uid (spike 4), and stay out of the engine's
+/// reserved 0xF0..=0xFF range (0xFF player, 0xF0 follower) and of every uid any real zone uses.
+pub const GHOST_UIDS: [u16; GHOST_COUNT] = [0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5];
 
 /// The male protagonist's field sprite id (Nate).
 pub const SPRITE_MALE: u16 = 239;
@@ -72,7 +73,7 @@ mod tests {
     #[test]
     fn ghost_slots_cover_three_friends_with_both_protagonists() {
         let uids: Vec<u16> = GHOST_SLOTS.iter().map(|slot| slot.uid).collect();
-        assert_eq!(uids, vec![0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5]);
+        assert_eq!(uids, vec![0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5]);
         let sprites: Vec<u16> = GHOST_SLOTS.iter().map(|slot| slot.sprite).collect();
         assert_eq!(sprites, vec![239, 240, 239, 240, 239, 240]);
         let slots: Vec<u8> = GHOST_SLOTS.iter().map(|slot| slot.friend_slot).collect();
@@ -80,7 +81,55 @@ mod tests {
         for slot in ghost_slots() {
             assert_eq!(slot.sentinel, (200, 200));
         }
-        assert!(is_ghost_uid(0xf0) && is_ghost_uid(0xf5));
-        assert!(!is_ghost_uid(0xef) && !is_ghost_uid(0xf6));
+        assert!(is_ghost_uid(0xc0) && is_ghost_uid(0xc5));
+        assert!(!is_ghost_uid(0xbf) && !is_ghost_uid(0xc6));
+    }
+
+    #[test]
+    fn ghost_uids_stay_outside_the_engine_reserved_f0_to_ff_range() {
+        // The player object id is 0xFF and the follower's is 0xF0; ghosts must not collide with
+        // any engine-reserved event id.
+        for uid in GHOST_UIDS {
+            assert!(uid < 0xf0, "ghost uid {uid:#x} is in the engine-reserved range");
+        }
+        assert!(GHOST_UIDS.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    }
+
+    #[test]
+    #[ignore = "reads the ROM named by RYU_ROM (512 MB, read only)"]
+    fn ghost_uids_are_unused_by_every_zone_file_of_the_real_rom() {
+        use std::collections::HashSet;
+        let path = std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read");
+        let rom = std::fs::read(&path).expect("the ROM");
+        let archive = crate::names::nds_file(&rom, crate::world::rom::ZONE_EVENTS_PATH)
+            .expect("file system")
+            .expect("zone events archive");
+        let files = crate::names::narc_files(archive).expect("narc files");
+        let mut used = HashSet::new();
+        for file in &files {
+            if file.len() < 8 {
+                continue;
+            }
+            let init = u32::from_le_bytes([file[0], file[1], file[2], file[3]]) as usize;
+            let (bg, npc, warp, trigger) = (
+                usize::from(file[4]),
+                usize::from(file[5]),
+                usize::from(file[6]),
+                usize::from(file[7]),
+            );
+            let sections_end = 8 + bg * 0x14 + npc * 0x24 + warp * 0x14 + trigger * 0x16;
+            if init + 4 != sections_end || init + 4 > file.len() {
+                continue;
+            }
+            let npc_start = 8 + bg * 0x14;
+            for i in 0..npc {
+                let at = npc_start + i * 0x24;
+                let uid = u16::from_le_bytes([file[at], file[at + 1]]);
+                used.insert(uid);
+            }
+        }
+        for uid in GHOST_UIDS {
+            assert!(!used.contains(&uid), "the real ROM already uses ghost uid {uid:#x}");
+        }
     }
 }

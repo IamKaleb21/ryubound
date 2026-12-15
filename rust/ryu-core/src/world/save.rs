@@ -612,7 +612,7 @@ mod tests {
     fn validate_accepts_consistent_image() {
         let save = build_save(&[
             record(3, 2, 77, 11, 16, 1),
-            ghost_record(0xF0, 239, 2),
+            ghost_record(0xC0, 239, 2),
         ]);
         assert_eq!(validate(&save), Ok(()));
     }
@@ -738,8 +738,8 @@ mod tests {
 
     #[test]
     fn a_ghost_uid_with_another_slots_sprite_is_not_a_ghost() {
-        // 0xF0 is the male slot (239): with the female sprite it is not one of ours.
-        let mut save = build_save(&[record(3, 0xF0, 240, 200, 200, 2)]);
+        // 0xC0 is the first male slot (239): with the female sprite it is not one of ours.
+        let mut save = build_save(&[record(3, 0xC0, 240, 200, 200, 2)]);
         let before = save.clone();
         assert_eq!(clean_ghosts(&mut save), Ok(CleanReport { removed: 0 }));
         assert_eq!(save, before, "kept and untouched");
@@ -748,17 +748,17 @@ mod tests {
     #[test]
     fn clean_removes_exactly_ghost_records_in_both_copies() {
         let kept_0 = record(3, 2, 77, 11, 16, 1);
-        let ghost_1 = ghost_record(0xF0, 239, 2);
-        let uid_only = record(3, 0xF2, 77, 11, 16, 3);
+        let ghost_1 = ghost_record(0xC0, 239, 2);
+        let uid_only = record(3, 0xC2, 77, 11, 16, 3);
         let sprite_grid_wrong_uid = record(3, 2, 239, 200, 200, 4);
-        let uid_sprite_wrong_grid = record(3, 0xF1, 239, 200, 201, 5);
-        let ghost_5 = ghost_record(0xF5, 240, 6);
-        let flags_zero = record(0, 0xF3, 240, 200, 200, 7);
+        let uid_sprite_wrong_grid = record(3, 0xC1, 239, 200, 201, 5);
+        let ghost_5 = ghost_record(0xC5, 240, 6);
+        let flags_zero = record(0, 0xC3, 240, 200, 200, 7);
         let player_like = record(0x23, 0x00, 240, 8, 14, 8);
-        let ghost_special = record(0x23, 0xF0, 239, 200, 200, 9);
-        let uid_low_edge = record(3, 0xEF, 240, 200, 200, 10);
-        let uid_high_edge = record(3, 0xF6, 240, 200, 200, 11);
-        let sprite_edge = record(3, 0xF0, 241, 200, 200, 12);
+        let ghost_special = record(0x23, 0xC0, 239, 200, 200, 9);
+        let uid_low_edge = record(3, 0xBF, 240, 200, 200, 10);
+        let uid_high_edge = record(3, 0xC6, 240, 200, 200, 11);
+        let sprite_edge = record(3, 0xC0, 241, 200, 200, 12);
 
         let mut save = build_save(&[
             kept_0,
@@ -831,10 +831,10 @@ mod tests {
     fn clean_leaves_no_ghost_image_untouched() {
         let mut save = build_save(&[
             record(3, 2, 77, 11, 16, 1),
-            record(3, 0xF2, 77, 11, 16, 2), // uid only
+            record(3, 0xC2, 77, 11, 16, 2), // uid only
             record(3, 2, 240, 200, 200, 3), // sprite + grid, normal uid
-            record(3, 0xF0, 240, 200, 201, 4), // uid + sprite, normal grid
-            record(0, 0xF0, 240, 200, 200, 5), // flags 0
+            record(3, 0xC0, 240, 200, 201, 4), // uid + sprite, normal grid
+            record(0, 0xC0, 240, 200, 200, 5), // flags 0
         ]);
         let before = save.clone();
         let report = clean_ghosts(&mut save).expect("clean must succeed with no ghosts");
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn clean_refuses_invalid_save_unchanged() {
-        let valid = build_save(&[ghost_record(0xF0, 239, 2)]);
+        let valid = build_save(&[ghost_record(0xC0, 239, 2)]);
 
         // Bad seal binding.
         let mut bad_seal = valid.clone();

@@ -4,8 +4,12 @@
 //! one output image of the same length. The zone event archive (`/a/1/2/6.narc` in the games'
 //! naming, found through the FNT by path) is parsed out of the ROM, each zone event file gets six
 //! ghost NPC entries appended after its own NPC section, the archive is rebuilt and placed in the
-//! padding after the ROM's last file, aligned to 0x200. The archive's FAT entry, the header's
+//! padding after every region the ROM already uses (FAT files, header-region binaries, DSi extended
+//! header regions and the used sizes), aligned to 0x200. The archive's FAT entry, the header's
 //! used-ROM-size when the new end goes past it, and the header checksum are updated.
+//!
+//! The patched image is meant for **DS mode**: it moves/edits the NTR content, so the DSi
+//! extended-header digests/hashes no longer match (the DSi regions themselves are left intact).
 //!
 //! See [`super::ghosts`] for the ghost entries themselves.
 
@@ -143,8 +147,7 @@ pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
     }
     let rebuilt = rebuild_narc(original, &blocks, &rebuilt_files)?;
     let fat = names::nds_fat(rom)?;
-    let last_end = occupied_end(rom, fat)?;
-    let (start, end) = place_archive(last_end, rebuilt.len(), rom.len())?;
+    let (start, end) = place_archive(rom, fat, archive.fat_at, archive.start, rebuilt.len())?;
     let mut image = rom.to_vec();
     image[start..end].copy_from_slice(&rebuilt);
     put_u32(&mut image, archive.fat_at, start as u32);
@@ -353,27 +356,6 @@ fn rebuild_narc(
     Ok(out)
 }
 
-/// The end of the last file in a FAT `(offset, size)` pair.
-fn last_file_end(rom: &[u8], fat: (usize, usize)) -> Result<usize, String> {
-    let (at, len) = fat;
-    let table = at
-        .checked_add(len)
-        .and_then(|end| rom.get(at..end))
-        .ok_or("the FAT runs past the end of the ROM")?;
-    let mut max_end = 0usize;
-    for entry in table.as_chunks::<8>().0 {
-        let end = u32_at(entry, 4) as usize;
-        max_end = max_end.max(end);
-    }
-    if max_end > rom.len() {
-        return Err(format!(
-            "the FAT names a file past the end of the ROM (0x{max_end:X} > 0x{:X})",
-            rom.len()
-        ));
-    }
-    Ok(max_end)
-}
-
 /// Header fields (offset, size) of the regions a ROM holds outside the FAT: the ARM9 and ARM7
 /// binaries, their overlay tables, the FNT and the FAT themselves.
 const HEADER_REGIONS: [(usize, usize); 6] =
@@ -384,55 +366,188 @@ const BANNER_MAX_LEN: usize = 0x23C0;
 /// The RSA signature NDS ROMs keep right after the used size the header declares.
 const RSA_SIGNATURE_LEN: usize = 0x88;
 
-/// The end of everything the ROM already uses: every FAT file, every region the header points at
-/// (on Boundless Black 2 the ARM9 binary lies after the last FAT file), the banner, and the used
-/// size the header declares plus the RSA signature after it. The padding starts after this.
-fn occupied_end(rom: &[u8], fat: (usize, usize)) -> Result<usize, String> {
-    let mut end = last_file_end(rom, fat)?;
+/// The NDS header's unit code: bit 1 marks a DSi-enhanced/exclusive ROM.
+const HEADER_UNIT_CODE: usize = 0x12;
+const DSI_UNIT_BIT: u8 = 0x02;
+/// The DSi header's TWL ROM region start, in 0x80000-byte units: reads at or above it are
+/// redirected in DS mode, so the patched image must stay below it.
+const HEADER_DSI_REGION_START: usize = 0x92;
+const DSI_REGION_UNIT: usize = 1 << 19;
+/// Header + secure area: always occupied.
+const HEADER_SECURE_END: usize = 0x4000;
+/// DSi storage regions (offset, size fields); the NTR digest area (0x1E0/0x1E4) is a hash range
+/// over the NTR content, not storage, and is intentionally not occupied.
+const DSI_STORAGE_REGIONS: [(usize, usize); 7] = [
+    (0x1C0, 0x1CC), // ARM9i
+    (0x1D0, 0x1DC), // ARM7i
+    (0x1E8, 0x1EC), // TWL digest area
+    (0x1F0, 0x1F4), // sector hashtable
+    (0x1F8, 0x1FC), // block hashtable
+    (0x220, 0x224), // modcrypt area 1
+    (0x228, 0x22C), // modcrypt area 2
+];
+
+/// Where the patched image can be read: in DS mode an enhanced ROM's cart interface redirects
+/// reads at or above `DSiRegionStart << 19`; ordinary ROMs are readable to the image end.
+fn readable_limit(rom: &[u8]) -> usize {
+    let unit = rom.get(HEADER_UNIT_CODE).copied().unwrap_or(0);
+    if unit & DSI_UNIT_BIT != 0 {
+        let units = rom
+            .get(HEADER_DSI_REGION_START..HEADER_DSI_REGION_START + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+            .unwrap_or(0);
+        if units != 0 {
+            return units.saturating_mul(DSI_REGION_UNIT).min(rom.len());
+        }
+    }
+    rom.len()
+}
+
+/// The occupied intervals of the ROM below `limit`: the header/secure area, every FAT file except
+/// the zone events archive itself, the NTR header regions and banner, the NTR used-size RSA
+/// signature, and for DSi headers the DSi storage regions.
+fn occupied_intervals(
+    rom: &[u8],
+    fat: (usize, usize),
+    archive_fat_at: usize,
+    limit: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut add = |start: usize, len: usize| {
+        if len == 0 || start >= limit {
+            return;
+        }
+        let end = start.saturating_add(len).min(limit);
+        if end > start {
+            out.push((start, end));
+        }
+    };
+    add(0, HEADER_SECURE_END);
+    let (at, len) = fat;
+    let table = at
+        .checked_add(len)
+        .and_then(|end| rom.get(at..end))
+        .ok_or("the FAT runs past the end of the ROM")?;
+    for (index, entry) in table.as_chunks::<8>().0.iter().enumerate() {
+        let start = u32_at(entry, 0) as usize;
+        let end = u32_at(entry, 4) as usize;
+        if end > rom.len() {
+            return Err(format!(
+                "the FAT names a file past the end of the ROM (0x{end:X} > 0x{:X})",
+                rom.len()
+            ));
+        }
+        if at + index * 8 == archive_fat_at {
+            continue;
+        }
+        if end > start {
+            add(start, end - start);
+        }
+    }
     let field = |at: usize| -> usize { rom.get(at..at + 4).map_or(0, |b| u32_at(b, 0) as usize) };
     for (offset, size) in HEADER_REGIONS {
-        let (at, len) = (field(offset), field(size));
+        let (start, len) = (field(offset), field(size));
         if len > 0 {
-            end = end.max(at.saturating_add(len));
+            if start.saturating_add(len) > rom.len() {
+                return Err(format!(
+                    "the header names data past the end of the ROM (0x{:X} > 0x{:X})",
+                    start.saturating_add(len), rom.len()
+                ));
+            }
+            add(start, len);
         }
     }
     let banner = field(HEADER_BANNER);
     if banner != 0 {
-        end = end.max(banner.saturating_add(BANNER_MAX_LEN));
+        add(banner, BANNER_MAX_LEN);
     }
-    if end > rom.len() {
-        return Err(format!(
-            "the header names data past the end of the ROM (0x{end:X} > 0x{:X})",
-            rom.len()
-        ));
-    }
-    // A ROM trimmed right after its used size has no room for the signature in the image: then
-    // there is no padding at all, which `place_archive` reports.
     let used = field(HEADER_USED_SIZE);
     if used != 0 {
-        end = end.max(used.saturating_add(RSA_SIGNATURE_LEN).min(rom.len()));
+        if used > rom.len() {
+            return Err(format!(
+                "the header names data past the end of the ROM (0x{used:X} > 0x{:X})",
+                rom.len()
+            ));
+        }
+        add(used, RSA_SIGNATURE_LEN);
     }
-    Ok(end)
+    let unit = rom.get(HEADER_UNIT_CODE).copied().unwrap_or(0);
+    if unit & DSI_UNIT_BIT != 0 {
+        for (offset, size) in DSI_STORAGE_REGIONS {
+            let (start, len) = (field(offset), field(size));
+            if len > 0 {
+                if start.saturating_add(len) > rom.len() {
+                    return Err(format!(
+                        "the header names data past the end of the ROM (0x{:X} > 0x{:X})",
+                        start.saturating_add(len), rom.len()
+                    ));
+                }
+                add(start, len);
+            }
+        }
+    }
+    out.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+    for (start, end) in out {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Ok(merged)
 }
 
-/// Where the rebuilt archive goes: aligned to 0x200 after `last_end`, failing with the sizes when
-/// the ROM padding cannot hold it.
-fn place_archive(last_end: usize, archive_len: usize, image_len: usize) -> Result<(usize, usize), String> {
-    let start = last_end
-        .checked_add(PLACEMENT_ALIGN - 1)
-        .map(|end| end & !(PLACEMENT_ALIGN - 1))
-        .ok_or("the ROM is too large to place the patched zone events archive")?;
-    let end = start
-        .checked_add(archive_len)
-        .filter(|end| *end <= image_len)
-        .ok_or_else(|| {
-            format!(
-                "the ROM has too little padding after its last file (0x{last_end:X}): the patched \
-                 zone events archive needs 0x{archive_len:X} bytes at 0x{start:X} but the image \
-                 ends at 0x{image_len:X}"
-            )
-        })?;
-    Ok((start, end))
+/// Place the rebuilt archive in the first 0x200-aligned free interval below the readable limit that
+/// fits it, preferring the archive's own original slot when the rebuilt archive still fits there.
+/// Fails with the sizes when no free interval can hold it; the old archive's bytes may stay.
+fn place_archive(
+    rom: &[u8],
+    fat: (usize, usize),
+    archive_fat_at: usize,
+    old_start: usize,
+    archive_len: usize,
+) -> Result<(usize, usize), String> {
+    let limit = readable_limit(rom);
+    let occupied = occupied_intervals(rom, fat, archive_fat_at, limit)?;
+    let align_up = |value: usize| -> Option<usize> {
+        value
+            .checked_add(PLACEMENT_ALIGN - 1)
+            .map(|end| end & !(PLACEMENT_ALIGN - 1))
+    };
+    let fits_free = |start: usize, end_limit: usize| -> Option<usize> {
+        if !start.is_multiple_of(PLACEMENT_ALIGN) {
+            return None;
+        }
+        let end = start.checked_add(archive_len)?;
+        (end <= end_limit).then_some(end)
+    };
+    // Prefer the original archive slot if the rebuilt archive fits there without hitting anything
+    // else (the old archive itself is not in `occupied`).
+    if let Some(end) = fits_free(old_start, limit)
+        && !occupied
+            .iter()
+            .any(|(start, end_occ)| old_start < *end_occ && *start < end)
+    {
+        return Ok((old_start, end));
+    }
+    let mut cursor = 0usize;
+    for (start, end) in occupied.iter().copied().chain(std::iter::once((limit, limit))) {
+        if start > cursor
+            && let Some(aligned) = align_up(cursor)
+            && let Some(fit_end) = fits_free(aligned, start)
+        {
+            return Ok((aligned, fit_end));
+        }
+        cursor = cursor.max(end);
+    }
+    Err(format!(
+        "no free space below 0x{limit:X} for the patched zone events archive: it needs \
+         0x{archive_len:X} bytes aligned to 0x{PLACEMENT_ALIGN:X}, and every gap the ROM's \
+         occupied regions leave is too small"
+    ))
 }
 
 /// The NDS header checksum at `0x15E`: CRC-16/MODBUS (reflected poly 0xA001, init 0xFFFF, no final
@@ -597,12 +712,12 @@ mod tests {
             fnt[slot * 8..slot * 8 + 4].copy_from_slice(&(at as u32).to_le_bytes());
             fnt[slot * 8 + 4..slot * 8 + 6].copy_from_slice(&file_id.to_le_bytes());
         }
-        let fnt_at = 0x200usize;
+        let fnt_at = 0x4000usize;
         let fat_at = fnt_at + fnt_size;
         let fat_size = 3 * 8;
-        let data_at = 0x300usize;
+        let data_at = 0x4100usize;
         let dummy = b"file0";
-        let archive_at = 0x400usize;
+        let archive_at = 0x5000usize;
         let archive_end = archive_at + archive.len();
         let tail = b"tail-file";
         let tail_end = tail_at + tail.len();
@@ -642,17 +757,17 @@ mod tests {
     }
 
     fn sample_rom(used_size: u32) -> Vec<u8> {
-        build_rom(&sample_files(), 0x2000, 0x4000, used_size)
+        build_rom(&sample_files(), 0x6000, 0x8000, used_size)
     }
 
     // ---------------------------------------------------------------- rules
 
     #[test]
-    fn an_unchanged_archive_rebuilds_byte_identically() {
-        // Only files the patcher skips: the rebuilt archive must be the same bytes as the old one,
-        // even though it moved to the padding.
+    fn an_unchanged_archive_reuses_its_original_slot_byte_identically() {
+        // Only files the patcher skips: the rebuilt archive is the same length as the old one, so
+        // it fits its own slot and stays there byte-identically.
         let files = vec![vec![0, 0, 0, 0], vec![0u8; 16]];
-        let rom = build_rom(&files, 0x2000, 0x4000, 0x2010);
+        let rom = build_rom(&files, 0x6000, 0x8000, 0x4010);
         let old = names::nds_file(&rom, ZONE_EVENTS_PATH)
             .expect("read")
             .expect("the zone archive")
@@ -660,17 +775,17 @@ mod tests {
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.zones_patched, 0);
         assert_eq!(patched.report.skipped_not_event, vec![0, 1]);
-        assert_ne!(patched.report.new_archive, patched.report.old_archive);
+        assert_eq!(patched.report.new_archive, patched.report.old_archive);
         let new = names::nds_file(&patched.image, ZONE_EVENTS_PATH)
             .expect("read")
-            .expect("the moved zone archive")
+            .expect("the zone archive")
             .to_vec();
         assert_eq!(new, old, "no zone changed, so the rebuilt archive is identical");
     }
 
     #[test]
     fn every_zone_gets_the_six_ghost_entries_and_keeps_the_rest_intact() {
-        let rom = sample_rom(0x2010);
+        let rom = sample_rom(0x5000);
         let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.files, 3);
@@ -705,12 +820,12 @@ mod tests {
                 "zone {index}: BG and existing NPC bytes intact"
             );
             let expected = [
-                expected_ghost(0xf0, 239),
-                expected_ghost(0xf1, 240),
-                expected_ghost(0xf2, 239),
-                expected_ghost(0xf3, 240),
-                expected_ghost(0xf4, 239),
-                expected_ghost(0xf5, 240),
+                expected_ghost(0xc0, 239),
+                expected_ghost(0xc1, 240),
+                expected_ghost(0xc2, 239),
+                expected_ghost(0xc3, 240),
+                expected_ghost(0xc4, 239),
+                expected_ghost(0xc5, 240),
             ];
             for (slot, bytes) in expected.iter().enumerate() {
                 let at = npc_end + slot * ZONE_NPC_SIZE;
@@ -735,17 +850,41 @@ mod tests {
         }
     }
 
+    /// Every byte outside the new archive, the archive's FAT entry and the header used-size /
+    /// checksum fields must stay identical to the source ROM.
+    fn assert_only_patch_bytes_changed(rom: &[u8], patched: &PatchedRom, fat_at: usize) {
+        let (new_start, new_end) = patched.report.new_archive;
+        let mut ranges = vec![
+            (0usize, 0x80usize),
+            (0x84, 0x15e),
+            (0x160, fat_at),
+            (fat_at + 8, new_start),
+            (new_end, rom.len()),
+        ];
+        ranges.sort_unstable();
+        for (start, end) in ranges {
+            if start < end {
+                assert_eq!(
+                    &patched.image[start..end],
+                    &rom[start..end],
+                    "bytes 0x{start:X}..0x{end:X} changed outside the allowed patch ranges"
+                );
+            }
+        }
+    }
+
     #[test]
-    fn the_archive_moves_to_aligned_padding_and_the_fat_and_header_are_updated() {
-        let rom = sample_rom(0x800);
+    fn the_archive_moves_to_the_first_fitting_free_gap_and_updates_fat_and_header() {
+        // Tail right after the old archive makes its slot too small for the grown archive; the
+        // first gap after the FAT's data file is too small too (used size + RSA sits at 0x4200).
+        let rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4200);
         let old = names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap();
-        let tail_end = 0x2000 + b"tail-file".len();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.file_id, old.id);
         assert_eq!(patched.report.old_archive, (old.start, old.end));
         let (start, end) = patched.report.new_archive;
         assert_eq!(start % 0x200, 0, "aligned to 0x200");
-        assert_eq!(start, (tail_end + 0x1ff) & !0x1ff, "placed after the last file");
+        assert_eq!(start, 0x4400, "first aligned position after the occupied RSA signature");
         assert_eq!(patched.image.len(), rom.len(), "never grows the image");
 
         let moved = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH)
@@ -754,47 +893,118 @@ mod tests {
         assert_eq!((moved.start, moved.end), (start, end));
         assert_eq!(moved.id, old.id);
         assert_eq!(moved.fat_at, old.fat_at, "same FAT entry");
-        let rebuilt = &patched.image[start..end];
-        assert_eq!(rebuilt, names::nds_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap());
-        assert_eq!(&patched.image[old.start..old.end], &rom[old.start..old.end], "old archive untouched");
-        assert_eq!(&patched.image[moved.fat_at..moved.fat_at + 8], &[start as u8, (start >> 8) as u8, (start >> 16) as u8, (start >> 24) as u8, end as u8, (end >> 8) as u8, (end >> 16) as u8, (end >> 24) as u8]);
-
+        assert_eq!(
+            &patched.image[moved.fat_at..moved.fat_at + 8],
+            &[
+                start as u8,
+                (start >> 8) as u8,
+                (start >> 16) as u8,
+                (start >> 24) as u8,
+                end as u8,
+                (end >> 8) as u8,
+                (end >> 16) as u8,
+                (end >> 24) as u8
+            ]
+        );
         let used = u32::from_le_bytes(patched.image[0x80..0x84].try_into().unwrap());
         assert_eq!(used as usize, end, "used size raised to the new end");
         assert!(patched.report.used_size_updated);
-
-        // The archive never goes inside the used size the header declares (that is where data the
-        // FAT does not list lives, e.g. the ARM9 binary on Boundless): it always lands after it and
-        // the used size is raised.
-        assert!(start >= 0x800 + 0x88, "archive after the old used size and its signature");
+        assert_only_patch_bytes_changed(&rom, &patched, old.fat_at);
     }
 
     #[test]
-    fn the_archive_never_lands_on_the_arm9_binary_after_the_last_fat_file() {
-        // As on Boundless Black 2: ARM9 lies after the last FAT file, inside the "padding".
-        let mut rom = sample_rom(0x2600);
-        let (arm9_at, arm9_len) = (0x2200usize, 0x300usize);
+    fn a_gap_smaller_than_the_archive_is_skipped() {
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4010);
+        // Block the large gap before the old archive with ARM9; the earlier gap is too small.
+        let arm9_at = 0x4200usize;
+        let arm9_len = 0xE00usize;
         rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
         rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
         rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
-        let crc = header_crc16(&rom[..0x15e]);
-        rom[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+        fix_header_crc(&mut rom);
         let patched = patch_rom(&rom).expect("patch");
-        let (start, _end) = patched.report.new_archive;
-        assert!(start >= arm9_at + arm9_len, "archive at 0x{start:X} overlaps ARM9 0x{arm9_at:X}..");
-        assert!(
-            patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9),
-            "the ARM9 bytes are untouched"
-        );
+        assert_eq!(patched.report.new_archive.0, 0x5200, "gap after the tail file");
+        assert!(patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9));
+        assert_only_patch_bytes_changed(&rom, &patched, names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().fat_at);
     }
 
     #[test]
-    fn the_archive_goes_after_the_used_rom_size_the_header_declares() {
-        // Data the FAT does not list (e.g. the RSA signature) lives up to the used size.
-        let rom = sample_rom(0x2A00);
+    fn the_rsa_signature_after_the_used_size_is_kept_clear() {
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x8000, 0x4010);
+        let arm9_at = 0x4200usize;
+        let arm9_len = 0xE00usize;
+        rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
+        rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
+        // The used-size RSA signature occupies 0x5200..0x5288, blocking the first post-tail slot.
+        rom[0x80..0x84].copy_from_slice(&0x5200u32.to_le_bytes());
+        fix_header_crc(&mut rom);
         let patched = patch_rom(&rom).expect("patch");
-        let (start, _end) = patched.report.new_archive;
-        assert!(start >= 0x2A00, "archive at 0x{start:X} before the used size 0x2A00");
+        assert_eq!(patched.report.new_archive.0, 0x5400);
+        assert_eq!(&patched.image[0x5200..0x5288], &rom[0x5200..0x5288]);
+    }
+
+    #[test]
+    fn a_rom_with_no_free_gap_that_fits_is_refused() {
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x5200, 0x4010);
+        let arm9_at = 0x4200usize;
+        let arm9_len = 0xE00usize;
+        rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
+        rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
+        rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
+        fix_header_crc(&mut rom);
+        let err = patch_rom(&rom).expect_err("no gap fits");
+        assert!(err.contains("no free space"), "clear error, got: {err}");
+        assert!(err.contains("0x"), "mentions the sizes, got: {err}");
+    }
+
+    fn fix_header_crc(rom: &mut [u8]) {
+        let crc = header_crc16(&rom[..0x15e]);
+        rom[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn put_region(rom: &mut [u8], offset_at: usize, size_at: usize, at: usize, len: usize, fill: u8) {
+        rom[offset_at..offset_at + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        rom[size_at..size_at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        rom[at..at + len].fill(fill);
+    }
+
+    #[test]
+    fn a_dsi_rom_places_the_archive_below_the_readable_limit_in_an_earlier_gap() {
+        // DSiRegionStart=1 -> DSiBase=0x80000. Everything below the limit is occupied except the
+        // earlier gap 0x4105..0x5100; the large free space above 0x80000 is unreadable in DS mode.
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x90000, 0x4010);
+        rom[0x12] = 2; // DSi-enhanced
+        rom[0x92..0x94].copy_from_slice(&1u16.to_le_bytes()); // DSiBase = 0x80000
+        let arm9_at = 0x5200usize;
+        let arm9_len = 0x7AE00usize;
+        rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
+        rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
+        rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
+        fix_header_crc(&mut rom);
+        let patched = patch_rom(&rom).expect("patch");
+        let (start, end) = patched.report.new_archive;
+        assert!(start < 0x80000, "archive at 0x{start:X} is at/above DSiBase");
+        assert_eq!(start, 0x4200, "placed in the earlier gap between files");
+        assert!(end <= 0x5100);
+        assert!(patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9));
+        assert_only_patch_bytes_changed(&rom, &patched, names::nds_rom_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().fat_at);
+    }
+
+    #[test]
+    fn a_non_dsi_rom_ignores_the_extended_regions_and_the_dsi_limit() {
+        let mut rom = build_rom(&sample_files(), 0x5100, 0x90000, 0x4010);
+        rom[0x12] = 1; // DS only
+        rom[0x92..0x94].copy_from_slice(&1u16.to_le_bytes());
+        let arm9_at = 0x4200usize;
+        let arm9_len = 0xE00usize;
+        rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
+        rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
+        rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
+        // A DSi-only region below the "limit": ignored for a non-DSi header.
+        put_region(&mut rom, 0x1C0, 0x1CC, 0x5200, 0x100, 0x77);
+        fix_header_crc(&mut rom);
+        let patched = patch_rom(&rom).expect("patch");
+        assert!(patched.report.new_archive.0 >= 0x80000 || patched.report.new_archive.0 == 0x5200);
     }
 
     #[test]
@@ -817,19 +1027,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rom_without_enough_padding_is_refused() {
-        // The tail file ends 0x200a, the new archive needs more than 0x1ff6 bytes... make the image
-        // end right after the tail so the aligned placement cannot fit.
-        let files = sample_files();
-        let rom = build_rom(&files, 0x2000, 0x2010, 0x2010);
-        let err = patch_rom(&rom).expect_err("no room");
-        assert!(err.contains("padding"), "clear error, got: {err}");
-        assert!(err.contains("0x"), "mentions the sizes, got: {err}");
-    }
-
-    #[test]
     fn patching_an_already_patched_rom_is_refused() {
-        let rom = sample_rom(0x2010);
+        let rom = sample_rom(0x5000);
         let patched = patch_rom(&rom).expect("first patch");
         let err = patch_rom(&patched.image).expect_err("second patch");
         assert!(err.contains("already patched"), "clear error, got: {err}");
@@ -841,11 +1040,11 @@ mod tests {
             (0..250u16).map(|i| (0x100 + i, 77, 1, 1)).collect();
         let files = vec![
             zone_file(1, &[(2, 77, 11, 16)], 0, 0, b"a"),
-            zone_file(0, &[(0xf0, 12, 1, 1)], 0, 0, b"uid-conflict"),
+            zone_file(0, &[(0xc0, 12, 1, 1)], 0, 0, b"uid-conflict"),
             zone_file(0, &full, 0, 0, b"full"),
             zone_file(0, &[(3, 78, 4, 4)], 0, 0, b"ok"),
         ];
-        let rom = build_rom(&files, 0x4000, 0x8000, 0x4010);
+        let rom = build_rom(&files, 0x8000, 0x10000, 0x4010);
         let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.zones_patched, 2);
@@ -864,7 +1063,7 @@ mod tests {
     fn the_ghost_table_matches_the_appended_entries() {
         assert_eq!(GHOST_SLOTS.len(), 6);
         for (slot, ghost) in GHOST_SLOTS.iter().enumerate() {
-            assert_eq!(ghost.uid, 0xf0 + slot as u16);
+            assert_eq!(ghost.uid, 0xc0 + slot as u16);
             assert_eq!(ghost.friend_slot, (slot / 2) as u8);
             assert_eq!(ghost.sprite, if slot % 2 == 0 { 239 } else { 240 });
             assert_eq!(ghost.sentinel, (SENTINEL_X, SENTINEL_Z));
@@ -890,6 +1089,20 @@ mod tests {
         );
 
         let patched = patch_rom(&rom).expect("patch the real ROM");
+        let dsi_base = (u16::from_le_bytes(rom[0x92..0x94].try_into().unwrap()) as usize) << 19;
+        assert_eq!(rom[0x12], 2, "Boundless Black 2 is a DSi-enhanced ROM");
+        assert_eq!(dsi_base, 0x1DB00000, "DS-mode readable limit");
+        assert!(
+            patched.report.new_archive.0 < dsi_base,
+            "archive at 0x{:X} is at/above DSiBase 0x{dsi_base:X}",
+            patched.report.new_archive.0
+        );
+        let occupied = occupied_intervals(&rom, names::nds_fat(&rom).unwrap(), archive.fat_at, dsi_base).unwrap();
+        let (start_occ, end_occ) = patched.report.new_archive;
+        assert!(
+            occupied.iter().all(|&(s, e)| end_occ <= s || e <= start_occ),
+            "new archive overlaps an occupied interval"
+        );
         assert_eq!(patched.report.file_id, 473);
         assert_eq!(patched.report.files, 881);
         assert_eq!(patched.report.zones_patched, 880, "all but the four-byte empty file 615");
@@ -931,5 +1144,24 @@ mod tests {
         let moved = names::nds_rom_file(&patched.image, ZONE_EVENTS_PATH).unwrap().unwrap();
         assert_eq!(moved.start % 0x200, 0);
         assert_eq!((moved.start, moved.end), patched.report.new_archive);
+
+        // Every byte outside the header used-size + checksum fields, the archive's FAT entry and
+        // the new archive range stays identical to the source ROM.
+        let (new_start, new_end) = patched.report.new_archive;
+        let fat_entry = archive.fat_at;
+        let same_ranges = [
+            (0usize, 0x80usize),
+            (0x84, 0x15e),
+            (0x160, fat_entry),
+            (fat_entry + 8, new_start),
+            (new_end, rom.len()),
+        ];
+        for (start, end) in same_ranges {
+            assert_eq!(
+                &patched.image[start..end],
+                &rom[start..end],
+                "bytes 0x{start:X}..0x{end:X} changed outside the allowed patch ranges"
+            );
+        }
     }
 }
