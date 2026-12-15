@@ -14,6 +14,7 @@ use super::ram::{self, PartyLayout};
 use super::report;
 use super::{ram_view, write_ram};
 use crate::hub::Hub;
+use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
 use crate::trade::executor::{self, Plan, RamAccess};
 use crate::trade::journal::{Entry, Journal, JournalPhase};
 use crate::trade::protocol::{self, Action, Effect, Engine, Mon, TradeView};
@@ -43,7 +44,9 @@ pub struct TradeRuntime {
     game_code: Vec<u8>,
     battle: Option<ryu_core::battle::BattleFlag>,
     tables: Option<Value>,
-    reconciled: bool,
+    stable: StableGate,
+    enforcer: Enforcer,
+    save_gate: SaveGate,
     pages_seen: u64,
     started: Instant,
 }
@@ -74,22 +77,25 @@ impl TradeRuntime {
             game_code,
             battle,
             tables,
-            reconciled: false,
+            stable: StableGate::new(),
+            enforcer: Enforcer::new(),
+            save_gate: SaveGate::new(),
             pages_seen: 0,
             started: Instant::now(),
         }
     }
 
     /// One tick of the emulator loop: take relay trade texts and page actions, tick the protocol,
-    /// reconcile once in the overworld, write confirmed trades when safe, and send the page the
-    /// trades snapshot when it connects. Returns `true` when the reporter should re-read the game.
+    /// enforce unsaved journal entries and write confirmed trades only in a stable overworld, settle
+    /// battery saves, and send the page the trades snapshot when it connects. Returns `true` when
+    /// the reporter should re-read the game.
     pub fn pump(
         &mut self,
         emu: &mut Emulator,
         feed: &mut Option<Feed>,
         hub: &Hub,
         relay_texts: Vec<String>,
-        _frame: u64,
+        frame: u64,
     ) -> bool {
         let now = self.started.elapsed();
         let mut refresh = false;
@@ -108,19 +114,23 @@ impl TradeRuntime {
         let effects = self.engine.tick(now);
         self.publish(hub, effects);
 
-        if !self.reconciled
-            && executor::safe_to_write(
-                ram_view(emu).data,
-                self.layout,
-                &self.game_code,
-                self.battle.as_ref(),
-            )
-            .is_ok()
-        {
-            self.reconciled = true;
-            refresh |= self.reconcile(emu, feed);
+        let stable = self.stable.observe(
+            frame,
+            ram_view(emu).data,
+            self.layout,
+            &self.game_code,
+            self.battle.as_ref(),
+        );
+        if stable && self.enforcer.due(frame) {
+            refresh |= self.enforce(emu, feed);
         }
-        refresh |= self.execute_confirmed(emu, feed, hub, now);
+        if stable {
+            refresh |= self.execute_confirmed(emu, feed, hub, now);
+        }
+        let settled = self.save_gate.settle(frame);
+        if !settled.is_empty() {
+            self.settle_saved(emu, settled, hub);
+        }
 
         let pages = hub.page_count();
         if pages != self.pages_seen {
@@ -131,21 +141,65 @@ impl TradeRuntime {
         refresh
     }
 
-    /// A saved battery save reached disk: every written journal entry is now saved.
-    pub fn on_save_written(&mut self, hub: &Hub) {
-        let ids = match self.journal.mark_written_saved() {
-            Ok(ids) => ids,
+    /// A battery-save write reached disk: record which unsaved entries are in the right party
+    /// state now, and let the settle window decide later whether the save is final.
+    pub fn on_battery_save(&mut self, emu: &Emulator, frame: u64) {
+        let entries = match self.journal.entries() {
+            Ok(entries) => entries,
             Err(err) => {
-                eprintln!("trade: cannot mark the journal saved: {err}");
+                eprintln!("trade: cannot read the journal on save: {err}");
                 return;
             }
         };
-        for id in &ids {
-            let effects = self.engine.mark_saved(id);
-            self.publish(hub, effects);
+        let mut eligible = Vec::new();
+        for entry in entries
+            .into_iter()
+            .filter(|entry| entry.phase != JournalPhase::Saved)
+        {
+            match executor::save_eligible(ram_view(emu).data, self.layout, &entry) {
+                Ok(true) => eligible.push(entry.id),
+                Ok(false) => {}
+                Err(err) => eprintln!("trade: cannot check {} on save: {err}", entry.id),
+            }
         }
-        if !ids.is_empty() {
-            eprintln!("trade: saved {}", ids.join(", "));
+        eprintln!(
+            "trade: battery save written at frame {frame}; waiting {SAVE_SETTLE_FRAMES} frames for it to settle ({} eligible)",
+            eligible.len()
+        );
+        self.save_gate.on_write(frame, eligible);
+    }
+
+    /// After the settle window with no further battery-save write, mark the eligible entries saved
+    /// if the party still holds the received PID and not the given PID.
+    fn settle_saved(&mut self, emu: &Emulator, ids: Vec<String>, hub: &Hub) {
+        let entries = match self.journal.entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                eprintln!("trade: cannot read the journal on settle: {err}");
+                return;
+            }
+        };
+        for id in ids {
+            let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.id == id && entry.phase != JournalPhase::Saved)
+            else {
+                continue;
+            };
+            match executor::save_eligible(ram_view(emu).data, self.layout, entry) {
+                Ok(true) => match self.journal.mark(&id, JournalPhase::Saved) {
+                    Ok(()) => {
+                        let effects = self.engine.mark_saved(&id);
+                        self.publish(hub, effects);
+                        eprintln!("trade: saved {id} after the battery save settled");
+                    }
+                    Err(err) => eprintln!("trade: cannot mark {id} saved: {err}"),
+                },
+                Ok(false) => eprintln!(
+                    "trade: {id} not marked saved: the party no longer holds the received Pokémon"
+                ),
+                Err(err) => eprintln!("trade: cannot check {id} on settle: {err}"),
+            }
         }
     }
 
@@ -322,7 +376,7 @@ impl TradeRuntime {
         refresh
     }
 
-    fn reconcile(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>) -> bool {
+    fn enforce(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>) -> bool {
         let entries = match self.journal.entries() {
             Ok(entries) => entries,
             Err(err) => {
@@ -361,7 +415,7 @@ impl TradeRuntime {
                                     entry.id
                                 );
                             }
-                            eprintln!("trade: reconciled {} at 0x{:08X}", entry.id, plan.addr);
+                            eprintln!("trade: enforced {} at 0x{:08X}", entry.id, plan.addr);
                             if let Some(feed) = feed.as_mut() {
                                 feed.forget();
                             }

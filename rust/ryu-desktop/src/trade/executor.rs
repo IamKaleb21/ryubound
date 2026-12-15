@@ -39,13 +39,14 @@ pub fn pid_of(slot: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// The write gate: readable party, overworld (field set up), and known not to be in a battle.
-pub fn safe_to_write(
+/// The per-frame state signature: readable party (pointer and count), known battle off, and a
+/// set-up overworld zone.
+pub(super) fn frame_state(
     ram: &[u8],
     layout: PartyLayout,
     game_code: &[u8],
     battle: Option<&ryu_core::battle::BattleFlag>,
-) -> Result<(), String> {
+) -> Result<(u32, u32, u16), String> {
     let view = RamView::new(ram, RamSource::MemoryMap);
     let dump = ram::read_party(&view, layout)
         .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
@@ -58,10 +59,19 @@ pub fn safe_to_write(
         Some(true) => return Err("the game is in a battle".to_string()),
         None => return Err("the game's battle state is not readable".to_string()),
     }
-    if ryu_core::progress::zone(ram, game_code).is_none() {
-        return Err("the game is not in the overworld yet".to_string());
-    }
-    Ok(())
+    let zone = ryu_core::progress::zone(ram, game_code)
+        .ok_or("the game is not in the overworld yet")?;
+    Ok((dump.ptr, dump.count, zone))
+}
+
+/// The write gate: readable party, overworld (field set up), and known not to be in a battle.
+pub fn safe_to_write(
+    ram: &[u8],
+    layout: PartyLayout,
+    game_code: &[u8],
+    battle: Option<&ryu_core::battle::BattleFlag>,
+) -> Result<(), String> {
+    frame_state(ram, layout, game_code, battle).map(|_| ())
 }
 
 /// Decide whether a confirmed trade may be written now.
@@ -134,6 +144,21 @@ pub fn execute<R: RamAccess>(
     }
     journal.mark(&entry.id, JournalPhase::Written)?;
     Ok(())
+}
+
+/// True when the party holds the received PID and not the given PID: the state a battery save
+/// may commit.
+pub fn save_eligible(ram: &[u8], layout: PartyLayout, entry: &Entry) -> Result<bool, String> {
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = ram::read_party(&view, layout)
+        .map_err(|err| format!("the party is not readable: {}", ram::describe_error(err)))?;
+    if !(1..=6).contains(&dump.count) {
+        return Ok(false);
+    }
+    let active = usize::try_from(dump.count).unwrap_or(0).min(ram::PARTY_SLOT_COUNT);
+    let holds_given = (0..active).any(|i| pid_of(&dump.slots[i]) == Some(entry.given_pid));
+    let holds_received = (0..active).any(|i| pid_of(&dump.slots[i]) == Some(entry.received_pid));
+    Ok(holds_received && !holds_given)
 }
 
 /// If an unsaved journal entry applies to this party, the write that restores the one-for-one

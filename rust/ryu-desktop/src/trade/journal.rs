@@ -134,7 +134,9 @@ impl Journal {
         self.append(&entry)
     }
 
-    /// Mark every `written` entry `saved`; returns their ids.
+    /// Test-only journal primitive: mark every `written` entry `saved`. The runtime marks only the
+    /// ids the save gate and party check allow (`Journal::mark`).
+    #[cfg(test)]
     pub fn mark_written_saved(&self) -> Result<Vec<String>, String> {
         let written: Vec<Entry> = self
             .entries()?

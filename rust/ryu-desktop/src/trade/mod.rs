@@ -1,6 +1,7 @@
 //! Trades between two running games: the pure app<->app protocol, the local journal, received-slot
 //! validation, and the pure write/reconcile plans the emulator thread executes.
 
+pub mod enforce;
 pub mod executor;
 pub mod journal;
 pub mod protocol;

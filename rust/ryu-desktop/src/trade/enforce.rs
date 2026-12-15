@@ -1,0 +1,370 @@
+//! The pure timing gates for trading: a stable overworld before any write, the recurring
+//! enforcement pass while a journal entry is not saved, and the settle window after a battery-save
+//! write before an entry may be marked saved.
+
+use crate::emu::ram::PartyLayout;
+
+/// Emulated frames an overworld state must stay unchanged before a write is allowed (~3 s at
+/// 59.8 fps): the party pointer, party count and zone must hold still, with the battle flag off.
+pub const STABLE_FRAMES: u64 = 180;
+
+/// Emulated frames between enforcement checks while a journal entry is not saved (~2 s).
+pub const ENFORCE_EVERY_FRAMES: u64 = 120;
+
+/// Emulated frames with no further battery-save write before a save counts as settled (~6 s): longer
+/// than `sram::Saver`'s ~5 s periodic check so a still-changing save is written again and restarts
+/// the window.
+pub const SAVE_SETTLE_FRAMES: u64 = 360;
+
+/// The stable-overworld gate: the same per-frame conditions as `safe_to_write`, held unchanged for
+/// [`STABLE_FRAMES`] emulated frames.
+#[derive(Clone, Debug, Default)]
+pub struct StableGate {
+    signature: Option<(u32, u32, u16)>,
+    since: u64,
+}
+
+impl StableGate {
+    #[must_use]
+    pub fn new() -> StableGate {
+        StableGate::default()
+    }
+
+    /// Observe one frame; `true` once the state has been safe and unchanged for the settling time.
+    pub fn observe(
+        &mut self,
+        frame: u64,
+        ram: &[u8],
+        layout: PartyLayout,
+        game_code: &[u8],
+        battle: Option<&ryu_core::battle::BattleFlag>,
+    ) -> bool {
+        let Ok(signature) = super::executor::frame_state(ram, layout, game_code, battle) else {
+            self.signature = None;
+            return false;
+        };
+        if self.signature != Some(signature) {
+            self.signature = Some(signature);
+            self.since = frame;
+            return false;
+        }
+        frame.saturating_sub(self.since) >= STABLE_FRAMES
+    }
+}
+
+/// The recurring enforcement cadence: due on the first stable frame and then every
+/// [`ENFORCE_EVERY_FRAMES`].
+#[derive(Clone, Debug, Default)]
+pub struct Enforcer {
+    next: u64,
+}
+
+impl Enforcer {
+    #[must_use]
+    pub fn new() -> Enforcer {
+        Enforcer::default()
+    }
+
+    /// Whether an enforcement pass is due at `frame`.
+    pub fn due(&mut self, frame: u64) -> bool {
+        if frame < self.next {
+            return false;
+        }
+        self.next = frame.saturating_add(ENFORCE_EVERY_FRAMES);
+        true
+    }
+}
+
+/// Tracks the most recent battery-save write and the journal entries that were eligible (the party
+/// held the received PID and not the given PID) at that write.
+#[derive(Clone, Debug, Default)]
+pub struct SaveGate {
+    last_write: Option<u64>,
+    candidates: Vec<String>,
+}
+
+impl SaveGate {
+    #[must_use]
+    pub fn new() -> SaveGate {
+        SaveGate::default()
+    }
+
+    /// A battery-save write happened at `frame` with these eligible entry ids; a new write restarts
+    /// the settle window.
+    pub fn on_write(&mut self, frame: u64, eligible: Vec<String>) {
+        self.last_write = Some(frame);
+        self.candidates = eligible;
+    }
+
+    /// Once [`SAVE_SETTLE_FRAMES`] passed without another battery-save write, return the candidate
+    /// ids to mark saved.
+    pub fn settle(&mut self, frame: u64) -> Vec<String> {
+        let Some(last) = self.last_write else {
+            return Vec::new();
+        };
+        if frame.saturating_sub(last) < SAVE_SETTLE_FRAMES {
+            return Vec::new();
+        }
+        self.last_write = None;
+        std::mem::take(&mut self.candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emu::ram;
+    use crate::trade::executor::{self, reconcile_plan};
+    use crate::trade::journal::{Entry, JournalPhase};
+    use crate::trade::test_support::slot_bytes;
+
+    const GAME_CODE: &[u8] = b"IMWE";
+    const PTR_A: u32 = 0x0220_0000;
+    const PTR_B: u32 = 0x0224_0000;
+    const ZONE_COPY: u32 = 0x5232C;
+    const BATTLE_AT: u32 = 0x0230_0000;
+
+    fn layout() -> PartyLayout {
+        ram::layout_for_game_code(GAME_CODE)
+    }
+
+    fn battle_flag() -> ryu_core::battle::BattleFlag {
+        ryu_core::battle::BattleFlag {
+            addr: BATTLE_AT,
+            at: BATTLE_AT,
+            bytes: vec![1, 2, 3, 4],
+            overlay: 167,
+            family: "b2w2".into(),
+        }
+    }
+
+    fn off(addr: u32) -> usize {
+        (addr - ram::DS_RAM_START) as usize
+    }
+
+    fn put16(ram_bytes: &mut [u8], addr: u32, value: u16) {
+        ram_bytes[off(addr)..off(addr) + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(ram_bytes: &mut [u8], addr: u32, value: u32) {
+        ram_bytes[off(addr)..off(addr) + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Synthetic main RAM in the overworld at `ptr` with `slots` and `zone`.
+    fn safe_ram(ptr: u32, slots: &[u32], zone: u16) -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; (ram::DS_RAM_END - ram::DS_RAM_START) as usize];
+        put32(&mut ram_bytes, ram::PARTY_PTR_ADDR, ptr);
+        put32(&mut ram_bytes, ptr + layout().count_offset, slots.len() as u32);
+        let slots_base = ptr + layout().slots_offset;
+        for (i, pid) in slots.iter().enumerate() {
+            let bytes = slot_bytes(*pid, 25);
+            let addr = slots_base + i as u32 * ram::PARTY_SLOT_LEN as u32;
+            ram_bytes[off(addr)..off(addr) + 220].copy_from_slice(&bytes);
+        }
+        put16(&mut ram_bytes, ptr + ZONE_COPY + 0x30, zone);
+        ram_bytes
+    }
+
+    fn entry(given_pid: u32, received_pid: u32) -> Entry {
+        Entry {
+            id: "t1".into(),
+            partner: "ana".into(),
+            slot: 0,
+            given_pid,
+            given_bytes: crate::trade::hex_encode(&slot_bytes(given_pid, 25)),
+            received_pid,
+            received_bytes: crate::trade::hex_encode(&slot_bytes(received_pid, 25)),
+            phase: JournalPhase::Written,
+        }
+    }
+
+    #[test]
+    fn stable_gate_waits_for_the_settling_time_and_resets_on_battle() {
+        let ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let flag = battle_flag();
+        let mut gate = StableGate::new();
+        assert!(!gate.observe(0, &ram_bytes, layout(), GAME_CODE, Some(&flag)));
+        assert!(
+            !gate.observe(
+                STABLE_FRAMES - 1,
+                &ram_bytes,
+                layout(),
+                GAME_CODE,
+                Some(&flag)
+            ),
+            "one frame short of the settling time"
+        );
+        assert!(gate.observe(
+            STABLE_FRAMES,
+            &ram_bytes,
+            layout(),
+            GAME_CODE,
+            Some(&flag)
+        ));
+
+        // A battle frame resets the whole window.
+        let mut in_battle = ram_bytes.clone();
+        let at = off(BATTLE_AT);
+        in_battle[at..at + 4].copy_from_slice(&flag.bytes);
+        assert!(!gate.observe(
+            STABLE_FRAMES + 10,
+            &in_battle,
+            layout(),
+            GAME_CODE,
+            Some(&flag)
+        ));
+        assert!(!gate.observe(
+            STABLE_FRAMES + 20,
+            &ram_bytes,
+            layout(),
+            GAME_CODE,
+            Some(&flag)
+        ));
+        assert!(gate.observe(
+            2 * STABLE_FRAMES + 20,
+            &ram_bytes,
+            layout(),
+            GAME_CODE,
+            Some(&flag)
+        ));
+    }
+
+    #[test]
+    fn stable_gate_refuses_changes_even_when_each_frame_alone_looks_safe() {
+        let flag = battle_flag();
+        let ptr_a = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let ptr_b = safe_ram(PTR_B, &[0x1111, 0x2222], 443);
+        let count_three = safe_ram(PTR_A, &[0x1111, 0x2222, 0x3333], 443);
+        let zone_444 = safe_ram(PTR_A, &[0x1111, 0x2222], 444);
+        for frame in [&ptr_a, &ptr_b, &count_three, &zone_444] {
+            assert!(
+                executor::safe_to_write(frame, layout(), GAME_CODE, Some(&flag)).is_ok(),
+                "each single frame is readable and not in battle"
+            );
+        }
+
+        let cases: Vec<(&str, Vec<&Vec<u8>>)> = vec![
+            ("party pointer", vec![&ptr_a, &ptr_b]),
+            ("party count", vec![&ptr_a, &count_three]),
+            ("zone", vec![&ptr_a, &zone_444]),
+        ];
+        for (name, frames) in cases {
+            let mut gate = StableGate::new();
+            let mut ever_stable = false;
+            for frame in 0..STABLE_FRAMES * 4 {
+                let ram_bytes = frames[((frame / 60) as usize) % frames.len()];
+                if gate.observe(frame, ram_bytes, layout(), GAME_CODE, Some(&flag)) {
+                    ever_stable = true;
+                }
+            }
+            assert!(
+                !ever_stable,
+                "{name} changed every 60 frames: the write gate must never settle"
+            );
+        }
+    }
+
+    #[test]
+    fn save_eligibility_requires_the_received_pid_and_not_the_given_one() {
+        let entry = entry(0x1111, 0x9999);
+        let holds_given = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        assert!(
+            !executor::save_eligible(&holds_given, layout(), &entry).expect("readable"),
+            "the party still holds the given PID: never mark saved"
+        );
+        let holds_both = safe_ram(PTR_A, &[0x1111, 0x9999], 443);
+        assert!(
+            !executor::save_eligible(&holds_both, layout(), &entry).expect("readable"),
+            "the given PID is still there"
+        );
+        let holds_received = safe_ram(PTR_A, &[0x9999, 0x2222], 443);
+        assert!(
+            executor::save_eligible(&holds_received, layout(), &entry).expect("readable"),
+            "received present, given gone"
+        );
+        let holds_neither = safe_ram(PTR_A, &[0x2222, 0x3333], 443);
+        assert!(!executor::save_eligible(&holds_neither, layout(), &entry).expect("readable"));
+    }
+
+    #[test]
+    fn saved_waits_for_the_settle_time_without_another_battery_save_write() {
+        let mut gate = SaveGate::new();
+        assert!(gate.settle(1000).is_empty(), "no save write yet");
+
+        gate.on_write(100, vec!["t1".to_string()]);
+        assert!(
+            gate.settle(100 + SAVE_SETTLE_FRAMES - 1).is_empty(),
+            "one frame short of the settle time"
+        );
+        assert_eq!(
+            gate.settle(100 + SAVE_SETTLE_FRAMES),
+            vec!["t1".to_string()]
+        );
+        assert!(gate.settle(100 + SAVE_SETTLE_FRAMES + 100).is_empty());
+
+        // Another battery-save write restarts the window and replaces the candidates.
+        gate.on_write(100, vec!["t1".to_string()]);
+        gate.on_write(200, vec!["t2".to_string()]);
+        assert!(
+            gate.settle(100 + SAVE_SETTLE_FRAMES).is_empty(),
+            "the second write restarted the window"
+        );
+        assert_eq!(
+            gate.settle(200 + SAVE_SETTLE_FRAMES),
+            vec!["t2".to_string()]
+        );
+    }
+
+    #[test]
+    fn saved_is_still_refused_at_settle_time_if_the_party_reverted() {
+        // The gate only hands back candidates; the runtime's save_eligible re-check refuses a
+        // party that went back to the given PID after the save write.
+        let entry = entry(0x1111, 0x9999);
+        let reverted = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        assert!(!executor::save_eligible(&reverted, layout(), &entry).expect("readable"));
+    }
+
+    #[test]
+    fn enforcement_reapplies_after_a_simulated_load_overwrite_on_a_later_tick() {
+        let entry = entry(0x1111, 0x9999);
+        let mut ram_bytes = safe_ram(PTR_A, &[0x1111, 0x2222], 443);
+        let original = ram_bytes.clone();
+        let mut enforcer = Enforcer::new();
+
+        assert!(enforcer.due(0));
+        let plan = reconcile_plan(&ram_bytes, layout(), &entry, None)
+            .expect("no error")
+            .expect("the given PID is present and the received one is absent");
+        let start = off(plan.addr);
+        ram_bytes[start..start + plan.bytes.len()].copy_from_slice(&plan.bytes);
+
+        // A retry before the cadence is not due.
+        assert!(!enforcer.due(ENFORCE_EVERY_FRAMES - 1));
+
+        // The game's Continue load overwrites the primary party with the saved (pre-trade) one.
+        ram_bytes = original;
+        assert!(
+            reconcile_plan(&ram_bytes, layout(), &entry, None)
+                .expect("no error")
+                .is_some(),
+            "after the overwrite the given PID is back"
+        );
+
+        // On a later tick the enforcement pass is due again and re-applies the same write.
+        assert!(enforcer.due(ENFORCE_EVERY_FRAMES));
+        let again = reconcile_plan(&ram_bytes, layout(), &entry, None)
+            .expect("no error")
+            .expect("enforcement is not one-shot: it heals again after the load overwrite");
+        assert_eq!(again.addr, plan.addr);
+        assert_eq!(again.bytes, plan.bytes);
+        assert_eq!(again.bytes, slot_bytes(0x9999, 25));
+        let start = off(again.addr);
+        ram_bytes[start..start + again.bytes.len()].copy_from_slice(&again.bytes);
+        assert!(
+            reconcile_plan(&ram_bytes, layout(), &entry, None)
+                .expect("no error")
+                .is_none(),
+            "once the received PID is in place the pass is idempotent"
+        );
+    }
+}

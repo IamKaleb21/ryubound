@@ -306,7 +306,7 @@ step or an ack; duplicates are ignored by `(id, kind)`; a trade with no progress
 Received bytes must decrypt with a valid checksum (through `ryu-core`'s `party5` reader) and carry
 the announced PID.
 
-### Safety: journal, safe writes, reconcile
+### Safety: journal, stable writes, enforcement
 
 Before any RAM write the trade is appended to `$XDG_DATA_HOME/ryubound/trades.jsonl` (one JSON line
 per event; the latest line per `id` wins):
@@ -317,15 +317,27 @@ per event; the latest line per `id` wins):
 ```
 
 Phases in the journal are `pending` (recorded before the RAM write), `written` (write verified by
-reading the bytes back) and `saved` (the battery save containing the trade was next written to disk
-by `sram::Saver`). The executor writes only when the game is in the overworld with a readable party
-pointer and its battle flag is known to be off, only into the primary party slot
-(`ptr + slots_offset + slot * 220`, never the shadow copy), only if that slot still holds the
-offered PID, and verifies the bytes read back before marking it written; the reporter is told to
-`forget` its cache so the page shows the new team. At session start, once the game is in the
-overworld, each journal entry not `saved` whose party still holds the given PID and does not hold
-the received PID has the received bytes re-applied at the slot holding the given PID and is marked
-`written`; a party that already holds the received PID is never touched.
+reading the bytes back) and `saved` (a battery-save write by `sram::Saver` persisted the party with
+the received PID and not the given PID, and no further battery-save write happened for the settle
+window). An entry that cannot meet that check stays `written` and enforcement keeps going.
+
+A safe state is a **stable overworld**, not merely a readable one: the party pointer, party count and
+zone must stay unchanged and the battle flag must stay off for `STABLE_FRAMES` = 180 emulated frames
+(~3 s at 59.8 fps; `trade/enforce.rs`). Both confirmed writes and enforcement use the same gate. The
+executor writes only into the primary party slot (`ptr + slots_offset + slot * 220`, never the shadow
+copy), only if that slot still holds the offered PID, and verifies the bytes read back before
+marking it written; the reporter is told to `forget` its cache so the page shows the new team.
+
+While any journal entry for the session is not `saved`, enforcement checks every
+`ENFORCE_EVERY_FRAMES` = 120 emulated frames (~2 s) in a stable overworld: if the party holds the
+given PID and not the received PID, it re-applies the received bytes at the slot holding the given
+PID and marks the entry `written`. This is idempotent and keeps running, so a later game load that
+overwrites the primary party is healed again on the next check; a party that already holds the
+received PID, or holds neither PID, is never touched. After a battery-save write, entries whose
+party then holds the received PID and not the given PID are candidates to be marked `saved`; the
+save must settle for `SAVE_SETTLE_FRAMES` = 360 emulated frames (~6 s, longer than `Saver`'s ~5 s
+periodic check) with no further battery-save write, and the party check is repeated at settle time.
+If another battery-save write arrives the window restarts.
 
 Sprites are fetched at runtime by National Dex number from PokeAPI's public sprite tree
 (`raw.githubusercontent.com/PokeAPI/sprites`): generation-vii icons up to #807, then the HOME

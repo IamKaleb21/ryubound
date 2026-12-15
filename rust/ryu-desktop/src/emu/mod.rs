@@ -267,7 +267,6 @@ fn run(
         // None while paused; N frames per displayed one at N× (souldew's turbo steps 2/3/4).
         let steps = playback.frames_per_tick();
 
-        let mut save_written = false;
         for _ in 0..steps {
             emu.run(&inputs);
             frames += 1;
@@ -278,7 +277,11 @@ fn run(
             }
             if let Some(saver) = saver.as_mut() {
                 match saver.tick(&emu, frames) {
-                    Ok(true) => save_written = true,
+                    Ok(true) => {
+                        if let Some(trade) = trade.as_mut() {
+                            trade.on_battery_save(&emu, frames);
+                        }
+                    }
                     Ok(false) => {}
                     Err(err) => eprintln!("battery save: {err}"),
                 }
@@ -333,9 +336,6 @@ fn run(
         if refresh && let Some(feed) = feed.as_mut() {
             feed.read(&emu, frames, hub);
         }
-        if save_written && let Some(trade) = trade.as_mut() {
-            trade.on_save_written(hub);
-        }
         if last_clock_log.elapsed() >= audio::REPORT_EVERY {
             last_clock_log = Instant::now();
             let (fill, stretch) = aural.state();
@@ -359,7 +359,7 @@ fn run(
             Ok(true) => {
                 eprintln!("battery save: written on exit");
                 if let Some(trade) = trade.as_mut() {
-                    trade.on_save_written(hub);
+                    trade.on_battery_save(&emu, frames);
                 }
             }
             Ok(false) => eprintln!("battery save: unchanged; nothing written"),
