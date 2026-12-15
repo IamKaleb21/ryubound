@@ -376,6 +376,35 @@ pub(crate) fn ram_view(emu: &Emulator) -> ram::RamView<'_> {
     }
 }
 
+/// Write `bytes` into DS main RAM at `addr`, through the same memory the reads see (the core's
+/// memory map, or its system RAM as fallback, as [`ram_view`] chooses).
+// Only the Unix control driver writes until the trade executor does.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn write_ram(emu: &mut Emulator, addr: u32, bytes: &[u8]) -> Result<(), String> {
+    let end = u64::from(addr) + bytes.len() as u64;
+    if addr < ram::DS_RAM_START || end > u64::from(ram::DS_RAM_END) {
+        return Err(format!("0x{addr:08X}+{} is outside DS main RAM", bytes.len()));
+    }
+    let at = addr as usize;
+    let region = emu.memory_regions().into_iter().find(|mr| {
+        (mr.select == 0 || at & mr.select != 0) && at >= mr.start && at < mr.start + mr.len
+    });
+    let memory: &mut [u8] = match region {
+        Some(region) => emu
+            .memory_ref_mut(&region, at)
+            .map_err(|err| format!("0x{addr:08X} is not writable: {err:?}"))?,
+        None => emu
+            .system_ram_mut()
+            .get_mut((addr - ram::DS_RAM_START) as usize..)
+            .ok_or_else(|| format!("0x{addr:08X} is past the core's system RAM"))?,
+    };
+    memory
+        .get_mut(..bytes.len())
+        .ok_or_else(|| format!("0x{addr:08X}+{} runs past the mapped RAM", bytes.len()))?
+        .copy_from_slice(bytes);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -90,6 +90,8 @@ ryu-ctl /tmp/ryu.sock quit
 | `shot <png path>` | the game frame as a PNG (never a desktop screenshot) |
 | `state` | contract v2's `me` JSON, read now (see [The messages the binder reads](#the-messages-the-binder-reads)) |
 | `ram <path>` | DS main RAM (4 MB from `0x02000000`) |
+| `peek <addr> <len>` | `len` bytes (1–4096) of main RAM from a hex address, answered as `hex` |
+| `poke <addr> <hex>` | write those bytes (up to 4096) into main RAM; both stay inside `0x02000000..0x02400000` |
 | `save-state <path>` | `retro_serialize` the whole console |
 | `load-state <path>` | `retro_unserialize` it back |
 | `frame` | the frame count |

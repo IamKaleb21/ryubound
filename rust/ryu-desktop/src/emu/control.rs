@@ -37,6 +37,9 @@ use crate::png;
 const TAP_HOLD: u64 = 6;
 const TAP_RELEASE: u64 = 10;
 
+/// The most bytes one `peek` answers or one `poke` writes: a reply stays one short line.
+const MAX_PEEK: usize = 4096;
+
 /// One command of the driver's protocol.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -50,6 +53,10 @@ pub enum Command {
     State,
     /// Write DS main RAM here.
     Ram(PathBuf),
+    /// Answer `len` bytes of DS main RAM from `addr`, as hex.
+    Peek { addr: u32, len: usize },
+    /// Write these bytes into DS main RAM at `addr`.
+    Poke { addr: u32, bytes: Vec<u8> },
     SaveState(PathBuf),
     LoadState(PathBuf),
     Frame,
@@ -102,14 +109,69 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "shot" => Ok(Command::Shot(path("png path")?)),
         "state" => no_more(words).map(|()| Command::State),
         "ram" => Ok(Command::Ram(path("path")?)),
+        "peek" => {
+            let addr = address(name, words.next())?;
+            let len = words
+                .next()
+                .ok_or("peek needs a length: peek <addr> <len>")?
+                .parse::<usize>()
+                .ok()
+                .filter(|len| (1..=MAX_PEEK).contains(len))
+                .ok_or(format!("peek: the length must be 1 to {MAX_PEEK}"))?;
+            no_more(words)?;
+            in_main_ram(name, addr, len)?;
+            Ok(Command::Peek { addr, len })
+        }
+        "poke" => {
+            let addr = address(name, words.next())?;
+            let hex = words.next().ok_or("poke needs bytes: poke <addr> <hex>")?;
+            no_more(words)?;
+            let bytes = hex_bytes(hex).ok_or("poke: the bytes must be an even number of hex digits")?;
+            if bytes.len() > MAX_PEEK {
+                return Err(format!("poke: at most {MAX_PEEK} bytes"));
+            }
+            in_main_ram(name, addr, bytes.len())?;
+            Ok(Command::Poke { addr, bytes })
+        }
         "save-state" => Ok(Command::SaveState(path("path")?)),
         "load-state" => Ok(Command::LoadState(path("path")?)),
         "frame" => no_more(words).map(|()| Command::Frame),
         "quit" => no_more(words).map(|()| Command::Quit),
         other => Err(format!(
-            "unknown command {other:?}: step, tap, shot, state, ram, save-state, load-state, frame, quit"
+            "unknown command {other:?}: step, tap, shot, state, ram, peek, poke, save-state, load-state, frame, quit"
         )),
     }
+}
+
+/// A DS address in hex, with or without `0x`.
+fn address(command: &str, word: Option<&str>) -> Result<u32, String> {
+    let word = word.ok_or_else(|| format!("{command} needs an address: {command} <addr> ..."))?;
+    let digits = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")).unwrap_or(word);
+    u32::from_str_radix(digits, 16).map_err(|_| format!("{command}: {word:?} is not a hex address"))
+}
+
+/// `len` bytes from `addr` lie inside DS main RAM.
+fn in_main_ram(command: &str, addr: u32, len: usize) -> Result<(), String> {
+    let end = u64::from(addr) + len as u64;
+    if addr < ram::DS_RAM_START || end > u64::from(ram::DS_RAM_END) {
+        return Err(format!(
+            "{command}: 0x{addr:08X}+{len} is outside DS main RAM (0x{:08X}..0x{:08X})",
+            ram::DS_RAM_START,
+            ram::DS_RAM_END
+        ));
+    }
+    Ok(())
+}
+
+/// Bytes from an even-length hex string; `None` on anything else.
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// `command` takes no more words.
@@ -209,6 +271,18 @@ impl Session {
             Command::Shot(path) => self.shot(emu, &path),
             Command::State => self.state(emu),
             Command::Ram(path) => self.ram(emu, &path),
+            Command::Peek { addr, len } => {
+                let view = ram_view(emu);
+                view.bytes_at(addr, len)
+                    .map(|bytes| {
+                        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        json!({ "ok": true, "addr": format!("0x{addr:08X}"), "hex": hex })
+                    })
+                    .ok_or_else(|| format!("0x{addr:08X}+{len} is not readable"))
+            }
+            Command::Poke { addr, bytes } => super::write_ram(emu, addr, &bytes).map(|()| {
+                json!({ "ok": true, "addr": format!("0x{addr:08X}"), "bytes": bytes.len() })
+            }),
             Command::SaveState(path) => self.save_state(emu, &path),
             Command::LoadState(path) => self.load_state(emu, &path),
             Command::Frame => Ok(json!({ "ok": true, "frame": self.frame })),
@@ -441,6 +515,39 @@ mod tests {
         );
         assert_eq!(parse("frame"), Ok(Command::Frame));
         assert_eq!(parse("quit"), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn peek_and_poke_take_an_address_and_bytes() {
+        assert_eq!(
+            parse("peek 0x0221a5f0 16"),
+            Ok(Command::Peek { addr: 0x0221_A5F0, len: 16 })
+        );
+        assert_eq!(
+            parse("peek 221A5F0 4"),
+            Ok(Command::Peek { addr: 0x0221_A5F0, len: 4 }),
+            "the 0x is optional"
+        );
+        assert_eq!(
+            parse("poke 0x02000010 0aFF"),
+            Ok(Command::Poke { addr: 0x0200_0010, bytes: vec![0x0A, 0xFF] })
+        );
+    }
+
+    #[test]
+    fn peek_and_poke_stay_inside_ds_main_ram() {
+        assert!(parse("peek").is_err(), "no address");
+        assert!(parse("peek 0x02000000").is_err(), "no length");
+        assert!(parse("peek zz 4").is_err(), "not hex");
+        assert!(parse("peek 0x02000000 0").is_err(), "nothing to read");
+        assert!(parse("peek 0x02000000 4097").is_err(), "over the 4 KiB a reply carries");
+        assert!(parse("peek 0x01FFFFFF 1").is_err(), "below main RAM");
+        assert!(parse("peek 0x023FFFFF 2").is_err(), "past the end of main RAM");
+        assert!(parse("poke 0x02000000").is_err(), "no bytes");
+        assert!(parse("poke 0x02000000 abc").is_err(), "odd hex");
+        assert!(parse("poke 0x02000000 zz").is_err(), "not hex");
+        assert!(parse("poke 0x023FFFFF 0000").is_err(), "past the end of main RAM");
+        assert!(parse("poke 0x02000000 00 11").is_err(), "one hex string");
     }
 
     #[test]
