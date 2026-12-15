@@ -17,8 +17,11 @@ use super::pos::LocalPlayer;
 
 /// The sentinel grid tile (`(200, 200)`).
 pub const SENTINEL_GRID: (u16, u16) = (200, 200);
-/// Frames to wait for the parked ScriptWork to appear after poking the ghost; then restore.
-pub const TRIGGER_WAIT_FRAMES: u64 = 30;
+/// Frames to wait for the trade ScriptWork after poking the ghost (the game starts it the frame
+/// after A, L12); then restore, so a missed interaction never leaves the ghost blocking the tile.
+pub const TRIGGER_WAIT_FRAMES: u64 = 4;
+/// The script id the ROM patch gives ghost NPCs (none: talking to them does nothing).
+pub const GHOST_SCRIPT_ID: u16 = 0;
 /// Frames the in-game negotiation may wait for the friend (~120 s at 60 fps).
 pub const WAIT_TIMEOUT_FRAMES: u64 = 7200;
 /// Frames after VAR_GO=1 during which the received copies are overwritten (the display latches
@@ -237,6 +240,10 @@ pub fn plan_trigger_writes(ram: &[u8], actions: &[TriggerAction]) -> Vec<RamWrit
                     addr: base + OBJECT_GRID_Y,
                     bytes: u32::from(SENTINEL_GRID.1).to_le_bytes().to_vec(),
                 });
+                out.push(RamWrite {
+                    addr: base + OBJECT_SCRIPT_ID,
+                    bytes: GHOST_SCRIPT_ID.to_le_bytes().to_vec(),
+                });
             }
         }
     }
@@ -279,6 +286,39 @@ pub struct GameTradeObs {
     pub prepared: bool,
 }
 
+/// The engine's trades as the bridge sees them. `committed` is true only for a commit the runtime
+/// made durable and the engine acknowledged in this session (`durable`): a journal line that is
+/// readable but whose `sync_all` failed must never start the game's trade.
+pub fn observe_trades(
+    views: Vec<crate::trade::protocol::TradeView>,
+    journal_phase: impl Fn(&str) -> Option<JournalPhase>,
+    durable: &std::collections::HashSet<String>,
+) -> Vec<GameTradeObs> {
+    views
+        .into_iter()
+        .map(|view| {
+            let phase = journal_phase(&view.id);
+            GameTradeObs {
+                committed: durable.contains(&view.id),
+                prepared: matches!(
+                    phase,
+                    Some(
+                        JournalPhase::Prepared
+                            | JournalPhase::Committed
+                            | JournalPhase::Written
+                            | JournalPhase::Saved
+                    )
+                ),
+                id: view.id,
+                partner: view.partner,
+                role: view.role,
+                phase: view.phase,
+                via: view.via,
+            }
+        })
+        .collect()
+}
+
 /// One frame of observations for the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameObservation {
@@ -298,6 +338,9 @@ pub enum GameEffect {
     Answer { id: String, slot: u8 },
     /// The proposer confirms automatically once the partner answered.
     Confirm { id: String },
+    /// The bridge left this trade before the game traded: if it still commits, step 1's executor
+    /// writes it like a Binder trade.
+    Release { id: String },
     /// Cancel the trade before prepare (step 1's cancel rules still apply).
     Cancel { id: String },
     /// VAR_GO=1 was written: start overwriting the received copies with the committed bytes.
@@ -416,10 +459,8 @@ impl GameBridge {
                         .filter(|trade| {
                             trade.partner == friend
                                 && trade.via.as_deref() == Some("game")
-                                && !matches!(
-                                    trade.phase,
-                                    Phase::Declined | Phase::Cancelled | Phase::Failed
-                                )
+                                && trade.role == Role::Partner
+                                && trade.phase == Phase::Offered
                         })
                         .map(|trade| trade.id.clone())
                         .collect();
@@ -439,8 +480,8 @@ impl GameBridge {
                     self.state = BridgeState::Idle;
                     return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
-                // The page cancelled an in-game offer of the friend's that was open during this
-                // selection. Trades that had already ended before it are history, not a cancel.
+                // The friend's in-game offer this selection could answer was cancelled (`open`
+                // holds only those). Our own older offers and ended trades are history.
                 let terminal = |phase: Phase| {
                     matches!(phase, Phase::Declined | Phase::Cancelled | Phase::Failed)
                 };
@@ -457,7 +498,8 @@ impl GameBridge {
                 for trade in &obs.trades {
                     if trade.partner == friend
                         && trade.via.as_deref() == Some("game")
-                        && !terminal(trade.phase)
+                        && trade.role == Role::Partner
+                        && trade.phase == Phase::Offered
                         && !open.contains(&trade.id)
                     {
                         open.push(trade.id.clone());
@@ -536,6 +578,7 @@ impl GameBridge {
                             id: trade.id.clone(),
                         });
                     }
+                    effects.extend(trade_id.map(|id| GameEffect::Release { id }));
                     self.state = BridgeState::Idle;
                     return effects;
                 }
@@ -544,7 +587,9 @@ impl GameBridge {
                         || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES
                     {
                         self.state = BridgeState::Idle;
-                        return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
+                        let mut effects = vec![GameEffect::SetGo(VAR_GO_CANCEL)];
+                        effects.extend(trade_id.map(|id| GameEffect::Release { id }));
+                        return effects;
                     }
                     self.state = BridgeState::Negotiating {
                         friend,
@@ -564,7 +609,7 @@ impl GameBridge {
                     Phase::Declined | Phase::Cancelled | Phase::Failed
                 ) {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL), GameEffect::Release { id }];
                 }
                 if trade.committed {
                     self.state = BridgeState::Trading {
@@ -582,6 +627,7 @@ impl GameBridge {
                     if pre_prepare {
                         effects.push(GameEffect::Cancel { id: id.clone() });
                     }
+                    effects.push(GameEffect::Release { id });
                     self.state = BridgeState::Idle;
                     return effects;
                 }
@@ -736,37 +782,51 @@ pub fn plan_received_writes(
             at += 2;
             continue;
         }
-        let pid = u32_ram(ram, at);
-        let chk = u16_ram(ram, at + 6);
-        if pid == 0 && chk == 0 {
-            at += 2;
-            continue;
-        }
-        let idx = (((pid >> 13) & 31) % 24) as usize;
-        let phys = BLOCK_POSITION[idx][0];
-        let block_at = BLOCKS_START + phys * BLOCK_SIZE;
-        let species = u16_ram(ram, at + block_at) ^ crypt_key(&a, &b, phys * 16, chk);
-        if species == offer.species {
-            let tid = u16_ram(ram, at + block_at + 4) ^ crypt_key(&a, &b, phys * 16 + 2, chk);
-            if tid == offer.trainer_id {
-                // Verify the full checksum before accepting (cheap: only after the species/TID hit).
-                let mut sum = 0u16;
-                for word in 0..64 {
-                    let cipher = u16_ram(ram, at + BLOCKS_START + word * 2);
-                    let plain = cipher ^ crypt_key(&a, &b, word, chk);
-                    sum = sum.wrapping_add(plain);
-                }
-                if sum == chk {
-                    out.push(RamWrite {
-                        addr,
-                        bytes: received.to_vec(),
-                    });
-                }
-            }
+        if offer_copy_at(ram, at, offer, &a, &b) {
+            out.push(RamWrite {
+                addr,
+                bytes: received.to_vec(),
+            });
         }
         at += 2;
     }
     out
+}
+
+/// Whether the 220 bytes at `at` decrypt, with a valid checksum, to the offer record's species and
+/// OT TID (the game's own received Pokémon).
+fn offer_copy_at(ram: &[u8], at: usize, offer: OfferRecord, a: &[u32; 64], b: &[u32; 64]) -> bool {
+    if at + 220 > ram.len() {
+        return false;
+    }
+    let pid = u32_ram(ram, at);
+    let chk = u16_ram(ram, at + 6);
+    if pid == 0 && chk == 0 {
+        return false;
+    }
+    let idx = (((pid >> 13) & 31) % 24) as usize;
+    let phys = BLOCK_POSITION[idx][0];
+    let block_at = BLOCKS_START + phys * BLOCK_SIZE;
+    if u16_ram(ram, at + block_at) ^ crypt_key(a, b, phys * 16, chk) != offer.species {
+        return false;
+    }
+    if u16_ram(ram, at + block_at + 4) ^ crypt_key(a, b, phys * 16 + 2, chk) != offer.trainer_id {
+        return false;
+    }
+    // Verify the full checksum before accepting (cheap: only after the species/TID hit).
+    let mut sum = 0u16;
+    for word in 0..64 {
+        let cipher = u16_ram(ram, at + BLOCKS_START + word * 2);
+        sum = sum.wrapping_add(cipher ^ crypt_key(a, b, word, chk));
+    }
+    sum == chk
+}
+
+/// Whether one party slot holds the game's own trade record for `offer`.
+#[must_use]
+pub fn is_offer_copy(slot: &[u8; 220], offer: OfferRecord) -> bool {
+    let (a, b) = crypt_stream_tables();
+    offer_copy_at(slot, 0, offer, &a, &b)
 }
 
 /// What to do with a committed in-game trade once the trade script has ended.
@@ -789,6 +849,7 @@ pub enum AfterScript {
 
 /// Decide whether the game left the received bytes in the party slot, or whether step 1's executor
 /// must write the slot itself (same safe-state gate and journal checks).
+#[allow(clippy::too_many_arguments)]
 pub fn decide_after_script(
     ram: &[u8],
     layout: PartyLayout,
@@ -797,6 +858,7 @@ pub fn decide_after_script(
     zones: Option<&dyn ZoneTable>,
     entry: &Entry,
     tables: Option<&serde_json::Value>,
+    offer: Option<OfferRecord>,
 ) -> AfterScript {
     if matches!(entry.phase, JournalPhase::Written | JournalPhase::Saved) {
         return AfterScript::AlreadyWritten;
@@ -856,6 +918,19 @@ pub fn decide_after_script(
         i != slot && crate::trade::executor::pid_of(&dump.slots[i]) == Some(entry.received_pid)
     }) {
         return AfterScript::Blocked(DUPLICATE_ERROR.to_string());
+    }
+    // The fallback replaces only what this trade left in the slot: the given Pokémon (the game did
+    // not trade) or the game's own trade record (the injection missed). Anything else means the
+    // party changed while waiting: never overwrite an unrelated Pokémon (step 1's executor rule).
+    let occupant = &dump.slots[slot];
+    let given = crate::trade::slot_from_hex(&entry.given_bytes).ok();
+    let ours = given.as_ref() == Some(occupant)
+        || offer.is_some_and(|offer| is_offer_copy(occupant, offer));
+    if !ours {
+        return AfterScript::Blocked(format!(
+            "the Pokémon in slot {} changed while the trade waited; it was not overwritten",
+            entry.slot
+        ));
     }
     if let Err(reason) =
         crate::trade::executor::safe_to_write(ram, layout, game_code, battle, zones)
@@ -1017,6 +1092,115 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_trigger_restores_the_ghost_within_a_few_frames() {
+        let mut trigger = GhostTrigger::new();
+        let step = trigger.step(10, true, true, false, Some(target("ana")));
+        assert_eq!(step.started, Some("ana".to_string()));
+        // The game starts the script the frame after A; a ghost left in the tile longer only
+        // blocks the player, so a missed interaction is undone within five frames.
+        let restored = (11..=15)
+            .map(|frame| trigger.step(frame, false, true, false, None))
+            .find(|step| step.restored)
+            .expect("restored within five frames");
+        assert_eq!(restored.actions, vec![TriggerAction::Restore { uid: 0xc1, sprite: 240 }]);
+    }
+
+    #[test]
+    fn an_old_outgoing_offer_ending_during_a_selection_does_not_cancel_it() {
+        let old = trade_obs("t_old", Role::Proposer, Phase::Offered, Some("game"), false, false);
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![old.clone()]), "t_new");
+        bridge.observe(2, &obs(snap(0, 0, 0), true, vec![old]), "t_new");
+        let ended = trade_obs("t_old", Role::Proposer, Phase::Cancelled, Some("game"), false, false);
+        let effects = bridge.observe(3, &obs(snap(1, 2, 0), true, vec![ended]), "t_new");
+        assert_eq!(
+            effects,
+            vec![GameEffect::Offer {
+                id: "t_new".into(),
+                to: "ana".into(),
+                slot: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn leaving_a_negotiation_releases_its_trade_to_the_normal_executor() {
+        // Prepared, then the friend disconnects: the script ends and the trade id is released so a
+        // later commit is written by step 1's executor instead of waiting for a game script.
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        bridge.observe(1, &obs(snap(0, 0, 0), true, vec![]), "t_new");
+        bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
+        let prepared = trade_obs("t_new", Role::Proposer, Phase::Answered, Some("game"), false, true);
+        let effects = bridge.observe(3, &obs(snap(1, 0, 0), false, vec![prepared]), "t");
+        assert_eq!(
+            effects,
+            vec![
+                GameEffect::SetGo(VAR_GO_CANCEL),
+                GameEffect::Release { id: "t_new".into() }
+            ]
+        );
+        assert!(!bridge.busy());
+    }
+
+    #[test]
+    fn only_a_durably_committed_trade_counts_as_committed() {
+        let view = |id: &str| crate::trade::protocol::TradeView {
+            id: id.to_string(),
+            role: Role::Proposer,
+            partner: "ana".into(),
+            phase: Phase::Confirmed,
+            give: None,
+            get: None,
+            error: None,
+            via: Some("game".into()),
+        };
+        let durable: std::collections::HashSet<String> = ["t_durable".to_string()].into_iter().collect();
+        let phase = |_: &str| Some(JournalPhase::Committed);
+        let trades = observe_trades(vec![view("t_readable"), view("t_durable")], phase, &durable);
+        // The journal line is readable for both, but only the acknowledged commit counts.
+        assert!(!trades[0].committed && trades[0].prepared);
+        assert!(trades[1].committed && trades[1].prepared);
+    }
+
+    #[test]
+    fn the_fallback_never_overwrites_an_unrelated_pokemon() {
+        let given = slot_bytes(0x1111, 25);
+        let received = slot_bytes(0x2222, 26);
+        let entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
+        let flag = battle_flag();
+        let offer = OfferRecord {
+            species: 30,
+            trainer_id: 7,
+        };
+        // The game's own trade record in the slot (injection missed): fallback.
+        let record = safe_ram_with(&[slot_bytes(0x5555, 30), slot_bytes(0x3333, 27)]);
+        assert!(matches!(
+            decide_after_script(&record, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(offer)),
+            AfterScript::Fallback(_)
+        ));
+        // The given Pokémon still there (the game did not trade): fallback.
+        let untouched = safe_ram_with(&[given, slot_bytes(0x3333, 27)]);
+        assert!(matches!(
+            decide_after_script(&untouched, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(offer)),
+            AfterScript::Fallback(_)
+        ));
+        // The party was rearranged while waiting: an unrelated Pokémon sits in the slot.
+        let moved = safe_ram_with(&[slot_bytes(0x3333, 27), given]);
+        match decide_after_script(&moved, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(offer)) {
+            AfterScript::Blocked(err) => assert!(err.contains("slot 0"), "{err}"),
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        // Without the offer record only the given Pokémon allows the fallback.
+        let record = safe_ram_with(&[slot_bytes(0x5555, 30), slot_bytes(0x3333, 27)]);
+        assert!(matches!(
+            decide_after_script(&record, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, None),
+            AfterScript::Blocked(_)
+        ));
+    }
+
+    #[test]
     fn the_trigger_pokes_once_restores_when_the_script_runs_and_times_out_safely() {
         let mut trigger = GhostTrigger::new();
         // Not pressed: nothing.
@@ -1131,7 +1315,11 @@ mod tests {
         }
         assert_eq!(u32::from_le_bytes(back[off(base + 0x40)..off(base + 0x40) + 4].try_into().unwrap()), 200);
         assert_eq!(u32::from_le_bytes(back[off(base + 0x44)..off(base + 0x44) + 4].try_into().unwrap()), 200);
-        assert_eq!(back[off(base + 0x18)], 0x0a, "the script id is not restored");
+        assert_eq!(
+            u16::from_le_bytes([back[off(base + 0x18)], back[off(base + 0x18) + 1]]),
+            0,
+            "the ghost's script id goes back to none"
+        );
         // A ghost object with the wrong sprite is never touched.
         assert!(plan_trigger_writes(
             &ram_bytes,
@@ -1355,6 +1543,9 @@ mod tests {
                 GameEffect::SetGo(2),
                 GameEffect::Cancel {
                     id: "t_new".into()
+                },
+                GameEffect::Release {
+                    id: "t_new".into()
                 }
             ]
         );
@@ -1367,9 +1558,12 @@ mod tests {
         let in_doubt = trade_obs("t_new", Role::Proposer, Phase::Answered, Some("game"), false, true);
         prepared.observe(3, &obs(snap(1, 0, 0), true, vec![in_doubt.clone()]), "t");
         let effects = prepared.observe(3 + WAIT_TIMEOUT_FRAMES, &obs(snap(1, 0, 0), true, vec![in_doubt]), "t");
-        assert_eq!(effects, vec![GameEffect::SetGo(2)]);
+        assert_eq!(
+            effects,
+            vec![GameEffect::SetGo(2), GameEffect::Release { id: "t_new".into() }]
+        );
 
-        // Cancelled, declined or failed trade: VAR_GO=2 only (the trade is already terminal).
+        // Cancelled, declined or failed trade: VAR_GO=2 and release (the trade is already terminal).
         for phase in [Phase::Cancelled, Phase::Declined, Phase::Failed] {
             let mut bridge = GameBridge::new();
             bridge.arm("ana".into(), 0);
@@ -1377,7 +1571,11 @@ mod tests {
             bridge.observe(2, &obs(snap(1, 0, 0), true, vec![]), "t_new");
             let ended = trade_obs("t_new", Role::Proposer, phase, Some("game"), false, false);
             let effects = bridge.observe(3, &obs(snap(1, 0, 0), true, vec![ended]), "t");
-            assert_eq!(effects, vec![GameEffect::SetGo(2)], "{phase:?}");
+            assert_eq!(
+                effects,
+                vec![GameEffect::SetGo(2), GameEffect::Release { id: "t_new".into() }],
+                "{phase:?}"
+            );
         }
 
         // The friend leaving the room while waiting cancels before prepare.
@@ -1393,6 +1591,9 @@ mod tests {
             vec![
                 GameEffect::SetGo(2),
                 GameEffect::Cancel {
+                    id: "t_new".into()
+                },
+                GameEffect::Release {
                     id: "t_new".into()
                 }
             ]
@@ -1489,7 +1690,7 @@ mod tests {
         // Injection worked: the game left the received bytes in the slot -> mark written, no write.
         let mut ram_equal = safe_ram_with(&[received, given]);
         assert_eq!(
-            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None),
+            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, None),
             AfterScript::MarkWritten {
                 addr: PTR + layout().slots_offset,
                 slot: 0
@@ -1506,7 +1707,7 @@ mod tests {
             Some(&flag),
             Some(&zones()),
             &entry,
-            None,
+            None, None,
         ) {
             AfterScript::Fallback(plan) => {
                 assert_eq!(plan.addr, PTR + layout().slots_offset);
@@ -1520,14 +1721,14 @@ mod tests {
         let mut menu = safe_ram_with(&[given, slot_bytes(0x3333, 25)]);
         put_bytes(&mut menu, PARTY_OVERLAY_AT, &PARTY_OVERLAY_SIG);
         assert!(matches!(
-            decide_after_script(&menu, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None),
+            decide_after_script(&menu, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, None),
             AfterScript::Wait(_)
         ));
 
         // A received PID already in another party slot blocks the write.
         let dup = safe_ram_with(&[given, received, slot_bytes(0x4444, 25)]);
         let dup_entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
-        match decide_after_script(&dup, layout(), GAME_CODE, Some(&flag), Some(&zones()), &dup_entry, None) {
+        match decide_after_script(&dup, layout(), GAME_CODE, Some(&flag), Some(&zones()), &dup_entry, None, None) {
             AfterScript::Blocked(err) => assert!(err.contains("duplicate"), "{err}"),
             other => panic!("expected Blocked, got {other:?}"),
         }
@@ -1537,14 +1738,14 @@ mod tests {
         for phase in [JournalPhase::Written, JournalPhase::Saved] {
             let done = entry_for(phase, 0x1111, 0x2222, 0, received);
             assert_eq!(
-                decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &done, None),
+                decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &done, None, None),
                 AfterScript::AlreadyWritten
             );
         }
         // A non-committed entry is refused.
         let prepared = entry_for(JournalPhase::Prepared, 0x1111, 0x2222, 0, received);
         assert!(matches!(
-            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &prepared, None),
+            decide_after_script(&ram_equal, layout(), GAME_CODE, Some(&flag), Some(&zones()), &prepared, None, None),
             AfterScript::Refuse(_)
         ));
         let _ = (executor::DUPLICATE_ERROR, VAR_PICKED, VAR_SLOT, VAR_GO);

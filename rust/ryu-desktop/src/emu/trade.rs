@@ -80,6 +80,9 @@ pub struct TradeRuntime {
     bridge: GameBridge,
     offer_record: Option<OfferRecord>,
     game_deferred: HashSet<String>,
+    /// Trades whose commit was made durable (journal append + sync) and acknowledged by the engine
+    /// in this session: the only ones that may start the game's trade (VAR_GO=1).
+    game_committed: HashSet<String>,
     inject: Option<GameInject>,
     pending_verify: Option<PendingVerify>,
 }
@@ -160,6 +163,7 @@ impl TradeRuntime {
             bridge: GameBridge::new(),
             offer_record,
             game_deferred: HashSet::new(),
+            game_committed: HashSet::new(),
             inject: None,
             pending_verify: None,
         }
@@ -194,43 +198,12 @@ impl TradeRuntime {
         let mut queue: VecDeque<GameEffect> = VecDeque::new();
         if self.bridge.busy() {
             script = ingame::read_script(ram_view(emu).data);
-            let trades: Vec<GameTradeObs> = self
-                .engine
-                .views()
-                .into_iter()
-                .map(|view| {
-                    let phase = self
-                        .journal
-                        .latest(&view.id)
-                        .ok()
-                        .flatten()
-                        .map(|entry| entry.phase);
-                    GameTradeObs {
-                        id: view.id,
-                        partner: view.partner,
-                        role: view.role,
-                        phase: view.phase,
-                        via: view.via,
-                        committed: matches!(
-                            phase,
-                            Some(
-                                JournalPhase::Committed
-                                    | JournalPhase::Written
-                                    | JournalPhase::Saved
-                            )
-                        ),
-                        prepared: matches!(
-                            phase,
-                            Some(
-                                JournalPhase::Prepared
-                                    | JournalPhase::Committed
-                                    | JournalPhase::Written
-                                    | JournalPhase::Saved
-                            )
-                        ),
-                    }
-                })
-                .collect();
+            let journal = &self.journal;
+            let trades: Vec<GameTradeObs> = ingame::observe_trades(
+                self.engine.views(),
+                |id| journal.latest(id).ok().flatten().map(|entry| entry.phase),
+                &self.game_committed,
+            );
             let friend_ok = self.bridge.pending_friend().is_none_or(friend_present);
             let observation = GameObservation {
                 script,
@@ -297,6 +270,10 @@ impl TradeRuntime {
                 GameEffect::BeginInject { id, slot: _ } => {
                     self.game_deferred.insert(id.clone());
                     self.start_injection(&id, frame);
+                }
+                GameEffect::Release { id } => {
+                    // A later commit is written by step 1's executor like a Binder trade.
+                    self.game_deferred.remove(&id);
                 }
                 GameEffect::Verify { id, slot: _ } => {
                     self.inject = None;
@@ -393,6 +370,7 @@ impl TradeRuntime {
                 zones,
                 &entry,
                 self.tables.as_ref(),
+                self.offer_record,
             )
         };
         match decision {
@@ -801,6 +779,7 @@ impl TradeRuntime {
                 },
                 Effect::Commit(id) => match self.journal.mark(&id, JournalPhase::Committed) {
                     Ok(()) => {
+                        self.game_committed.insert(id.clone());
                         let active = self.engine.has_trade(&id);
                         let next = self.engine.journal_committed(&id, now);
                         queue.extend(next);
