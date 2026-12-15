@@ -12,7 +12,8 @@
 //!   the data souldew bundles (PokéAPI) as the fallback.
 //! - [`catch`]: the chance one ball catches a wild Pokémon.
 //! - [`caps`]: Boundless Black 2's level caps.
-//! - [`world`]: shared-world support: the ghost NPC table and the pure ROM patcher that adds it.
+//! - [`world`]: the shared world: the ghost NPC table, the pure ROM patcher that adds ghosts to every
+//!   zone, and the pure save cleaner that removes them from a save image (checksums and seal).
 //! - [`port`]: the souldew Gen 5 party and battle readers, as plain modules.
 
 pub mod battle;

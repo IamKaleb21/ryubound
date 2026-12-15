@@ -8,3 +8,4 @@ description = "Game-state reading for ryu: Gen 5 party, faints and progress from
 [dependencies]
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+sha2 = "0.11"
