@@ -143,7 +143,7 @@ pub fn patch_rom(rom: &[u8]) -> Result<PatchedRom, String> {
     }
     let rebuilt = rebuild_narc(original, &blocks, &rebuilt_files)?;
     let fat = names::nds_fat(rom)?;
-    let last_end = last_file_end(rom, fat)?;
+    let last_end = occupied_end(rom, fat)?;
     let (start, end) = place_archive(last_end, rebuilt.len(), rom.len())?;
     let mut image = rom.to_vec();
     image[start..end].copy_from_slice(&rebuilt);
@@ -372,6 +372,47 @@ fn last_file_end(rom: &[u8], fat: (usize, usize)) -> Result<usize, String> {
         ));
     }
     Ok(max_end)
+}
+
+/// Header fields (offset, size) of the regions a ROM holds outside the FAT: the ARM9 and ARM7
+/// binaries, their overlay tables, the FNT and the FAT themselves.
+const HEADER_REGIONS: [(usize, usize); 6] =
+    [(0x20, 0x2C), (0x30, 0x3C), (0x40, 0x44), (0x48, 0x4C), (0x50, 0x54), (0x58, 0x5C)];
+/// The banner's offset in the header, and the largest banner (DSi, version 0x0103).
+const HEADER_BANNER: usize = 0x68;
+const BANNER_MAX_LEN: usize = 0x23C0;
+/// The RSA signature NDS ROMs keep right after the used size the header declares.
+const RSA_SIGNATURE_LEN: usize = 0x88;
+
+/// The end of everything the ROM already uses: every FAT file, every region the header points at
+/// (on Boundless Black 2 the ARM9 binary lies after the last FAT file), the banner, and the used
+/// size the header declares plus the RSA signature after it. The padding starts after this.
+fn occupied_end(rom: &[u8], fat: (usize, usize)) -> Result<usize, String> {
+    let mut end = last_file_end(rom, fat)?;
+    let field = |at: usize| -> usize { rom.get(at..at + 4).map_or(0, |b| u32_at(b, 0) as usize) };
+    for (offset, size) in HEADER_REGIONS {
+        let (at, len) = (field(offset), field(size));
+        if len > 0 {
+            end = end.max(at.saturating_add(len));
+        }
+    }
+    let banner = field(HEADER_BANNER);
+    if banner != 0 {
+        end = end.max(banner.saturating_add(BANNER_MAX_LEN));
+    }
+    if end > rom.len() {
+        return Err(format!(
+            "the header names data past the end of the ROM (0x{end:X} > 0x{:X})",
+            rom.len()
+        ));
+    }
+    // A ROM trimmed right after its used size has no room for the signature in the image: then
+    // there is no padding at all, which `place_archive` reports.
+    let used = field(HEADER_USED_SIZE);
+    if used != 0 {
+        end = end.max(used.saturating_add(RSA_SIGNATURE_LEN).min(rom.len()));
+    }
+    Ok(end)
 }
 
 /// Where the rebuilt archive goes: aligned to 0x200 after `last_end`, failing with the sizes when
@@ -611,7 +652,7 @@ mod tests {
         // Only files the patcher skips: the rebuilt archive must be the same bytes as the old one,
         // even though it moved to the padding.
         let files = vec![vec![0, 0, 0, 0], vec![0u8; 16]];
-        let rom = build_rom(&files, 0x2000, 0x4000, 0x4000);
+        let rom = build_rom(&files, 0x2000, 0x4000, 0x2010);
         let old = names::nds_file(&rom, ZONE_EVENTS_PATH)
             .expect("read")
             .expect("the zone archive")
@@ -629,7 +670,7 @@ mod tests {
 
     #[test]
     fn every_zone_gets_the_six_ghost_entries_and_keeps_the_rest_intact() {
-        let rom = sample_rom(0x4000);
+        let rom = sample_rom(0x2010);
         let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.files, 3);
@@ -722,12 +763,38 @@ mod tests {
         assert_eq!(used as usize, end, "used size raised to the new end");
         assert!(patched.report.used_size_updated);
 
-        // When the old used size already covers the new end, it is left alone.
-        let roomy = sample_rom(0x4000);
-        let patched_roomy = patch_rom(&roomy).expect("patch");
-        assert!(patched_roomy.report.new_archive.1 < 0x4000);
-        assert_eq!(&patched_roomy.image[0x80..0x84], &roomy[0x80..0x84]);
-        assert!(!patched_roomy.report.used_size_updated);
+        // The archive never goes inside the used size the header declares (that is where data the
+        // FAT does not list lives, e.g. the ARM9 binary on Boundless): it always lands after it and
+        // the used size is raised.
+        assert!(start >= 0x800 + 0x88, "archive after the old used size and its signature");
+    }
+
+    #[test]
+    fn the_archive_never_lands_on_the_arm9_binary_after_the_last_fat_file() {
+        // As on Boundless Black 2: ARM9 lies after the last FAT file, inside the "padding".
+        let mut rom = sample_rom(0x2600);
+        let (arm9_at, arm9_len) = (0x2200usize, 0x300usize);
+        rom[0x20..0x24].copy_from_slice(&(arm9_at as u32).to_le_bytes());
+        rom[0x2c..0x30].copy_from_slice(&(arm9_len as u32).to_le_bytes());
+        rom[arm9_at..arm9_at + arm9_len].fill(0xA9);
+        let crc = header_crc16(&rom[..0x15e]);
+        rom[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+        let patched = patch_rom(&rom).expect("patch");
+        let (start, _end) = patched.report.new_archive;
+        assert!(start >= arm9_at + arm9_len, "archive at 0x{start:X} overlaps ARM9 0x{arm9_at:X}..");
+        assert!(
+            patched.image[arm9_at..arm9_at + arm9_len].iter().all(|b| *b == 0xA9),
+            "the ARM9 bytes are untouched"
+        );
+    }
+
+    #[test]
+    fn the_archive_goes_after_the_used_rom_size_the_header_declares() {
+        // Data the FAT does not list (e.g. the RSA signature) lives up to the used size.
+        let rom = sample_rom(0x2A00);
+        let patched = patch_rom(&rom).expect("patch");
+        let (start, _end) = patched.report.new_archive;
+        assert!(start >= 0x2A00, "archive at 0x{start:X} before the used size 0x2A00");
     }
 
     #[test]
@@ -762,7 +829,7 @@ mod tests {
 
     #[test]
     fn patching_an_already_patched_rom_is_refused() {
-        let rom = sample_rom(0x4000);
+        let rom = sample_rom(0x2010);
         let patched = patch_rom(&rom).expect("first patch");
         let err = patch_rom(&patched.image).expect_err("second patch");
         assert!(err.contains("already patched"), "clear error, got: {err}");
@@ -778,7 +845,7 @@ mod tests {
             zone_file(0, &full, 0, 0, b"full"),
             zone_file(0, &[(3, 78, 4, 4)], 0, 0, b"ok"),
         ];
-        let rom = build_rom(&files, 0x4000, 0x8000, 0x8000);
+        let rom = build_rom(&files, 0x4000, 0x8000, 0x4010);
         let old_narc = names::nds_file(&rom, ZONE_EVENTS_PATH).unwrap().unwrap().to_vec();
         let patched = patch_rom(&rom).expect("patch");
         assert_eq!(patched.report.zones_patched, 2);
