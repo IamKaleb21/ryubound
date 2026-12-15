@@ -60,6 +60,30 @@ without changing it, so a page opened later still sees who is online:
 {"type": "presence", "room": "main", "online": ["ana"]}
 ```
 
+A player can message one other player of the same room:
+
+```json
+{"type": "to", "player": "beto", "body": {"offer": 3, "slot": 2}}
+```
+
+The relay stamps the sender from its `hello` (a client cannot choose its `from`) and sends the message to every live
+connection of that player in the sender's room:
+
+```json
+{"type": "from", "player": "ana", "body": {"offer": 3, "slot": 2}}
+```
+
+`body` is any JSON value and is passed through unchanged. `to` messages are not stored (they never enter a snapshot or
+change presence) and are never broadcast to the room. When nobody of that name is online in the room, the sender gets
+the message back so it knows which one failed:
+
+```json
+{"type": "undelivered", "player": "beto", "body": {"offer": 3, "slot": 2}}
+```
+
+`to` before `hello`, from a viewer (a `hello` without `player`), with a missing, non-string or empty `player`, without a
+`body`, or addressed to the sender itself is answered with an error.
+
 A malformed message, `state` before `hello`, a second `hello`, or a `state` from a viewer is answered with an error and
 the connection stays open:
 

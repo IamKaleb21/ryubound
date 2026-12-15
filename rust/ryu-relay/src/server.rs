@@ -47,6 +47,7 @@ impl Default for Shared {
 
 struct Peer {
     room: String,
+    player: Option<String>,
     tx: mpsc::UnboundedSender<String>,
 }
 
@@ -143,6 +144,7 @@ fn register(state: &Shared, client: &crate::room::Client, tx: &mpsc::UnboundedSe
     let mut peers = state.peers();
     peers.entry(client.id).or_insert_with(|| Peer {
         room: room.clone(),
+        player: client.player.clone(),
         tx: tx.clone(),
     });
 }
@@ -156,6 +158,15 @@ fn deliver(state: &Shared, own: &mpsc::UnboundedSender<String>, replies: Vec<Rep
             Reply::ToRoom { room, text } => {
                 let peers = state.peers();
                 for peer in peers.values().filter(|peer| peer.room == room) {
+                    let _ = peer.tx.send(text.clone());
+                }
+            }
+            Reply::ToPlayer { room, player, text } => {
+                let peers = state.peers();
+                for peer in peers
+                    .values()
+                    .filter(|peer| peer.room == room && peer.player.as_deref() == Some(player.as_str()))
+                {
                     let _ = peer.tx.send(text.clone());
                 }
             }

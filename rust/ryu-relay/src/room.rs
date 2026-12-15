@@ -27,6 +27,12 @@ pub enum Reply {
     ToSender(String),
     /// Send to every connection joined to `room`, including the sender.
     ToRoom { room: String, text: String },
+    /// Send to every live connection of `player` in `room`.
+    ToPlayer {
+        room: String,
+        player: String,
+        text: String,
+    },
 }
 
 /// Where the hub keeps the last state of every player.
@@ -62,6 +68,14 @@ struct ErrorEnvelope<'a> {
     message: String,
 }
 
+#[derive(Serialize)]
+struct MessageEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    player: &'a str,
+    body: &'a Value,
+}
+
 impl Hub {
     pub fn new() -> Self {
         Self::default()
@@ -94,6 +108,7 @@ impl Hub {
         match kind {
             "hello" => self.hello(client, object),
             "state" => self.state(client, &value),
+            "to" => self.to(client, object),
             other => vec![Reply::ToSender(error_text(&format!(
                 "unknown type: {other}"
             )))],
@@ -166,6 +181,42 @@ impl Hub {
         vec![Reply::ToRoom {
             text: self.snapshot_text(&room),
             room,
+        }]
+    }
+
+    /// Route a `to` message to one other player of the sender's room.
+    ///
+    /// The sender name comes from the connection's `hello`, never from the message.
+    /// Nothing is stored and nothing is broadcast to the whole room.
+    fn to(&self, client: &Client, object: &Map<String, Value>) -> Vec<Reply> {
+        let Some(room) = client.room.clone() else {
+            return vec![Reply::ToSender(error_text("send hello before to"))];
+        };
+        let Some(sender) = client.player.clone() else {
+            return vec![Reply::ToSender(error_text("viewers cannot send to"))];
+        };
+        let target = match object.get("player") {
+            Some(Value::String(name)) if !name.is_empty() => name.clone(),
+            _ => {
+                return vec![Reply::ToSender(error_text(
+                    "to requires a non-empty player",
+                ))];
+            }
+        };
+        if target == sender {
+            return vec![Reply::ToSender(error_text("cannot send to yourself"))];
+        }
+        let Some(body) = object.get("body") else {
+            return vec![Reply::ToSender(error_text("to requires a body"))];
+        };
+
+        if !self.online(&room).iter().any(|name| name == &target) {
+            return vec![Reply::ToSender(message_text("undelivered", &target, body))];
+        }
+        vec![Reply::ToPlayer {
+            room,
+            player: target,
+            text: message_text("from", &sender, body),
         }]
     }
 
@@ -260,6 +311,16 @@ impl Hub {
     }
 }
 
+/// `{"type":"from"|"undelivered","player":"<name>","body":<as sent>}`
+fn message_text(kind: &str, player: &str, body: &Value) -> String {
+    let envelope = MessageEnvelope {
+        kind,
+        player,
+        body,
+    };
+    serde_json::to_string(&envelope).expect("a message envelope always serializes")
+}
+
 /// `{"type":"error","message":"..."}`, for calls that do not go through the hub.
 pub fn error_text(message: &str) -> String {
     let envelope = ErrorEnvelope {
@@ -281,6 +342,10 @@ mod tests {
             .map(|reply| match reply {
                 Reply::ToSender(text) => (None, serde_json::from_str(text).expect("valid JSON")),
                 Reply::ToRoom { room, text } => (
+                    Some(room.clone()),
+                    serde_json::from_str(text).expect("valid JSON"),
+                ),
+                Reply::ToPlayer { room, text, .. } => (
                     Some(room.clone()),
                     serde_json::from_str(text).expect("valid JSON"),
                 ),
@@ -597,5 +662,197 @@ mod tests {
 
         let two: Value = serde_json::from_str(&hub.snapshot_text("two")).expect("valid JSON");
         assert_eq!(two["players"], json!({}));
+    }
+
+    /// The single addressed reply as `(room, player, parsed JSON)`.
+    fn addressed(replies: &[Reply]) -> (String, String, Value) {
+        assert_eq!(replies.len(), 1, "expected one addressed reply");
+        match &replies[0] {
+            Reply::ToPlayer { room, player, text } => (
+                room.clone(),
+                player.clone(),
+                serde_json::from_str(text).expect("valid JSON"),
+            ),
+            other => panic!("expected a player-addressed reply, got {other:?}"),
+        }
+    }
+
+    fn to_message(target: &str, body: Value) -> String {
+        json!({"type": "to", "player": target, "body": body}).to_string()
+    }
+
+    #[test]
+    fn to_reaches_the_target_stamped_with_the_sender_hello_name() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        let body = json!({"offer": 3, "nested": [1, {"x": true}]});
+        let replies = hub.handle(&mut ana, &to_message("beto", body.clone()));
+
+        let (room, player, message) = addressed(&replies);
+        assert_eq!(room, "r");
+        assert_eq!(player, "beto");
+        assert_eq!(
+            message,
+            json!({"type": "from", "player": "ana", "body": body})
+        );
+    }
+
+    #[test]
+    fn to_accepts_any_json_body_including_null() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        for body in [json!(null), json!(42), json!("hi"), json!([1, 2])] {
+            let replies = hub.handle(&mut ana, &to_message("beto", body.clone()));
+            let (_, _, message) = addressed(&replies);
+            assert_eq!(message["body"], body, "body is passed through unchanged");
+        }
+    }
+
+    #[test]
+    fn to_to_an_offline_player_is_undelivered_to_the_sender() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _elsewhere = join(&mut hub, "other", "beto");
+
+        let body = json!({"offer": 3});
+        let replies = hub.handle(&mut ana, &to_message("beto", body.clone()));
+
+        let parts = render(&replies);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0, None);
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "undelivered", "player": "beto", "body": body})
+        );
+
+        let _beto = join(&mut hub, "r", "beto");
+        hub.leave(&_beto);
+        let replies = hub.handle(&mut ana, &to_message("beto", body.clone()));
+        let parts = render(&replies);
+        assert_eq!(parts[0].1["type"], "undelivered", "left player is offline");
+    }
+
+    #[test]
+    fn to_before_hello_is_an_error() {
+        let mut hub = Hub::new();
+        let mut client = hub.connect();
+        let replies = hub.handle(&mut client, &to_message("beto", json!({})));
+
+        assert!(error_message(&replies).contains("hello"));
+    }
+
+    #[test]
+    fn to_from_a_viewer_is_an_error() {
+        let mut hub = Hub::new();
+        let mut viewer = hub.connect();
+        hub.handle(
+            &mut viewer,
+            &json!({"type": "hello", "room": "r"}).to_string(),
+        );
+        let _beto = join(&mut hub, "r", "beto");
+
+        let replies = hub.handle(&mut viewer, &to_message("beto", json!({})));
+        assert!(error_message(&replies).contains("viewer"));
+    }
+
+    #[test]
+    fn to_rejects_a_missing_non_string_or_empty_player() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        for message in [
+            json!({"type": "to", "body": {}}),
+            json!({"type": "to", "player": 42, "body": {}}),
+            json!({"type": "to", "player": "", "body": {}}),
+        ] {
+            let replies = hub.handle(&mut ana, &message.to_string());
+            assert!(error_message(&replies).contains("player"), "{message}");
+        }
+    }
+
+    #[test]
+    fn to_without_a_body_is_an_error() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        let replies = hub.handle(&mut ana, r#"{"type":"to","player":"beto"}"#);
+
+        assert!(error_message(&replies).contains("body"));
+    }
+
+    #[test]
+    fn to_yourself_is_an_error() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+
+        let replies = hub.handle(&mut ana, &to_message("ana", json!({"offer": 1})));
+
+        assert!(error_message(&replies).contains("yourself"));
+    }
+
+    #[test]
+    fn to_is_not_stored_and_broadcasts_nothing() {
+        let mut hub = Hub::new();
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+        hub.handle(&mut ana, &json!({"type": "state", "zone": "A"}).to_string());
+
+        let body = json!({"type": "state", "zone": "FORGED", "offer": 3});
+        let replies = hub.handle(&mut ana, &to_message("beto", body));
+
+        assert!(matches!(replies[0], Reply::ToPlayer { .. }), "never a room broadcast");
+        assert_eq!(
+            hub.last_state("r", "ana"),
+            Some(&json!({"type": "state", "zone": "A"})),
+            "the sender's state is untouched"
+        );
+        assert_eq!(hub.last_state("r", "beto"), None);
+        assert_eq!(hub.online("r"), vec!["ana".to_string(), "beto".to_string()]);
+        let snapshot: Value = serde_json::from_str(&hub.snapshot_text("r")).expect("valid JSON");
+        assert_eq!(
+            snapshot["players"],
+            json!({"ana": {"type": "state", "zone": "A"}}),
+            "to messages never enter the snapshot"
+        );
+    }
+
+    #[test]
+    fn hello_and_state_session_is_unchanged() {
+        let mut hub = Hub::new();
+        let mut ana = hub.connect();
+
+        let replies = hub.handle(
+            &mut ana,
+            &json!({"type": "hello", "room": "r", "player": "ana"}).to_string(),
+        );
+        let parts = render(&replies);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0.as_deref(), Some("r"));
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "presence", "room": "r", "online": ["ana"]})
+        );
+        assert_eq!(parts[1].0, None);
+        assert_eq!(
+            parts[1].1,
+            json!({"type": "snapshot", "room": "r", "players": {}})
+        );
+
+        let state = json!({"type": "state", "zone": "Route 3", "badges": 1});
+        let replies = hub.handle(&mut ana, &state.to_string());
+        let parts = render(&replies);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0.as_deref(), Some("r"));
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "snapshot", "room": "r", "players": {"ana": state}})
+        );
     }
 }

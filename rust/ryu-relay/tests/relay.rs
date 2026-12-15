@@ -184,6 +184,87 @@ async fn a_viewer_receives_snapshots_from_the_room() {
 }
 
 #[tokio::test]
+async fn addressed_message_reaches_every_live_connection_of_the_target_only() {
+    let relay = Relay::start().await;
+
+    let mut ana = connect(&relay, "").await;
+    send(
+        &mut ana,
+        r#"{"type":"hello","room":"room-1","player":"ana"}"#,
+    )
+    .await;
+    next_kind(&mut ana, "presence").await;
+    next_kind(&mut ana, "snapshot").await;
+
+    let mut beto = connect(&relay, "").await;
+    send(
+        &mut beto,
+        r#"{"type":"hello","room":"room-1","player":"beto"}"#,
+    )
+    .await;
+    next_kind(&mut beto, "presence").await;
+    next_kind(&mut beto, "snapshot").await;
+    next_kind(&mut ana, "presence").await;
+
+    // A second live connection of beto (a reconnect overlapping the old socket).
+    let mut beto_second = connect(&relay, "").await;
+    send(
+        &mut beto_second,
+        r#"{"type":"hello","room":"room-1","player":"beto"}"#,
+    )
+    .await;
+    next_kind(&mut beto_second, "presence").await;
+    next_kind(&mut beto_second, "snapshot").await;
+
+    let mut viewer = connect(&relay, "").await;
+    send(&mut viewer, r#"{"type":"hello","room":"room-1"}"#).await;
+    next_kind(&mut viewer, "presence").await;
+    next_kind(&mut viewer, "snapshot").await;
+
+    send(
+        &mut ana,
+        r#"{"type":"to","player":"beto","body":{"offer":7,"slot":2}}"#,
+    )
+    .await;
+
+    let expected = json!({"type": "from", "player": "ana", "body": {"offer": 7, "slot": 2}});
+    assert_eq!(next_kind(&mut beto, "from").await, expected);
+    assert_eq!(next_kind(&mut beto_second, "from").await, expected);
+
+    // Nobody else saw the addressed message: the next thing ana and the
+    // viewer hear is the snapshot of the state that follows.
+    send(&mut ana, r#"{"type":"state","zone":"Route 3"}"#).await;
+    assert_eq!(next_kind(&mut ana, "snapshot").await["players"]["ana"]["zone"], "Route 3");
+    assert_eq!(
+        next_kind(&mut viewer, "snapshot").await["players"]["ana"]["zone"],
+        "Route 3"
+    );
+    next_kind(&mut beto, "snapshot").await;
+    next_kind(&mut beto_second, "snapshot").await;
+
+    send(
+        &mut ana,
+        r#"{"type":"to","player":"ghost","body":{"offer":9}}"#,
+    )
+    .await;
+    assert_eq!(
+        next_kind(&mut ana, "undelivered").await,
+        json!({"type": "undelivered", "player": "ghost", "body": {"offer": 9}})
+    );
+
+    send(
+        &mut ana,
+        r#"{"type":"to","player":"ana","body":{"offer":1}}"#,
+    )
+    .await;
+    let error = next_kind(&mut ana, "error").await;
+    assert!(
+        error["message"].as_str().expect("message").contains("yourself"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn the_page_is_served_at_the_root() {
     let relay = Relay::start().await;
 
