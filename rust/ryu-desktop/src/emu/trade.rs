@@ -51,6 +51,8 @@ struct GameInject {
     received: [u8; 220],
     /// PIDs of the game's received copies the scan overwrote in this animation.
     seen_pids: Vec<u32>,
+    /// PIDs in the party when the game's trade started (VAR_GO=1).
+    party_before: Vec<u32>,
 }
 
 /// The in-game trade whose script ended and whose party slot is being verified / fallback-written.
@@ -59,6 +61,8 @@ struct PendingVerify {
     id: String,
     /// PIDs of the game's received copies seen during the animation (fallback identity check).
     seen_pids: Vec<u32>,
+    /// PIDs in the party when the game's trade started.
+    party_before: Vec<u32>,
 }
 
 /// Everything trading needs on the emulator thread for one session.
@@ -273,19 +277,37 @@ impl TradeRuntime {
                 },
                 GameEffect::BeginInject { id, slot: _ } => {
                     self.game_deferred.insert(id.clone());
-                    self.start_injection(&id, frame);
+                    let party_before = {
+                        let view = ram_view(emu);
+                        crate::emu::ram::read_party(&view, self.layout)
+                            .map(|dump| {
+                                let count = usize::try_from(dump.count)
+                                    .unwrap_or(0)
+                                    .min(dump.slots.len());
+                                dump.slots[..count]
+                                    .iter()
+                                    .filter_map(|slot| executor::pid_of(slot))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    self.start_injection(&id, frame, party_before);
                 }
                 GameEffect::Release { id } => {
                     // A later commit is written by step 1's executor like a Binder trade.
                     self.game_deferred.remove(&id);
                 }
                 GameEffect::Verify { id, slot: _ } => {
-                    let seen_pids = self
+                    let (seen_pids, party_before) = self
                         .inject
                         .take()
-                        .map(|inject| inject.seen_pids)
+                        .map(|inject| (inject.seen_pids, inject.party_before))
                         .unwrap_or_default();
-                    self.pending_verify = Some(PendingVerify { id, seen_pids });
+                    self.pending_verify = Some(PendingVerify {
+                        id,
+                        seen_pids,
+                        party_before,
+                    });
                 }
             }
         }
@@ -299,7 +321,7 @@ impl TradeRuntime {
     }
 
     /// Start overwriting the received copies with the committed received bytes.
-    fn start_injection(&mut self, id: &str, frame: u64) {
+    fn start_injection(&mut self, id: &str, frame: u64, party_before: Vec<u32>) {
         if self.offer_record.is_none() {
             eprintln!("trade: no offer record; cannot overwrite the received copies for {id}");
             return;
@@ -320,6 +342,7 @@ impl TradeRuntime {
             started: frame,
             received,
             seen_pids: Vec::new(),
+            party_before,
         });
     }
 
@@ -380,6 +403,7 @@ impl TradeRuntime {
         let copies = self.offer_record.map(|offer| ingame::GameCopies {
             offer,
             pids: pending.seen_pids.clone(),
+            party_before: pending.party_before.clone(),
         });
         let decision = {
             let view = ram_view(emu);

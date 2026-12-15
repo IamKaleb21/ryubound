@@ -381,13 +381,17 @@ executor are unchanged and remain the source of truth for the bytes.
 * **Received Pokémon.** After `VAR_GO=1`, main RAM is scanned every frame for 320-ish frames
   (`SCAN_FRAMES = 340`; the display latches at ~326 frames) for 220-byte windows that decrypt as
   Gen 5 PK5 with a valid checksum to the offer record's species and trainer-id low 16 bits (record
-  24 from the **source** ROM's `/a/1/6/3` through the local contract module; patched ROM image
+  24 from the **source** ROM's `/a/1/6/3` through `ryu_core::world::link`; patched ROM image
   cache format version 4). The primary party range (`ptr + 0x197F8`) and shadow party range
   (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
-  exact 220 committed bytes from the journal. When the script ends, if the chosen party slot
+  exact 220 committed bytes from the journal. The game's trade starts (`VAR_GO = 1`) only after
+  the commit is durable on disk and acknowledged. When the script ends, if the chosen party slot
   equals the received bytes the journal is marked `written` through the existing journal/engine
   path; otherwise the trade falls back to step 1's executor raw write of that slot behind the same
-  safe-state gate, journal checks and read-back.
+  safe-state gate, journal checks and read-back — but only over what this trade left there: the
+  given Pokémon, or the game's own offer Pokémon with a PID the scan saw in this animation (or,
+  when it saw none, a PID that was not in the party when the trade started). Any other Pokémon in
+  the slot blocks the trade instead of being overwritten.
 * **Page.** In-game trades use the existing `trade`/`trades` events plus `via: "game"` and show a
   hint instead of the Binder picker: `Talk to <friend> on the map to choose your Pokémon` for the
   partner of an open game offer, and `Waiting for <friend> to choose…` while waiting; Cancel is

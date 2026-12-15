@@ -840,6 +840,8 @@ fn offer_copy_at(ram: &[u8], at: usize, offer: OfferRecord, a: &[u32; 64], b: &[
 pub struct GameCopies {
     pub offer: OfferRecord,
     pub pids: Vec<u32>,
+    /// PIDs in the party when the game's trade started (VAR_GO=1).
+    pub party_before: Vec<u32>,
 }
 
 /// Whether one party slot holds the game's own trade record for `offer`.
@@ -941,15 +943,20 @@ pub fn decide_after_script(
     }
     // The fallback replaces only what this trade left in the slot: the given Pokémon (the game did
     // not trade) or the game's own trade record of THIS animation (same offer and a PID the scan
-    // saw; an older trade of the same offer has another PID). Anything else means the
+    // saw, or with no copy seen a PID new to the party; an older trade of the same offer has
+    // another PID). Anything else means the
     // party changed while waiting: never overwrite an unrelated Pokémon (step 1's executor rule).
     let occupant = &dump.slots[slot];
     let given = crate::trade::slot_from_hex(&entry.given_bytes).ok();
     let ours = given.as_ref() == Some(occupant)
         || copies.is_some_and(|copies| {
             is_offer_copy(occupant, copies.offer)
-                && crate::trade::executor::pid_of(occupant)
-                    .is_some_and(|pid| copies.pids.contains(&pid))
+                && crate::trade::executor::pid_of(occupant).is_some_and(|pid| {
+                    // A copy the scan saw; or, when it saw none, the record the game just
+                    // created (a PID that was not in the party when the trade started).
+                    copies.pids.contains(&pid)
+                        || (copies.pids.is_empty() && !copies.party_before.contains(&pid))
+                })
         });
     if !ours {
         return AfterScript::Blocked(format!(
@@ -1209,6 +1216,34 @@ mod tests {
     }
 
     #[test]
+    fn with_no_copy_seen_the_fallback_takes_only_a_pokemon_new_to_the_party() {
+        let given = slot_bytes(0x1111, 25);
+        let received = slot_bytes(0x2222, 26);
+        let entry = entry_for(JournalPhase::Committed, 0x1111, 0x2222, 0, received);
+        let flag = battle_flag();
+        let copies = GameCopies {
+            offer: OfferRecord {
+                species: 30,
+                trainer_id: 7,
+            },
+            pids: Vec::new(),
+            party_before: vec![0x1111, 0x6666],
+        };
+        // The scan saw no copy and the game installed its own record (a PID new to the party).
+        let native = safe_ram_with(&[slot_bytes(0x5555, 30), slot_bytes(0x6666, 30)]);
+        assert!(matches!(
+            decide_after_script(&native, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(&copies)),
+            AfterScript::Fallback(_)
+        ));
+        // An older Pokémon of the same offer that was already in the party is not it.
+        let moved = safe_ram_with(&[slot_bytes(0x6666, 30), given]);
+        assert!(matches!(
+            decide_after_script(&moved, layout(), GAME_CODE, Some(&flag), Some(&zones()), &entry, None, Some(&copies)),
+            AfterScript::Blocked(_)
+        ));
+    }
+
+    #[test]
     fn the_fallback_never_overwrites_an_unrelated_pokemon() {
         let given = slot_bytes(0x1111, 25);
         let received = slot_bytes(0x2222, 26);
@@ -1220,6 +1255,7 @@ mod tests {
                 trainer_id: 7,
             },
             pids: vec![0x5555],
+            party_before: vec![0x1111, 0x3333],
         };
         let offer = &copies;
         // The game's own trade record in the slot (injection missed): fallback.
