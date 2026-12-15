@@ -1,39 +1,17 @@
-//! LOCAL DECLARATION of the in-game trade contract (odd/tasks/ryubound-link.md, L13).
-//!
-//! This module is a stand-in for the shared constants/reader that unit TS1 adds in
-//! `ryu-core::world` (the ROM patch, the script id and the offer-record reader). Everything the
-//! desktop side needs from the contract lives here so the merge only has to replace this module
-//! with the shared ones:
-//!
-//! - `TRADE_SCRIPT_ID`, `TRADE_OFFER_INDEX`, `VAR_PICKED`, `VAR_SLOT`, `VAR_GO`;
-//! - `ScriptWork` discovery by magic `0x0003643F` and the local-var address formula;
-//! - the offer-record reader for `/a/1/6/3` records of `0x6C` bytes (species, trainer id).
-//!
-//! TS1 provides the real reader in `ryu-core::world`; keep these names/semantics in sync.
+//! The in-game trade contract (odd/tasks/ryubound-link.md, L13), shared with the ROM patcher in
+//! `ryu_core::world::link`: the script id, the offer record, the script variables and the
+//! `ScriptWork` layout come from there; this module adds the RAM-side lookups the app needs.
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// The global script id the patched ROM runs for an in-game trade (`10250`).
-pub const TRADE_SCRIPT_ID: u16 = 10250;
-/// The offer record in `/a/1/6/3` the trade script uses (Black 2 Calla's Petilil, index 24).
-pub const TRADE_OFFER_INDEX: usize = 24;
-/// Script local variables the trade script reads and writes.
-pub const VAR_PICKED: u16 = 0x8010;
-pub const VAR_SLOT: u16 = 0x8020;
-pub const VAR_GO: u16 = 0x8021;
-/// `ScriptWork` starts with this magic `u32` and carries the script id as `u16` at `+0x04`.
-pub const SCRIPT_WORK_MAGIC: u32 = 0x0003_643F;
-pub const SCRIPT_WORK_SCRIPT_ID_OFFSET: u32 = 0x04;
-/// Local variables (`0x80xx`) start here in `ScriptWork`.
-pub const SCRIPT_WORK_LOCALS_OFFSET: u32 = 0x7C;
+pub use ryu_core::world::link::{
+    SCRIPT_WORK_MAGIC, TRADE_SCRIPT_ID, VAR_GO, VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
+};
 
-/// The archive that holds the in-game trade offer records.
-pub const OFFER_ARCHIVE_PATH: &str = "a/1/6/3";
-/// One offer record: 27 little-endian `u32` (`FieldTradeOfferData`).
-pub const OFFER_RECORD_LEN: usize = 0x6C;
-const OFFER_SPECIES_OFFSET: usize = 0x04;
-const OFFER_TRAINER_ID_OFFSET: usize = 13 * 4;
+/// The offer record in `/a/1/6/3` the trade script uses (Black 2 Calla's Petilil, index 24).
+pub const TRADE_OFFER_INDEX: usize = ryu_core::world::link::TRADE_OFFER_INDEX as usize;
+/// `ScriptWork` carries the running script id as `u16` at `+0x04`.
+pub const SCRIPT_WORK_SCRIPT_ID_OFFSET: u32 = 0x04;
 
 /// The fields of one offer record the received-Pokémon scan detects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +48,7 @@ pub fn find_trade_script_work(ram: &[u8]) -> Option<u32> {
 /// The address of local variable `id` (`0x8000..`) in the `ScriptWork` at `base`.
 #[must_use]
 pub fn local_var_addr(base: u32, id: u16) -> Option<u32> {
-    let offset = id.checked_sub(0x8000)?;
-    let addr = base.checked_add(SCRIPT_WORK_LOCALS_OFFSET)?.checked_add(u32::from(offset) * 2)?;
+    let addr = ryu_core::world::link::local_var_address(base, id)?;
     let end = addr.checked_add(2)?;
     (end <= crate::emu::ram::DS_RAM_END).then_some(addr)
 }
@@ -82,191 +59,14 @@ pub fn read_var(ram: &[u8], base: u32, id: u16) -> Option<u16> {
     read_u16_at(ram, local_var_addr(base, id)?)
 }
 
-/// Parse one `FieldTradeOfferData` record: species and trainer id (low 16 bits).
-pub fn parse_offer_record(record: &[u8]) -> Result<OfferRecord, String> {
-    if record.len() < OFFER_RECORD_LEN {
-        return Err(format!(
-            "an offer record is {OFFER_RECORD_LEN} bytes, not {}",
-            record.len()
-        ));
-    }
-    let u32_at = |at: usize| -> u32 {
-        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
-    };
-    let species = u16::try_from(u32_at(OFFER_SPECIES_OFFSET))
-        .map_err(|_| "the offer record species is out of range".to_string())?;
-    let trainer_id = (u32_at(OFFER_TRAINER_ID_OFFSET) & 0xFFFF) as u16;
-    Ok(OfferRecord { species, trainer_id })
-}
-
-fn u16_le(bytes: &[u8], at: usize) -> Option<u16> {
-    let b = bytes.get(at..at + 2)?;
-    Some(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
-    let b = bytes.get(at..at + 4)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-/// Read record `index` out of a `/a/1/6/3` NARC archive.
-pub fn read_offer_archive_record(archive: &[u8], index: usize) -> Result<OfferRecord, String> {
-    if archive.get(0..4) != Some(b"NARC") {
-        return Err(format!("{OFFER_ARCHIVE_PATH} is not a NARC archive"));
-    }
-    let header = usize::from(u16_le(archive, 0x0c).ok_or("damaged NARC: no header")?);
-    let mut at = header;
-    let (mut fat, mut image) = (None, None);
-    while at + 8 <= archive.len() {
-        let magic = archive.get(at..at + 4).unwrap_or_default();
-        let size = u32_le(archive, at + 4).ok_or("damaged NARC: cut block")? as usize;
-        match magic {
-            b"BTAF" => fat = Some(at),
-            b"GMIF" => image = Some(at),
-            _ => {}
-        }
-        if size < 8 || at.checked_add(size).is_none_or(|end| end > archive.len()) {
-            break;
-        }
-        at += size;
-    }
-    let fat = fat.ok_or("damaged NARC: no BTAF block")?;
-    let image = image.ok_or("damaged NARC: no GMIF block")?;
-    let count = u32_le(archive, fat + 8).ok_or("damaged NARC: no BTAF count")? as usize;
-    if index >= count {
-        return Err(format!(
-            "{OFFER_ARCHIVE_PATH} has {count} records, no record {index}"
-        ));
-    }
-    let entry = fat + 12 + index * 8;
-    let from = u32_le(archive, entry).ok_or("damaged NARC: no record offset")? as usize;
-    let to = u32_le(archive, entry + 4).ok_or("damaged NARC: no record end")? as usize;
-    let base = image + 8;
-    let start = base.checked_add(from).ok_or("damaged NARC: record overflows")?;
-    let end = base.checked_add(to).ok_or("damaged NARC: record overflows")?;
-    let record = archive
-        .get(start..end)
-        .ok_or("damaged NARC: the offer record runs past the archive")?;
-    parse_offer_record(record)
-}
-
-/// Read record `index` straight from the SOURCE ROM file (never the patched image).
+/// Read record `index` straight from the SOURCE ROM file (never the patched image): the species
+/// and the low 16 bits of the OT id the received-Pokémon scan looks for.
 pub fn read_offer_record_from_path(path: &Path, index: usize) -> Result<OfferRecord, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?
-        .len();
-    let len = usize::try_from(len).map_err(|_| format!("{}: too big", path.display()))?;
-    let header = read_at(&mut file, 0, len.min(0x50))
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-    if header.len() < 0x50 {
-        return Err(format!("{}: not a DS ROM", path.display()));
-    }
-    let fnt = (
-        u32_le(&header, 0x40).ok_or("not a DS ROM")? as usize,
-        u32_le(&header, 0x44).ok_or("not a DS ROM")? as usize,
-    );
-    let fat = (
-        u32_le(&header, 0x48).ok_or("not a DS ROM")? as usize,
-        u32_le(&header, 0x4c).ok_or("not a DS ROM")? as usize,
-    );
-    let inside = |(at, size): (usize, usize)| {
-        at >= 0x200 && at.checked_add(size).is_some_and(|end| end <= len)
-    };
-    if !inside(fnt) || !inside(fat) || fnt.1 < 8 {
-        return Err(format!("{}: not a DS file system", path.display()));
-    }
-    let fnt_bytes = read_at(&mut file, fnt.0, fnt.1).map_err(|err| format!("{}: {err}", path.display()))?;
-    let fat_bytes = read_at(&mut file, fat.0, fat.1).map_err(|err| format!("{}: {err}", path.display()))?;
-    let id = find_fnt_path(&fnt_bytes, OFFER_ARCHIVE_PATH)?
-        .ok_or_else(|| format!("no {OFFER_ARCHIVE_PATH} in the ROM"))?;
-    let entry = id
-        .checked_mul(8)
-        .ok_or_else(|| format!("{OFFER_ARCHIVE_PATH} is not in the FAT"))?;
-    let start = u32_le(&fat_bytes, entry).ok_or_else(|| format!("{OFFER_ARCHIVE_PATH} is not in the FAT"))?
-        as usize;
-    let end = u32_le(&fat_bytes, entry + 4)
-        .ok_or_else(|| format!("{OFFER_ARCHIVE_PATH} is not in the FAT"))? as usize;
-    if end <= start || end > len {
-        return Err(format!("{OFFER_ARCHIVE_PATH} runs past the ROM"));
-    }
-    let archive = read_at(&mut file, start, end - start)
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-    read_offer_archive_record(&archive, index)
-}
-
-fn read_at(file: &mut std::fs::File, at: usize, len: usize) -> std::io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(at as u64))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-/// Walk the NDS name table for `want` (the same directory walk as `ryu_core::names`, kept local
-/// until TS1's shared reader replaces this module).
-fn find_fnt_path(fnt: &[u8], want: &str) -> Result<Option<usize>, String> {
-    struct Walk {
-        seen: Vec<usize>,
-        entries: usize,
-        found: Option<usize>,
-        want: String,
-    }
-    fn walk(fnt: &[u8], dir_id: usize, prefix: &str, depth: usize, state: &mut Walk) {
-        let slot = (dir_id & 0xfff) * 8;
-        if depth > 32 || state.seen.contains(&dir_id) || slot + 8 > fnt.len() {
-            return;
-        }
-        state.seen.push(dir_id);
-        let Some(mut at) = u32_le(fnt, slot).map(|v| v as usize) else {
-            return;
-        };
-        let mut file_id = usize::from(u16_le(fnt, slot + 4).unwrap_or(0));
-        while at < fnt.len() && state.entries < 65536 {
-            state.entries += 1;
-            let len = fnt[at];
-            at += 1;
-            if len == 0 {
-                break;
-            }
-            let is_dir = len & 0x80 != 0;
-            let name_len = usize::from(len & 0x7f);
-            if at + name_len + if is_dir { 2 } else { 0 } > fnt.len() {
-                break;
-            }
-            let mut path = String::with_capacity(prefix.len() + name_len + 1);
-            path.push_str(prefix);
-            path.extend(fnt[at..at + name_len].iter().map(|&b| char::from(b)));
-            at += name_len;
-            if is_dir {
-                let Some(sub) = u16_le(fnt, at).map(usize::from) else {
-                    return;
-                };
-                at += 2;
-                path.push('/');
-                if state.want.starts_with(&path) {
-                    walk(fnt, sub, &path, depth + 1, state);
-                }
-            } else if path == state.want {
-                state.found = Some(file_id);
-                return;
-            } else {
-                file_id += 1;
-            }
-        }
-    }
-    if fnt.len() < 8 {
-        return Err("not a DS file system".to_string());
-    }
-    let mut state = Walk {
-        seen: Vec::new(),
-        entries: 0,
-        found: None,
-        want: want.to_string(),
-    };
-    walk(fnt, 0xf000, "", 0, &mut state);
-    Ok(state.found)
+    let offer = ryu_core::world::link::trade_offer_from_file(path, index)?;
+    let species = u16::try_from(offer.species).map_err(|_| {
+        format!("trade offer record {index}: species {} is out of range", offer.species)
+    })?;
+    Ok(OfferRecord { species, trainer_id: offer.tid_low16 })
 }
 
 #[cfg(test)]
@@ -418,34 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_record_reads_species_and_low16_trainer_id() {
-        let record = offer_record_fields(548, 65217);
-        assert_eq!(
-            parse_offer_record(&record),
-            Ok(OfferRecord {
-                species: 548,
-                trainer_id: 0xFEC1
-            })
-        );
-        assert!(parse_offer_record(&record[..0x20]).is_err());
-        assert!(parse_offer_record(&[]).is_err());
-    }
-
-    #[test]
-    fn the_offer_archive_and_the_nds_path_reader_find_record_24() {
-        let mut records = vec![vec![0u8; OFFER_RECORD_LEN]; 35];
+    fn the_source_rom_reader_finds_record_24() {
+        let mut records = vec![vec![0u8; 0x6C]; 35];
         records[24] = offer_record_fields(548, 65217);
         records[25] = offer_record_fields(546, 71256);
         let archive = narc(&records);
-        assert_eq!(
-            read_offer_archive_record(&archive, TRADE_OFFER_INDEX),
-            Ok(OfferRecord {
-                species: 548,
-                trainer_id: 0xFEC1
-            })
-        );
-        assert!(read_offer_archive_record(&archive, 35).is_err());
-        assert!(read_offer_archive_record(b"not a narc", 24).is_err());
 
         let rom = synthetic_rom(&archive);
         let dir = crate::launcher::scratch::TempDir::new("link-contract-rom");

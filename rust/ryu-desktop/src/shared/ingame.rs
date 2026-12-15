@@ -11,7 +11,7 @@ use crate::trade::protocol::{Phase, Role};
 
 use super::ghost::RamWrite;
 use super::link_contract::{
-    self, OfferRecord, TRADE_SCRIPT_ID, VAR_GO, VAR_PICKED, VAR_SLOT,
+    self, OfferRecord, TRADE_SCRIPT_ID, VAR_GO, VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
 };
 use super::pos::LocalPlayer;
 
@@ -390,7 +390,7 @@ impl GameBridge {
             effects.push(GameEffect::Cancel { id: id.clone() });
         }
         if !matches!(self.state, BridgeState::Idle) {
-            effects.push(GameEffect::SetGo(2));
+            effects.push(GameEffect::SetGo(VAR_GO_CANCEL));
         }
         self.state = BridgeState::Idle;
         effects
@@ -422,7 +422,7 @@ impl GameBridge {
                 };
                 if !obs.friend_present {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
                 // The page cancelled the friend's open in-game offer while the party screen waits.
                 let cancelled = obs.trades.iter().any(|trade| {
@@ -435,22 +435,22 @@ impl GameBridge {
                 });
                 if cancelled {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
                 if script.picked == 0 {
                     return Vec::new();
                 }
                 if script.picked != 1 {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
                 let Ok(slot) = u8::try_from(script.slot) else {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 };
                 if usize::from(slot) >= crate::trade::protocol::SLOT_COUNT {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
                 let incoming = obs.trades.iter().find(|trade| {
                     trade.partner == friend
@@ -528,7 +528,7 @@ impl GameBridge {
                         || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES
                     {
                         self.state = BridgeState::Idle;
-                        return vec![GameEffect::SetGo(2)];
+                        return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                     }
                     self.state = BridgeState::Negotiating {
                         friend,
@@ -548,7 +548,7 @@ impl GameBridge {
                     Phase::Declined | Phase::Cancelled | Phase::Failed
                 ) {
                     self.state = BridgeState::Idle;
-                    return vec![GameEffect::SetGo(2)];
+                    return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                 }
                 if trade.committed {
                     self.state = BridgeState::Trading {
@@ -557,12 +557,12 @@ impl GameBridge {
                         trade_id: id.clone(),
                     };
                     return vec![
-                        GameEffect::SetGo(1),
+                        GameEffect::SetGo(VAR_GO_TRADE),
                         GameEffect::BeginInject { id, slot },
                     ];
                 }
                 if !obs.friend_present || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES {
-                    let mut effects = vec![GameEffect::SetGo(2)];
+                    let mut effects = vec![GameEffect::SetGo(VAR_GO_CANCEL)];
                     if pre_prepare {
                         effects.push(GameEffect::Cancel { id: id.clone() });
                     }
@@ -607,7 +607,7 @@ impl GameBridge {
             } => {
                 if let Some(script) = obs.script {
                     if script.go != 1 {
-                        vec![GameEffect::SetGo(1)]
+                        vec![GameEffect::SetGo(VAR_GO_TRADE)]
                     } else {
                         Vec::new()
                     }

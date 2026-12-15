@@ -266,6 +266,18 @@ pub struct TradeOffer {
 pub fn trade_offer(rom: &[u8], index: usize) -> Result<TradeOffer, String> {
     let archive = crate::names::nds_file(rom, TRADE_OFFERS_PATH)?
         .ok_or_else(|| format!("no {TRADE_OFFERS_PATH} (trade offers archive) in the ROM"))?;
+    trade_offer_in(archive, index)
+}
+
+/// Reads offer record `index` straight from the ROM file at `path`, reading only the header, the
+/// file system tables and `a/1/6/3` (a Gen 5 ROM is 512 MB).
+pub fn trade_offer_from_file(path: &std::path::Path, index: usize) -> Result<TradeOffer, String> {
+    let archive = crate::names::nds_file_from_path(path, TRADE_OFFERS_PATH)?;
+    trade_offer_in(&archive, index)
+}
+
+/// Reads offer record `index` out of the `a/1/6/3` NARC archive.
+fn trade_offer_in(archive: &[u8], index: usize) -> Result<TradeOffer, String> {
     let files = crate::names::narc_files(archive)?;
     let record = files.get(index).ok_or_else(|| {
         format!(
@@ -534,6 +546,10 @@ mod tests {
         let path = std::env::var("RYU_ROM").expect("RYU_ROM: the .nds to read");
         let rom = std::fs::read(&path).expect("the ROM");
         let offer = trade_offer(&rom, usize::from(TRADE_OFFER_INDEX)).expect("offer 24");
+        let from_file =
+            trade_offer_from_file(std::path::Path::new(&path), usize::from(TRADE_OFFER_INDEX))
+                .expect("offer 24 from the file");
+        assert_eq!(from_file, offer, "the file reader reads the same record");
         assert_eq!(offer.index, 24);
         assert_eq!(offer.species, 548, "Petilil");
         assert_eq!(offer.tid, 65217);
