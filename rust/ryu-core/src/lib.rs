@@ -12,6 +12,8 @@
 //!   the data souldew bundles (PokéAPI) as the fallback.
 //! - [`catch`]: the chance one ball catches a wild Pokémon.
 //! - [`caps`]: Boundless Black 2's level caps.
+//! - [`world`]: the shared world's pure save cleaner (remove ghost field-object records from a
+//!   Boundless Black 2 save image, recompute its checksums and seal, validate).
 //! - [`port`]: the souldew Gen 5 party and battle readers, as plain modules.
 
 pub mod battle;
@@ -26,3 +28,4 @@ pub mod places;
 pub mod port;
 pub mod progress;
 pub mod types;
+pub mod world;
