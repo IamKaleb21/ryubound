@@ -321,3 +321,13 @@ test('a refused trade command is shown in the panel error line', async () => {
   const fromError = commandError(initial('Ana'), 'trade_cancel', new Error('already prepared'));
   assert.equal(fromError.error, 'Trade: already prepared');
 });
+
+test('an in-doubt or paused trade shows its reason instead of the generic line', async () => {
+  const { tradeText } = await import('../js/trades.js');
+  const waiting = { id: 't', role: 'proposer', partner: 'Beto', phase: 'confirmed', error: 'Waiting for Beto to finish the trade' };
+  assert.equal(tradeText(waiting), 'Waiting for Beto to finish the trade');
+  assert.equal(
+    tradeText({ ...waiting, error: undefined }),
+    'Trading\u2026 (happens as soon as both games are out of battle)'
+  );
+});

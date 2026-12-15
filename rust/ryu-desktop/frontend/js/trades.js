@@ -129,11 +129,13 @@ export function tradeText(trade) {
         ? `Waiting for ${partner}`
         : `Choose a Pokémon to give ${partner} in return, or decline.`;
     case 'answered':
+      if (trade.error) return trade.error;
       return trade.role === 'proposer'
         ? `Confirm to trade ${monName(trade.give)} for ${monName(trade.get)}.`
         : `Waiting for ${partner} to confirm.`;
     case 'confirmed':
-      return 'Trading\u2026 (happens as soon as both games are out of battle)';
+      // A reason from the backend (waiting for the partner, a duplicate to resolve) wins.
+      return trade.error || 'Trading\u2026 (happens as soon as both games are out of battle)';
     case 'written':
       return `Traded! Save your game to keep ${monName(trade.get)}`;
     case 'saved':

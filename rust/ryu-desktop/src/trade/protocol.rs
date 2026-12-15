@@ -726,6 +726,7 @@ impl Engine {
             }
             if !trade.own_prepared
                 || trade.own_committed
+                || trade.own_aborted
                 || trade.commit_pending
                 || trade.abort_pending
             {
@@ -1171,8 +1172,10 @@ impl Engine {
             {
                 trade.clear_pending();
             }
+            // In doubt: prepared, neither committed nor aborted, nothing pending.
             if trade.own_prepared
                 && !trade.own_committed
+                && !trade.own_aborted
                 && !trade.commit_pending
                 && !trade.abort_pending
             {
@@ -1183,8 +1186,14 @@ impl Engine {
                     trade.last_status = Some(now);
                     effects.push(status_request_effect(&trade.partner, &trade.id));
                 }
+                // Data was exchanged: whatever the last message said, the trade is past `answered`
+                // (no Confirm button) and waits for the partner.
+                let moved = trade.phase == Phase::Answered;
+                if moved {
+                    trade.phase = Phase::Confirmed;
+                }
                 let waiting = format!("Waiting for {} to finish the trade", trade.partner);
-                if trade.error.as_deref() != Some(waiting.as_str()) {
+                if moved || trade.error.as_deref() != Some(waiting.as_str()) {
                     trade.error = Some(waiting);
                     trade.page(&mut effects);
                 }
@@ -1719,6 +1728,52 @@ mod tests {
         assert_eq!(latest.phase, crate::trade::journal::JournalPhase::Prepared);
         let effects = proposer.prepared("t1", t);
         assert_eq!(ack_for(&effects, "data")["trade"]["id"], "t1");
+    }
+
+    #[test]
+    fn an_in_doubt_trade_shows_as_confirmed_and_waiting_not_as_answered() {
+        let (mut proposer, _partner, _data_p, data_q) = to_data_exchange();
+        let t = Duration::from_secs(1);
+        let mut effects = proposer.receive("ana", &data_q, t);
+        effects.extend(proposer.prepared("t1", t));
+        effects.extend(proposer.tick(t + Duration::from_secs(5)));
+        // What the page shows is the last event it got.
+        let view = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::Page(view) => Some(view.clone()),
+                _ => None,
+            })
+            .expect("the page hears about the wait");
+        assert_eq!(view.phase, Phase::Confirmed, "data was exchanged: no Confirm button any more");
+        assert_eq!(view.error.as_deref(), Some("Waiting for ana to finish the trade"));
+    }
+
+    #[test]
+    fn an_aborted_trade_stops_asking_its_partner_for_status() {
+        let (mut proposer, _partner, _data_p, data_q) = to_data_exchange();
+        let t = Duration::from_secs(1);
+        proposer.receive("ana", &data_q, t);
+        proposer.prepared("t1", t);
+        let unknown = json!({ "trade": { "kind": "status", "id": "t1", "state": "unknown" } });
+        let is_abort = |e: &Effect| matches!(e, Effect::Abort { .. });
+        let is_status_request = |e: &Effect| {
+            matches!(e, Effect::Relay { body, .. }
+                if body["trade"]["kind"] == "status" && body["trade"].get("state").is_none())
+        };
+        let effects = proposer.receive("ana", &unknown, t);
+        assert!(effects.iter().any(is_abort), "unknown aborts: {effects:?}");
+        proposer.journal_aborted("t1", t);
+        for later in [10, 20, 30] {
+            let effects = proposer.tick(t + Duration::from_secs(later));
+            assert!(
+                !effects.iter().any(is_status_request),
+                "an aborted trade asks nothing more: {effects:?}"
+            );
+        }
+        let again = proposer.receive("ana", &unknown, t + Duration::from_secs(40));
+        assert!(!again.iter().any(is_abort), "no second abort (journal line): {again:?}");
     }
 
     #[test]
