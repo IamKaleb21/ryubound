@@ -886,27 +886,28 @@ pub fn is_offer_copy(slot: &[u8; 220], offer: OfferRecord) -> bool {
     offer_copy_at(slot, 0, offer, &a, &b)
 }
 
-/// How long the chosen party slot must stay unchanged after the trade script ends before it is
-/// judged. The game keeps updating the party for a moment after its script has ended (e2e rerun
-/// at abd17da): judging earlier sees an intermediate state, and a fallback write could be
-/// overwritten by the game's own update.
-pub const SLOT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Emulated frames the chosen party slot must stay unchanged after the trade script ends before
+/// it is judged (~2 s at 60 fps). The game keeps updating the party for a moment after its
+/// script has ended (e2e rerun at abd17da): judging earlier sees an intermediate state, and a
+/// fallback write could be overwritten by the game's own update. Counted in emulated frames, not
+/// wall time: a paused emulator ticks the same frame again and must not settle the slot.
+pub const SLOT_SETTLE_FRAMES: u64 = 120;
 
 /// Waits for the chosen party slot to settle once the trade script has ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotSettle {
     last: Option<[u8; 220]>,
-    since: std::time::Duration,
+    since: u64,
 }
 
 impl SlotSettle {
     /// Feed this frame's slot (`None` when the party is unreadable). True once the slot holds the
-    /// received bytes, or has held the same bytes for [`SLOT_SETTLE`].
+    /// received bytes, or has held the same bytes for [`SLOT_SETTLE_FRAMES`] emulated frames.
     pub fn settled(
         &mut self,
         slot: Option<&[u8; 220]>,
         received: &[u8; 220],
-        now: std::time::Duration,
+        frame: u64,
     ) -> bool {
         let Some(slot) = slot else {
             self.last = None;
@@ -917,10 +918,10 @@ impl SlotSettle {
         }
         if self.last.as_ref() != Some(slot) {
             self.last = Some(*slot);
-            self.since = now;
+            self.since = frame;
             return false;
         }
-        now.saturating_sub(self.since) >= SLOT_SETTLE
+        frame.saturating_sub(self.since) >= SLOT_SETTLE_FRAMES
     }
 }
 
@@ -939,16 +940,23 @@ pub fn party_slot(ram: &[u8], layout: PartyLayout, slot: u8) -> Option<[u8; 220]
 /// Holds back received-copy writes until the copy is finished: the game builds its 220-byte
 /// copy over several frames and the checksum covers only bytes 0x08..0x87, so a copy that
 /// already matches may still get its tail written. Overwriting it then leaves a hybrid record
-/// (link-spike.md, spike 5). A match is written only when it held the same 220 bytes on the
-/// previous frame too.
+/// (link-spike.md, spike 5). A match is written only when it held the same 220 bytes on an
+/// earlier emulated frame too; a repeated frame (the emulator paused ticks one frame again) is
+/// ignored.
 #[derive(Debug, Clone, Default)]
 pub struct StableCopies {
+    frame: Option<u64>,
     last: Vec<(u32, [u8; 220])>,
 }
 
 impl StableCopies {
-    /// Keep the planned writes whose target held the same bytes on the previous call.
-    pub fn filter(&mut self, ram: &[u8], writes: Vec<RamWrite>) -> Vec<RamWrite> {
+    /// Keep the planned writes whose target held the same bytes on the previous emulated frame.
+    /// Two samples of the same frame are not a stable copy and never write.
+    pub fn filter(&mut self, frame: u64, ram: &[u8], writes: Vec<RamWrite>) -> Vec<RamWrite> {
+        if self.frame == Some(frame) {
+            return Vec::new();
+        }
+        self.frame = Some(frame);
         let mut seen = Vec::with_capacity(writes.len());
         let mut out = Vec::new();
         for write in writes {
@@ -1336,27 +1344,38 @@ mod tests {
 
     #[test]
     fn the_slot_is_judged_only_once_the_game_has_finished_with_it() {
-        use std::time::Duration;
+        // B5: the settle window counts emulated frames; a paused emulator ticks the same frame
+        // again with wall time passing and must never settle the slot.
         let received = slot_bytes(0x2222, 26);
         let given = slot_bytes(0x1111, 25);
         let other = slot_bytes(0x3333, 27);
-        let ms = Duration::from_millis;
+        let mut paused = SlotSettle::default();
+        assert!(!paused.settled(Some(&given), &received, 40));
+        for _ in 0..SLOT_SETTLE_FRAMES + 5 {
+            assert!(
+                !paused.settled(Some(&given), &received, 40),
+                "the same frame ticked again must not settle"
+            );
+        }
+        assert!(!paused.settled(Some(&given), &received, 40 + SLOT_SETTLE_FRAMES - 1));
+        assert!(paused.settled(Some(&given), &received, 40 + SLOT_SETTLE_FRAMES));
+
         let mut settle = SlotSettle::default();
         // The script ended but the game is still updating the party: keep waiting while it changes.
-        assert!(!settle.settled(Some(&given), &received, ms(0)));
-        assert!(!settle.settled(Some(&given), &received, ms(1000)));
-        assert!(!settle.settled(Some(&other), &received, ms(1500)), "a change restarts the wait");
-        assert!(!settle.settled(Some(&other), &received, ms(1500) + SLOT_SETTLE - ms(1)));
-        assert!(settle.settled(Some(&other), &received, ms(1500) + SLOT_SETTLE));
+        assert!(!settle.settled(Some(&given), &received, 0));
+        assert!(!settle.settled(Some(&given), &received, 100));
+        assert!(!settle.settled(Some(&other), &received, 130), "a change restarts the wait");
+        assert!(!settle.settled(Some(&other), &received, 130 + SLOT_SETTLE_FRAMES - 1));
+        assert!(settle.settled(Some(&other), &received, 130 + SLOT_SETTLE_FRAMES));
         // The received bytes are final at once.
         let mut settle = SlotSettle::default();
-        assert!(settle.settled(Some(&received), &received, ms(0)));
+        assert!(settle.settled(Some(&received), &received, 0));
         // An unreadable party is never settled and restarts the wait.
         let mut settle = SlotSettle::default();
-        assert!(!settle.settled(Some(&given), &received, ms(0)));
-        assert!(!settle.settled(None, &received, ms(500)));
-        assert!(!settle.settled(Some(&given), &received, SLOT_SETTLE));
-        assert!(settle.settled(Some(&given), &received, ms(500) + SLOT_SETTLE + SLOT_SETTLE));
+        assert!(!settle.settled(Some(&given), &received, 0));
+        assert!(!settle.settled(None, &received, 50));
+        assert!(!settle.settled(Some(&given), &received, SLOT_SETTLE_FRAMES));
+        assert!(settle.settled(Some(&given), &received, SLOT_SETTLE_FRAMES + SLOT_SETTLE_FRAMES));
     }
 
     #[test]
@@ -1928,12 +1947,25 @@ mod tests {
             ram
         };
         let mut stable = StableCopies::default();
-        assert!(stable.filter(&ram_at(0), building.clone()).is_empty(), "first sight: wait");
-        assert!(stable.filter(&ram_at(1), building.clone()).is_empty(), "tail changed: wait");
-        assert_eq!(stable.filter(&ram_at(1), building.clone()), building, "unchanged: write");
+        assert!(stable.filter(1, &ram_at(0), building.clone()).is_empty(), "first sight: wait");
+        assert!(stable.filter(2, &ram_at(1), building.clone()).is_empty(), "tail changed: wait");
+        assert_eq!(stable.filter(3, &ram_at(1), building.clone()), building, "unchanged: write");
         // A match that disappears and comes back is new again.
-        assert!(stable.filter(&ram_at(1), Vec::new()).is_empty());
-        assert!(stable.filter(&ram_at(1), building.clone()).is_empty());
+        assert!(stable.filter(4, &ram_at(1), Vec::new()).is_empty());
+        assert!(stable.filter(5, &ram_at(1), building.clone()).is_empty());
+        assert_eq!(stable.filter(6, &ram_at(1), building.clone()), building);
+
+        // B5: the emulator paused ticks the same emulated frame again; two samples of one frame
+        // are not a stable copy and never write.
+        let mut paused = StableCopies::default();
+        assert!(paused.filter(7, &ram_at(1), building.clone()).is_empty(), "first sample");
+        for _ in 0..8 {
+            assert!(
+                paused.filter(7, &ram_at(1), building.clone()).is_empty(),
+                "the same frame ticked again is ignored"
+            );
+        }
+        assert_eq!(paused.filter(8, &ram_at(1), building.clone()), building, "next frame: write");
     }
 
     #[test]

@@ -321,7 +321,7 @@ impl TradeRuntime {
             }
         }
         if let Some(pending) = self.pending_verify.clone() {
-            refresh |= self.try_verify(emu, feed, hub, now, &pending);
+            refresh |= self.try_verify(emu, feed, hub, now, frame, &pending);
         }
         if self.inject.is_some() {
             self.scan_injected(emu, frame);
@@ -372,7 +372,7 @@ impl TradeRuntime {
             let view = ram_view(emu);
             let planned = ingame::plan_received_writes(view.data, offer, &received);
             match self.inject.as_mut() {
-                Some(inject) => inject.stable.filter(view.data, planned),
+                Some(inject) => inject.stable.filter(frame, view.data, planned),
                 None => Vec::new(),
             }
         };
@@ -400,6 +400,7 @@ impl TradeRuntime {
         feed: &mut Option<Feed>,
         hub: &Hub,
         now: Duration,
+        frame: u64,
         pending: &PendingVerify,
     ) -> bool {
         let Ok(Some(entry)) = self.journal.latest(&pending.id) else {
@@ -420,7 +421,7 @@ impl TradeRuntime {
             let settled = self
                 .pending_verify
                 .as_mut()
-                .is_some_and(|pending| pending.settle.settled(slot.as_ref(), &received, now));
+                .is_some_and(|pending| pending.settle.settled(slot.as_ref(), &received, frame));
             if !settled {
                 return false;
             }
