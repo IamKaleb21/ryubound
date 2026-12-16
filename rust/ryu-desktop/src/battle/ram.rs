@@ -64,8 +64,19 @@ pub const EV_STUB_LEN: usize = 204;
 /// `stub4d.s` `.equ TRIGGER` and `.equ MAILBOX`.
 pub const EV_TRIGGER_ADDR: u32 = 0x023F_D800;
 pub const EV_MAILBOX_ADDR: u32 = 0x023F_D808;
-/// Field TCB callback slot the hook stub goes in (never restored; spike 4).
+/// Field TCB callback slot the hook stub went in during the spikes (never restored; spike 4). The
+/// live slot is found by [`find_field_tcb_slot`]: after a battle the field rebuilds its tasks.
+#[cfg(test)]
 pub const TCB_HOOK_ADDR: u32 = 0x0223_4DDC;
+/// The field's TCB manager (pvp-spike.md spike 1); its sentinel node sits at `+8`.
+pub const FIELD_TCB_MANAGER: u32 = 0x0223_4D50;
+/// The field-map task's callback, the one the hook replaces and chains to (`stub4d.s`).
+pub const FIELD_TCB_CALLBACK: u32 = 0x0218_0955;
+/// `struct TCB` offsets (swan/pokebw2): `NextTCB` and `CallbackFunc`.
+const TCB_NEXT_OFFSET: u32 = 0x08;
+const TCB_CALLBACK_OFFSET: u32 = 0x14;
+/// Upper bound on the field manager's task list walk.
+const TCB_WALK_LIMIT: usize = 64;
 
 /// IR device table in overlay 31 (`NetDevIrcTable`), 51 pointers = 0xCC bytes.
 pub const DEV_TABLE_ADDR: u32 = 0x0217_6640;
@@ -277,10 +288,36 @@ fn u32_write(addr: u32, value: u32) -> RamWrite {
     }
 }
 
-/// The pre-event writes applied in the field before the event: stubs, data, rings, net ids,
-/// MAC and the event-push hook.
+/// The callback slot of the field-map task: walk the field TCB manager's list from its sentinel
+/// and return the slot holding [`FIELD_TCB_CALLBACK`] (or our hook from an earlier prepare).
+/// `None` when the task is not there: then nothing may be hooked.
 #[must_use]
-pub fn pre_event_writes(player: &str, role: crate::battle::session::BattleRole) -> Vec<RamWrite> {
+pub fn find_field_tcb_slot(ram: &[u8]) -> Option<u32> {
+    let sentinel = FIELD_TCB_MANAGER + 8;
+    let mut node = read_u32(ram, sentinel + TCB_NEXT_OFFSET)?;
+    for _ in 0..TCB_WALK_LIMIT {
+        if node == sentinel || node == 0 {
+            return None;
+        }
+        let slot = node.checked_add(TCB_CALLBACK_OFFSET)?;
+        let callback = read_u32(ram, slot)?;
+        if callback == FIELD_TCB_CALLBACK || callback == EV_STUB_ADDR {
+            return Some(slot);
+        }
+        node = read_u32(ram, node.checked_add(TCB_NEXT_OFFSET)?)?;
+    }
+    None
+}
+
+/// The pre-event writes applied in the field before the event: stubs, data, rings, net ids, MAC
+/// and the event hook in the field task's callback slot `hook_slot` (from
+/// [`find_field_tcb_slot`]).
+#[must_use]
+pub fn pre_event_writes(
+    player: &str,
+    role: crate::battle::session::BattleRole,
+    hook_slot: u32,
+) -> Vec<RamWrite> {
     let mut writes = vec![
         RamWrite {
             addr: STUB3_ADDR,
@@ -316,7 +353,7 @@ pub fn pre_event_writes(player: &str, role: crate::battle::session::BattleRole) 
             addr: EV_MAILBOX_ADDR,
             bytes: vec![0; 16],
         },
-        u32_write(TCB_HOOK_ADDR, EV_STUB_ADDR),
+        u32_write(hook_slot, EV_STUB_ADDR),
     ]);
     writes
 }
@@ -697,7 +734,7 @@ mod tests {
             (BattleRole::Inviter, 0u32, 1u32),
             (BattleRole::Accepter, 1, 0),
         ] {
-            let writes = pre_event_writes("beto", role);
+            let writes = pre_event_writes("beto", role, TCB_HOOK_ADDR);
             let mut ram = vec![0u8; RAM_LEN];
             apply(&mut ram, &writes);
             for write in &writes {
@@ -730,6 +767,47 @@ mod tests {
             assert!(ram[off(EV_MAILBOX_ADDR)..off(EV_MAILBOX_ADDR) + 16].iter().all(|b| *b == 0));
             assert_eq!(get32(&ram, TCB_HOOK_ADDR), EV_STUB_ADDR);
         }
+    }
+
+    #[test]
+    fn the_hook_goes_into_the_field_task_found_by_its_callback_not_a_fixed_slot() {
+        // After a battle the field rebuilds its tasks; the field task may sit in another TCB.
+        let sentinel = FIELD_TCB_MANAGER + 8;
+        let tcb = |n: u32| 0x0223_4DC8 + n * 0x38;
+        let build = |field_at: u32| {
+            let mut ram = vec![0u8; RAM_LEN];
+            // sentinel -> tcb(0) -> tcb(1) -> tcb(2) -> sentinel
+            put32(&mut ram, sentinel + 8, tcb(0));
+            for n in 0..3 {
+                put32(&mut ram, tcb(n) + 8, if n == 2 { sentinel } else { tcb(n + 1) });
+                put32(&mut ram, tcb(n) + 0x14, 0x0219_9249);
+            }
+            put32(&mut ram, tcb(field_at) + 0x14, FIELD_TCB_CALLBACK);
+            ram
+        };
+        assert_eq!(find_field_tcb_slot(&build(0)), Some(tcb(0) + 0x14));
+        assert_eq!(find_field_tcb_slot(&build(2)), Some(tcb(2) + 0x14));
+        // Already hooked by an earlier prepare: the same slot.
+        let mut hooked = build(1);
+        put32(&mut hooked, tcb(1) + 0x14, EV_STUB_ADDR);
+        assert_eq!(find_field_tcb_slot(&hooked), Some(tcb(1) + 0x14));
+        // No field task: nothing to hook (the battle is cancelled, nothing is written).
+        let mut none = build(0);
+        put32(&mut none, tcb(0) + 0x14, 0x0219_9249);
+        assert_eq!(find_field_tcb_slot(&none), None);
+        assert_eq!(find_field_tcb_slot(&vec![0u8; RAM_LEN]), None);
+        // A list that loops back on itself without the sentinel ends.
+        let mut looped = build(0);
+        put32(&mut looped, tcb(0) + 0x14, 0x0219_9249);
+        put32(&mut looped, tcb(2) + 8, tcb(0));
+        assert_eq!(find_field_tcb_slot(&looped), None);
+        // The pre-event writes put the hook in that slot.
+        let slot = tcb(2) + 0x14;
+        let writes = pre_event_writes("beto", BattleRole::Inviter, slot);
+        let mut ram = build(2);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, slot), EV_STUB_ADDR);
+        assert_eq!(get32(&ram, tcb(0) + 0x14), 0x0219_9249, "other tasks untouched");
     }
 
     fn ready_ram() -> Vec<u8> {

@@ -436,8 +436,11 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   same event when its field gate opens. Pre-event writes happen only in the field: the mailbox
   stubs (`stub3`, vendored byte-pinned from the spike), data and rings, local/peer net ids
   (inviter = netId 0/server, accepter = 1), a distinct MAC derived from this player's name in
-  both MAC words (`0x023FFCF4` and `0x02141A16`), and the event-push hook (`stub4d`, TCB slot
-  `0x02234DDC`; the field slot is never restored).
+  both MAC words (`0x023FFCF4` and `0x02141A16`), and the event-push hook (`stub4d`) in the
+  callback slot of the field-map task, found by walking the field TCB manager's list
+  (`0x02234D50`) for the callback `0x02180955` — the field rebuilds its tasks after a battle, so
+  the slot is never assumed. If the task is not found, nothing is written and the battle is
+  cancelled. The slot is never restored.
 * **Install.** When the L23 conditions hold (overlay manager entries 31 and 174 active, pNet
   with `pDevTable == 0x02176640`, `_pNetState` at `NetState_IrcConnect`, `NetIwSystem` state 0,
   `sNetSystem` non-null) the app writes the fake IR table `0x02176640` (callbacks/replies/voids

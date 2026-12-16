@@ -140,9 +140,10 @@ impl BattleRuntime {
         emu: &mut Emulator,
         hub: &Hub,
         effects: Vec<BattleEffect>,
-        _frame: u64,
+        frame: u64,
     ) {
-        for effect in effects {
+        let mut queue: std::collections::VecDeque<BattleEffect> = effects.into();
+        while let Some(effect) = queue.pop_front() {
             match effect {
                 BattleEffect::Relay { to, message } => {
                     if let Some(relay) = &self.relay {
@@ -174,7 +175,22 @@ impl BattleRuntime {
                         let Some(role) = self.session.current_role() else {
                             continue;
                         };
-                        let writes = ram::pre_event_writes(&self.player, role);
+                        // Hook the field task wherever it lives now; never write a blind slot.
+                        let slot = ram::find_field_tcb_slot(ram_view(emu).data);
+                        let Some(slot) = slot else {
+                            eprintln!(
+                                "battle: the field task was not found; the battle is cancelled"
+                            );
+                            if let Some(id) = self.session.battle_id().map(str::to_string)
+                                && let Ok(cancel) = self
+                                    .session
+                                    .command(frame, super::session::BattleCommand::Cancel { id })
+                            {
+                                queue.extend(cancel);
+                            }
+                            continue;
+                        };
+                        let writes = ram::pre_event_writes(&self.player, role, slot);
                         let mut ok = true;
                         for write in writes {
                             if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
@@ -191,7 +207,7 @@ impl BattleRuntime {
                             self.in_ring = InRing::new();
                             self.ready_in.clear();
                             eprintln!(
-                                "battle: pre-event writes in place for {} (netId {})",
+                                "battle: pre-event writes in place for {} (netId {}, field task hook at 0x{slot:08X})",
                                 self.player,
                                 role.net_id()
                             );
