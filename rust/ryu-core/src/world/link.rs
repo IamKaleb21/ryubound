@@ -11,6 +11,26 @@ pub const GLOBAL_SCRIPTS_PATH: &str = "a/0/5/6";
 /// The ROM file-system path of the in-game trade offer records (`/a/1/6/3`).
 pub const TRADE_OFFERS_PATH: &str = "a/1/6/3";
 
+/// The ROM file-system path of the script message archive (`/a/0/0/3`).
+pub const SCRIPT_TEXT_PATH: &str = "a/0/0/3";
+
+/// The subfile index of `SCRIPT_TEXT_GLOBAL_COMMON` in [`SCRIPT_TEXT_PATH`].
+pub const SCRIPT_TEXT_FILE_INDEX: usize = 208;
+
+/// The texts the link menu appends to [`SCRIPT_TEXT_PATH`] file
+/// [`SCRIPT_TEXT_FILE_INDEX`], in message-id order: the trade entry, the battle entry and the
+/// waiting message.
+pub const LINK_TEXTS: [&str; 3] = ["Intercambiar", "Combatir", "Esperando a tu amigo..."];
+
+/// Index in [`LINK_TEXTS`] of the trade menu text (`Intercambiar`).
+pub const LINK_TEXT_TRADE: usize = 0;
+
+/// Index in [`LINK_TEXTS`] of the battle menu text (`Combatir`).
+pub const LINK_TEXT_BATTLE: usize = 1;
+
+/// Index in [`LINK_TEXTS`] of the battle waiting text (`Esperando a tu amigo...`).
+pub const LINK_TEXT_WAIT: usize = 2;
+
 /// Global script id the patched ROM replaces (range 10250..10259 -> file 1250).
 pub const TRADE_SCRIPT_ID: u16 = 10250;
 
@@ -28,6 +48,15 @@ pub const VAR_SLOT: u16 = 0x8020;
 
 /// Local variable the driver writes to advance the waiting script.
 pub const VAR_GO: u16 = 0x8021;
+
+/// Local variable the link menu writes the chosen entry's value to (`0xFFFE` on B cancel).
+pub const VAR_CHOICE: u16 = 0x8022;
+
+/// [`VAR_CHOICE`] value: `Intercambiar` (run the trade body).
+pub const CHOICE_TRADE: u16 = 1;
+
+/// [`VAR_CHOICE`] value: `Combatir` (show the waiting text and wait for [`VAR_GO`]).
+pub const CHOICE_BATTLE: u16 = 2;
 
 /// [`VAR_GO`] value: run the trade with the chosen party slot.
 pub const VAR_GO_TRADE: u16 = 1;
@@ -54,7 +83,7 @@ pub fn local_var_address(script_work: u32, id: u16) -> Option<u32> {
 
 // ---------------------------------------------------------------- trade script bytes
 
-/// The script command opcodes the trade script uses (fuddlesworth/pokebw2 field commands).
+/// The script command opcodes the link scripts use (fuddlesworth/pokebw2 field commands).
 const CMD_CALL_POKEMON_SELECT: u16 = 0x0107;
 const CMD_WORK_CMP_CONST: u16 = 0x0019;
 const CMD_JUMP_IF: u16 = 0x001F;
@@ -62,6 +91,11 @@ const CMD_SLEEP: u16 = 0x0003;
 const CMD_JUMP: u16 = 0x001E;
 const CMD_FIELD_TRADE_START: u16 = 0x01B4;
 const CMD_HALT: u16 = 0x0002;
+const CMD_LIST_MENU_ANCHOR_TOP_LEFT: u16 = 0x00AE;
+const CMD_LIST_MENU_ADD: u16 = 0x00AF;
+const CMD_LIST_MENU_SHOW: u16 = 0x00B0;
+const CMD_SYSTEM_MESSAGE_ASYNC: u16 = 0x0035;
+const CMD_SYSTEM_MESSAGE_CLOSE: u16 = 0x0036;
 
 /// The comparison code `VMJumpIf` takes for equality.
 const CMP_EQ: u8 = 1;
@@ -69,8 +103,18 @@ const CMP_EQ: u8 = 1;
 const CALL_SELECT_NONE: u16 = 0;
 /// Frames the waiting loop sleeps between checks of [`VAR_GO`].
 const WAIT_SLEEP_FRAMES: u16 = 15;
-/// The 0 marker `WorkCmpConst` compares [`VAR_PICKED`] against.
-const PICKED_CANCELLED: u16 = 0;
+/// The 0 marker `WorkCmpConst` compares [`VAR_PICKED`] against, and the running [`VAR_GO`].
+const WAIT_GO_RUNNING: u16 = 0;
+/// The list menu's position and frame (`ListMenuAnchorTopLeft(x, y, cursor, flags, resultVar)`).
+const MENU_X: u16 = 1;
+const MENU_Y: u16 = 1;
+const MENU_CURSOR: u16 = 0;
+/// List menu flags: nonzero enables B cancel, which writes `0xFFFE` to the result variable.
+const MENU_FLAGS_B_CANCEL: u16 = 1;
+/// `ListMenuAdd` description marker: no description.
+const MENU_NO_DESCRIPTION: u16 = 0xFFFF;
+/// `SystemMessageAsync` position for the bottom message box.
+const MESSAGE_POSITION_BOTTOM: u16 = 2;
 /// The script file's offset table terminator.
 const SCRIPT_OFFSET_TABLE_END: u16 = 0xFD13;
 /// Bytes before the code: one 4-byte relative offset entry and the 2-byte table terminator.
@@ -80,17 +124,29 @@ const SCRIPT_OFFSET_ENTRY: u32 = SCRIPT_CODE_OFFSET - 4;
 
 #[derive(Clone, Copy)]
 enum Target {
+    /// Trade wait loop.
     Loop,
+    /// Trade start (`FieldTradeStart`).
     Trade,
+    /// Trade end / halt.
     End,
+    /// Start of the L13 trade body inside the link menu script.
+    TradeBody,
+    /// Start of the battle wait branch.
+    Battle,
+    /// Battle wait loop.
+    BattleLoop,
 }
 
-/// Builds the trade script bytecode, patching relative jump operands once targets are bound.
+/// Builds the link script bytecode, patching relative jump operands once targets are bound.
 struct ScriptBuilder {
     code: Vec<u8>,
     loop_at: Option<usize>,
     trade_at: Option<usize>,
     end_at: Option<usize>,
+    trade_body_at: Option<usize>,
+    battle_at: Option<usize>,
+    battle_loop_at: Option<usize>,
     fixups: Vec<(usize, Target)>,
 }
 
@@ -101,6 +157,9 @@ impl ScriptBuilder {
             loop_at: None,
             trade_at: None,
             end_at: None,
+            trade_body_at: None,
+            battle_at: None,
+            battle_loop_at: None,
             fixups: Vec::new(),
         }
     }
@@ -149,6 +208,9 @@ impl ScriptBuilder {
             Target::Loop => self.loop_at = Some(at),
             Target::Trade => self.trade_at = Some(at),
             Target::End => self.end_at = Some(at),
+            Target::TradeBody => self.trade_body_at = Some(at),
+            Target::Battle => self.battle_at = Some(at),
+            Target::BattleLoop => self.battle_loop_at = Some(at),
         }
     }
 
@@ -163,8 +225,55 @@ impl ScriptBuilder {
         self.u16_arg(party_slot_var);
     }
 
+    fn list_menu_anchor_top_left(&mut self, x: u16, y: u16, cursor: u16, flags: u16, result_var: u16) {
+        self.op(CMD_LIST_MENU_ANCHOR_TOP_LEFT);
+        for value in [x, y, cursor, flags, result_var] {
+            self.u16_arg(value);
+        }
+    }
+
+    fn list_menu_add(&mut self, message: u16, description: u16, value: u16) {
+        self.op(CMD_LIST_MENU_ADD);
+        for arg in [message, description, value] {
+            self.u16_arg(arg);
+        }
+    }
+
+    fn list_menu_show(&mut self) {
+        self.op(CMD_LIST_MENU_SHOW);
+    }
+
+    fn system_message_async(&mut self, message: u16, position: u16) {
+        self.op(CMD_SYSTEM_MESSAGE_ASYNC);
+        self.u16_arg(message);
+        self.u16_arg(position);
+    }
+
+    fn system_message_close(&mut self) {
+        self.op(CMD_SYSTEM_MESSAGE_CLOSE);
+    }
+
     fn halt(&mut self) {
         self.op(CMD_HALT);
+    }
+
+    /// The L13 trade body: `CallPokemonSelect`, cancel check, wait on [`VAR_GO`], then
+    /// `FieldTradeStart` and halt.
+    fn emit_trade_body(&mut self) {
+        self.call_pokemon_select(CALL_SELECT_NONE, VAR_PICKED, VAR_SLOT, CALL_SELECT_NONE);
+        self.work_cmp_const(VAR_PICKED, WAIT_GO_RUNNING);
+        self.jump_if_eq(Target::End);
+        self.bind(Target::Loop);
+        self.sleep(WAIT_SLEEP_FRAMES);
+        self.work_cmp_const(VAR_GO, VAR_GO_TRADE);
+        self.jump_if_eq(Target::Trade);
+        self.work_cmp_const(VAR_GO, VAR_GO_CANCEL);
+        self.jump_if_eq(Target::End);
+        self.jump(Target::Loop);
+        self.bind(Target::Trade);
+        self.field_trade_start(TRADE_OFFER_INDEX, VAR_SLOT);
+        self.bind(Target::End);
+        self.halt();
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -173,6 +282,9 @@ impl ScriptBuilder {
                 Target::Loop => self.loop_at,
                 Target::Trade => self.trade_at,
                 Target::End => self.end_at,
+                Target::TradeBody => self.trade_body_at,
+                Target::Battle => self.battle_at,
+                Target::BattleLoop => self.battle_loop_at,
             }
             .expect("every bound target is resolved");
             let relative = position as i32 - (at + 4) as i32;
@@ -186,25 +298,51 @@ impl ScriptBuilder {
     }
 }
 
-/// The bytes of the script file 1250 the patcher places (odd task L13).
+/// The bytes of the L13 trade script (its own file, before the link menu; odd task L13).
 ///
 /// `CallPokemonSelect(0, VAR_PICKED, VAR_SLOT, 0)`; if `VAR_PICKED == 0` end; loop
 /// `{ Sleep 15; VAR_GO == 1 -> FieldTradeStart(24, VAR_SLOT) then end; VAR_GO == 2 -> end }`.
+#[cfg(test)]
 pub(crate) fn trade_script_file() -> Vec<u8> {
     let mut script = ScriptBuilder::new();
-    script.call_pokemon_select(CALL_SELECT_NONE, VAR_PICKED, VAR_SLOT, CALL_SELECT_NONE);
-    script.work_cmp_const(VAR_PICKED, PICKED_CANCELLED);
-    script.jump_if_eq(Target::End);
-    script.bind(Target::Loop);
+    script.emit_trade_body();
+    script.finish()
+}
+
+/// The bytes of the link menu script the patcher places at global script 10250 (odd task L27).
+///
+/// The list menu offers `Intercambiar` ([`CHOICE_TRADE`]) and `Combatir` ([`CHOICE_BATTLE`]) and
+/// writes the choice to [`VAR_CHOICE`] (B cancel yields `0xFFFE`, which falls through to halt).
+/// Choice 1 runs the unchanged L13 trade body; choice 2 shows the waiting text and waits, `Sleep
+/// 15` at a time, until [`VAR_GO`] is nonzero, then closes the message and halts. `text_ids` are
+/// the message ids of [`LINK_TEXTS`] in that order.
+pub(crate) fn link_script_file(text_ids: [u16; 3]) -> Vec<u8> {
+    let [trade_text, battle_text, wait_text] = text_ids;
+    let mut script = ScriptBuilder::new();
+    script.list_menu_anchor_top_left(
+        MENU_X,
+        MENU_Y,
+        MENU_CURSOR,
+        MENU_FLAGS_B_CANCEL,
+        VAR_CHOICE,
+    );
+    script.list_menu_add(trade_text, MENU_NO_DESCRIPTION, CHOICE_TRADE);
+    script.list_menu_add(battle_text, MENU_NO_DESCRIPTION, CHOICE_BATTLE);
+    script.list_menu_show();
+    script.work_cmp_const(VAR_CHOICE, CHOICE_TRADE);
+    script.jump_if_eq(Target::TradeBody);
+    script.work_cmp_const(VAR_CHOICE, CHOICE_BATTLE);
+    script.jump_if_eq(Target::Battle);
+    script.halt();
+    script.bind(Target::TradeBody);
+    script.emit_trade_body();
+    script.bind(Target::Battle);
+    script.system_message_async(wait_text, MESSAGE_POSITION_BOTTOM);
+    script.bind(Target::BattleLoop);
     script.sleep(WAIT_SLEEP_FRAMES);
-    script.work_cmp_const(VAR_GO, VAR_GO_TRADE);
-    script.jump_if_eq(Target::Trade);
-    script.work_cmp_const(VAR_GO, VAR_GO_CANCEL);
-    script.jump_if_eq(Target::End);
-    script.jump(Target::Loop);
-    script.bind(Target::Trade);
-    script.field_trade_start(TRADE_OFFER_INDEX, VAR_SLOT);
-    script.bind(Target::End);
+    script.work_cmp_const(VAR_GO, WAIT_GO_RUNNING);
+    script.jump_if_eq(Target::BattleLoop);
+    script.system_message_close();
     script.halt();
     script.finish()
 }
@@ -357,9 +495,15 @@ mod tests {
         assert_eq!(VAR_PICKED, 0x8010);
         assert_eq!(VAR_SLOT, 0x8020);
         assert_eq!(VAR_GO, 0x8021);
+        assert_eq!(VAR_CHOICE, 0x8022);
         assert_eq!(VAR_GO_TRADE, 1);
         assert_eq!(VAR_GO_CANCEL, 2);
+        assert_eq!(CHOICE_TRADE, 1);
+        assert_eq!(CHOICE_BATTLE, 2);
         assert_eq!(UNUSED_SCRIPT_10250.to_vec(), hex("0200000013fd2e0030002f0002000000"));
+        assert_eq!(SCRIPT_TEXT_PATH, "a/0/0/3");
+        assert_eq!(SCRIPT_TEXT_FILE_INDEX, 208);
+        assert_eq!(LINK_TEXTS, ["Intercambiar", "Combatir", "Esperando a tu amigo..."]);
     }
 
     #[test]
@@ -401,6 +545,130 @@ mod tests {
             let target = (at + 4) as i32 + delta;
             assert!(target >= code && target < script.len() as i32, "jump at {at}");
         }
+    }
+
+    /// The link menu script, pinned byte for byte. `[28, 29, 30]` are the three appended text
+    /// ids; jumps were computed by hand:
+    /// - file 45 delta +15 -> 64 (menu dispatch to the trade body)
+    /// - file 58 delta +69 -> 131 (menu dispatch to the battle wait)
+    /// - file 83 delta +42 -> 129 (trade cancel -> trade end)
+    /// - file 100 delta +19 -> 123 (trade start)
+    /// - file 113 delta +12 -> 129 (trade cancel -> trade end)
+    /// - file 119 delta -36 -> 87 (trade wait loop)
+    /// - file 150 delta -17 -> 137 (battle wait loop)
+    const EXPECTED_LINK_SCRIPT: &str = "0200000013fd\
+        ae00 0100 0100 0000 0100 2280\
+        af00 1c00 ffff 0100\
+        af00 1d00 ffff 0200\
+        b000\
+        1900 2280 0100\
+        1f00 01 0f000000\
+        1900 2280 0200\
+        1f00 01 45000000\
+        0200\
+        0701 0000 1080 2080 0000\
+        1900 1080 0000\
+        1f00 01 2a000000\
+        0300 0f00\
+        1900 2180 0100\
+        1f00 01 13000000\
+        1900 2180 0200\
+        1f00 01 0c000000\
+        1e00 dcffffff\
+        b401 1800 2080\
+        0200\
+        3500 1e00 0200\
+        0300 0f00\
+        1900 2180 0000\
+        1f00 01 efffffff\
+        3600\
+        0200";
+
+    #[test]
+    fn the_link_script_file_is_exactly_the_expected_menu_bytes() {
+        let script = link_script_file([28, 29, 30]);
+        assert_eq!(script, hex(EXPECTED_LINK_SCRIPT));
+        assert_eq!(script.len(), 158);
+        // Header: one relative offset entry and the 0xFD13 end marker, code at 6.
+        assert_eq!(&script[0..4], &2u32.to_le_bytes());
+        assert_eq!(&script[4..6], &0xFD13u16.to_le_bytes());
+        // The jumps pinned above, checked against the file offsets.
+        let deltas = [
+            (45usize, 15i32, 64usize),
+            (58, 69, 131),
+            (83, 42, 129),
+            (100, 19, 123),
+            (113, 12, 129),
+            (119, -36, 87),
+            (150, -17, 137),
+        ];
+        for (operand, delta, target) in deltas {
+            let stored = i32::from_le_bytes(script[operand..operand + 4].try_into().unwrap());
+            assert_eq!(stored, delta, "jump operand at {operand}");
+            assert_eq!((operand + 4) as i32 + stored, target as i32, "jump at {operand}");
+        }
+    }
+
+    #[test]
+    fn the_link_script_jumps_land_on_instruction_starts() {
+        let script = link_script_file([28, 29, 30]);
+        let mut starts = Vec::new();
+        let mut at = 6usize;
+        while at < script.len() {
+            starts.push(at);
+            let op = u16::from_le_bytes(script[at..at + 2].try_into().unwrap());
+            let len = match op {
+                0x00ae => 2 + 5 * 2,
+                0x00af => 2 + 3 * 2,
+                0x00b0 | 0x0036 | 0x0002 => 2,
+                0x0019 => 2 + 2 * 2,
+                0x001f => 2 + 1 + 4,
+                0x0003 => 2 + 2,
+                0x0107 => 2 + 4 * 2,
+                0x01b4 => 2 + 2 * 2,
+                0x0035 => 2 + 2 * 2,
+                0x001e => 2 + 4,
+                other => panic!("unexpected opcode 0x{other:04X} at {at}"),
+            };
+            at += len;
+        }
+        assert_eq!(at, script.len(), "the walk ends exactly at the file end");
+        let mut jumps = Vec::new();
+        for &start in &starts {
+            let op = u16::from_le_bytes(script[start..start + 2].try_into().unwrap());
+            let (operand, next) = match op {
+                0x001f => (start + 3, start + 7),
+                0x001e => (start + 2, start + 6),
+                _ => continue,
+            };
+            let delta = i32::from_le_bytes(script[operand..operand + 4].try_into().unwrap());
+            jumps.push((start, (next as i32 + delta) as usize));
+        }
+        assert_eq!(
+            jumps,
+            vec![
+                (42, 64),
+                (55, 131),
+                (80, 129),
+                (97, 123),
+                (110, 129),
+                (117, 87),
+                (147, 137),
+            ]
+        );
+        for (start, target) in jumps {
+            assert!(
+                starts.contains(&target),
+                "jump at {start} lands at {target}, not an instruction start"
+            );
+        }
+    }
+
+    #[test]
+    fn the_link_script_keeps_the_trade_body_bytes_identical() {
+        let menu = link_script_file([28, 29, 30]);
+        let trade = trade_script_file();
+        assert_eq!(&menu[64..131], &trade[6..], "the L13 trade body is unchanged");
     }
 
     // ---------------------------------------------------------------- trade offer records

@@ -107,6 +107,147 @@ pub fn decode_gen5_text(buf: &[u8]) -> Vec<String> {
     out
 }
 
+/// Encrypts one string for a Gen 5 message-bank entry `msg_id`, matching [`decode_gen5_text`]:
+/// UTF-16 code units with spaces as `0xFFFE` and a `0xFFFF` terminator, each word XORed with a
+/// key that starts at `((msg_id + 3) * 0x2983) & 0xFFFF` and rotates left by 3 before the next
+/// word. Returns the encrypted words in storage order.
+pub fn encode_gen5_text(msg_id: u16, text: &str) -> Result<Vec<u8>, String> {
+    let mut words: Vec<u16> = Vec::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if c == ' ' {
+            words.push(0xfffe);
+            continue;
+        }
+        let code = u32::from(c);
+        if code == 0xffff || code == 0xfffe || code == 0xf000 {
+            return Err(format!("cannot encode U+{code:04X} in Gen 5 text"));
+        }
+        let code = u16::try_from(code)
+            .map_err(|_| format!("cannot encode U+{code:04X} in Gen 5 text"))?;
+        words.push(code);
+    }
+    words.push(0xffff);
+    let mut key = ((u32::from(msg_id) + 3).wrapping_mul(0x2983) & 0xffff) as u16;
+    let mut out = Vec::with_capacity(words.len() * 2);
+    for word in words {
+        out.extend_from_slice(&(word ^ key).to_le_bytes());
+        key = key.rotate_left(3);
+    }
+    Ok(out)
+}
+
+/// Appends `texts` to a one-language Gen 5 text bank (the `/a/0/0/3` message-file format:
+/// header, block size, entry table, strings) and returns the new bank and the message ids of the
+/// appended entries (`old lineCount + i`). Refuses banks whose header is not the one-language
+/// format, whose entry table or strings fall outside the block, or whose count would overflow.
+pub fn append_gen5_text_bank(bank: &[u8], texts: &[&str]) -> Result<(Vec<u8>, Vec<u16>), String> {
+    const HEADER_LEN: usize = 16;
+    const BLOCK_SIZE_FIELD: usize = 4;
+    const ENTRY_LEN: usize = 8;
+    if bank.len() < HEADER_LEN {
+        return Err("not a Gen 5 text bank: its header is cut off".into());
+    }
+    let lang_count = u16_at(bank, 0);
+    let line_count = usize::from(u16_at(bank, 2));
+    let lang_offset = u32_at(bank, 12) as usize;
+    if lang_count != 1 || lang_offset != HEADER_LEN {
+        return Err(format!(
+            "not a one-language Gen 5 text bank: {lang_count} languages, language offset \
+             {lang_offset}"
+        ));
+    }
+    let block_size = u32_at(bank, lang_offset) as usize;
+    let block_end = lang_offset
+        .checked_add(block_size)
+        .filter(|end| *end <= bank.len())
+        .ok_or_else(|| {
+            format!("damaged Gen 5 text bank: block of {block_size} bytes runs past the file")
+        })?;
+    let block = &bank[lang_offset..block_end];
+    let table_end = BLOCK_SIZE_FIELD
+        .checked_add(
+            line_count
+                .checked_mul(ENTRY_LEN)
+                .ok_or("damaged Gen 5 text bank: too many entries")?,
+        )
+        .ok_or("damaged Gen 5 text bank: entry table too large")?;
+    if block.len() < table_end {
+        return Err(format!(
+            "damaged Gen 5 text bank: entry table of {line_count} entries runs past the block"
+        ));
+    }
+    let new_count = line_count
+        .checked_add(texts.len())
+        .filter(|count| *count <= usize::from(u16::MAX))
+        .ok_or("too many entries for a Gen 5 text bank")?;
+    let mut entries: Vec<(u32, u16, u16)> = Vec::with_capacity(line_count);
+    let mut strings_end = table_end;
+    for i in 0..line_count {
+        let at = BLOCK_SIZE_FIELD + i * ENTRY_LEN;
+        let offset = u32_at(block, at) as usize;
+        let length = u16_at(block, at + 4);
+        let reserved = u16_at(block, at + 6);
+        if length > 0 {
+            let end = offset
+                .checked_add(usize::from(length) * 2)
+                .ok_or_else(|| format!("damaged Gen 5 text bank: entry {i} string overflows"))?;
+            if offset < table_end || end > block.len() {
+                return Err(format!(
+                    "damaged Gen 5 text bank: entry {i} string lies outside the block"
+                ));
+            }
+            strings_end = strings_end.max(end);
+        }
+        entries.push((offset as u32, length, reserved));
+    }
+    let old_strings = &block[table_end..strings_end];
+    let added_table = texts.len() * ENTRY_LEN;
+    let new_table_end = table_end + added_table;
+    let mut new_entries: Vec<(u32, u16, u16)> = Vec::with_capacity(new_count);
+    for &(offset, length, reserved) in &entries {
+        let shifted = if length == 0 && offset == 0 {
+            0
+        } else {
+            offset
+                .checked_add(added_table as u32)
+                .ok_or("Gen 5 text bank entry offset overflows")?
+        };
+        new_entries.push((shifted, length, reserved));
+    }
+    let first_new = new_table_end + old_strings.len();
+    let mut new_strings = Vec::new();
+    let mut ids = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let id = (line_count + i) as u16;
+        let encoded = encode_gen5_text(id, text)?;
+        let words = u16::try_from(encoded.len() / 2)
+            .map_err(|_| "a Gen 5 text string is too long for a bank entry".to_string())?;
+        let offset = u32::try_from(first_new + new_strings.len())
+            .map_err(|_| "the Gen 5 text bank is too large".to_string())?;
+        new_entries.push((offset, words, 0));
+        new_strings.extend_from_slice(&encoded);
+        ids.push(id);
+    }
+    let new_block_size = BLOCK_SIZE_FIELD + new_count * ENTRY_LEN + old_strings.len() + new_strings.len();
+    let new_block_size = u32::try_from(new_block_size)
+        .map_err(|_| "the Gen 5 text bank is too large".to_string())?;
+    let mut out = Vec::with_capacity(lang_offset + new_block_size as usize);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(new_count as u16).to_le_bytes());
+    out.extend_from_slice(&new_block_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(lang_offset as u32).to_le_bytes());
+    out.extend_from_slice(&new_block_size.to_le_bytes());
+    for (offset, length, reserved) in new_entries {
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&reserved.to_le_bytes());
+    }
+    out.extend_from_slice(old_strings);
+    out.extend_from_slice(&new_strings);
+    Ok((out, ids))
+}
+
 /// The text of one decoded string, with its control codes applied and its space collapsed.
 fn text_of(words: &[u16]) -> String {
     let mut text = String::with_capacity(words.len());
@@ -3984,6 +4125,153 @@ mod tests {
     fn decode_gen5_text_unpacks_the_9_bit_strings() {
         let file = gen5_text_file(&[compressed(&[0x41, 0x42, 0x43, 0xffff])]);
         assert_eq!(decode_gen5_text(&file), vec!["ABC"]);
+    }
+
+    // ---------------------------------------------------------------- Gen 5 text encoding and append
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .map(|b| match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                other => panic!("not hex: {}", other as char),
+            })
+            .collect();
+        assert_eq!(digits.len() % 2, 0);
+        digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+    }
+
+    /// A one-language text bank (the `/a/0/0/3` message file format) with `entries`, encrypted
+    /// independently of the production encoder.
+    fn one_language_text_bank(entries: &[&str]) -> Vec<u8> {
+        let table_end = 4 + entries.len() * 8;
+        let mut table = Vec::new();
+        let mut strings = Vec::new();
+        for (id, text) in entries.iter().enumerate() {
+            let mut words: Vec<u16> = text
+                .chars()
+                .map(|c| if c == ' ' { 0xfffe } else { c as u16 })
+                .collect();
+            words.push(0xffff);
+            let offset = table_end + strings.len();
+            table.extend_from_slice(&(offset as u32).to_le_bytes());
+            table.extend_from_slice(&(words.len() as u16).to_le_bytes());
+            table.extend_from_slice(&0u16.to_le_bytes());
+            let mut key = ((u32::from(id as u16) + 3).wrapping_mul(0x2983) & 0xffff) as u16;
+            for word in words {
+                strings.extend_from_slice(&(word ^ key).to_le_bytes());
+                key = key.rotate_left(3);
+            }
+        }
+        let block_size = table_end + strings.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&strings);
+        out
+    }
+
+    #[test]
+    fn encode_gen5_text_uses_the_message_key_and_space_code() {
+        assert_eq!(encode_gen5_text(0, "").unwrap(), hex_bytes("7683"));
+        assert_eq!(encode_gen5_text(0, "A B").unwrap(), hex_bytes("c87cb51b1d2206ed"));
+        assert_eq!(
+            encode_gen5_text(28, "Intercambiar").unwrap(),
+            hex_bytes("9406863635b768ba1fd00d83151bcddb64dd5fe8d641c80d2f92")
+        );
+        assert_eq!(
+            encode_gen5_text(29, "Combatir").unwrap(),
+            hex_bytes("23306e83611802c067034418e9c1740ccf9f")
+        );
+        assert_eq!(
+            encode_gen5_text(30, "Esperando a tu amigo...").unwrap(),
+            hex_bytes("a65969cfa678d6c6ec3590ace3670f3c36e331e519d6384c419ed9f199725d6b8e5973cfb178dcc6b035dfaca36794c3")
+        );
+    }
+
+    #[test]
+    fn encode_gen5_text_round_trips_through_the_decoder() {
+        let texts = ["Hola amigo", "Esperando a tu amigo...", "Intercambiar", "Combatir"];
+        let (bank, ids) = append_gen5_text_bank(&one_language_text_bank(&[]), &texts).unwrap();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        assert_eq!(decode_gen5_text(&bank), texts);
+    }
+
+    #[test]
+    fn append_gen5_text_bank_keeps_the_old_entries_and_returns_their_ids() {
+        let old = one_language_text_bank(&["Hola", "Mundo"]);
+        let link = ["Intercambiar", "Combatir", "Esperando a tu amigo..."];
+        let (new, ids) = append_gen5_text_bank(&old, &link).unwrap();
+        assert_eq!(ids, vec![2, 3, 4]);
+        let mut want = vec!["Hola", "Mundo"];
+        want.extend(link);
+        assert_eq!(decode_gen5_text(&new), want);
+
+        // Header: one language, five lines, max block = block size = file - 16.
+        assert_eq!(u16::from_le_bytes(new[0..2].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(new[2..4].try_into().unwrap()), 5);
+        let max_block = u32::from_le_bytes(new[4..8].try_into().unwrap());
+        assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(new[12..16].try_into().unwrap()), 16);
+        let block_size = u32::from_le_bytes(new[16..20].try_into().unwrap());
+        assert_eq!(block_size as usize, new.len() - 16);
+        assert_eq!(max_block, block_size);
+
+        // Old entries keep their length and reserved word; their offsets shift by the three new
+        // 8-byte table entries and the old encrypted string bytes stay identical.
+        let old_table_end = 4 + 2 * 8;
+        let new_table_end = 4 + 5 * 8;
+        let old_strings = &old[16 + old_table_end..];
+        assert_eq!(
+            &new[16 + new_table_end..16 + new_table_end + old_strings.len()],
+            old_strings
+        );
+        for i in 0..2 {
+            let old_at = 16 + 4 + i * 8;
+            let new_at = 16 + 4 + i * 8;
+            let old_offset = u32::from_le_bytes(old[old_at..old_at + 4].try_into().unwrap());
+            let new_offset = u32::from_le_bytes(new[new_at..new_at + 4].try_into().unwrap());
+            assert_eq!(new_offset, old_offset + 3 * 8, "entry {i} offset");
+            assert_eq!(&new[new_at + 4..new_at + 8], &old[old_at + 4..old_at + 8]);
+        }
+        // The appended entries point at the appended strings, in order.
+        let mut cursor = 16 + new_table_end + old_strings.len();
+        for (i, text) in link.iter().enumerate() {
+            let at = 16 + 4 + (2 + i) * 8;
+            let offset = u32::from_le_bytes(new[at..at + 4].try_into().unwrap()) as usize;
+            let words = u16::from_le_bytes(new[at + 4..at + 6].try_into().unwrap()) as usize;
+            assert_eq!(offset, cursor - 16);
+            let bytes = &new[16 + offset..16 + offset + words * 2];
+            assert_eq!(bytes, encode_gen5_text(ids[i], text).unwrap().as_slice());
+            cursor += words * 2;
+        }
+        assert_eq!(cursor - 16, block_size as usize);
+    }
+
+    #[test]
+    fn append_gen5_text_bank_refuses_banks_that_are_not_one_language() {
+        let valid = one_language_text_bank(&["Hola"]);
+        let mut two = valid.clone();
+        two[0..2].copy_from_slice(&2u16.to_le_bytes());
+        let err = append_gen5_text_bank(&two, &["x"]).unwrap_err();
+        assert!(err.contains("one-language"), "clear error, got: {err}");
+        let mut offset = valid.clone();
+        offset[12..16].copy_from_slice(&20u32.to_le_bytes());
+        assert!(append_gen5_text_bank(&offset, &["x"]).unwrap_err().contains("one-language"));
+        assert!(append_gen5_text_bank(&valid[..12], &["x"]).is_err());
+        let mut short = valid.clone();
+        short[16..20].copy_from_slice(&8u32.to_le_bytes());
+        assert!(append_gen5_text_bank(&short, &["x"]).is_err());
+        let mut outside = valid;
+        outside[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+        assert!(append_gen5_text_bank(&outside, &["x"]).is_err());
     }
 
     // ---------------------------------------------------------------- NDS and NARC
