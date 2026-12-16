@@ -25,6 +25,10 @@ const SEND_WAIT: Duration = Duration::from_millis(5);
 /// starves the writer).
 const MAX_READS_PER_TURN: usize = 64;
 
+/// At most this many queued messages are written before the loop reads again (a sustained
+/// backlog never starves the room's incoming messages).
+const MAX_WRITES_PER_TURN: usize = 256;
+
 /// How long one socket write may take before the connection is judged dead.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -316,16 +320,16 @@ fn run(cfg: RelayConfig, rx: Receiver<Outgoing>, inbox: Sender<String>) {
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
                     };
-                    while ok && let Some(msg) = next.take() {
-                        ok = match msg {
-                            Outgoing::State(msg) => {
-                                let sent = ws.write(msg.clone().into()).is_ok();
-                                latest = Some(msg);
-                                sent
-                            }
-                            Outgoing::Direct(msg) => ws.write(msg.into()).is_ok(),
-                        };
-                        next = rx.try_recv().ok();
+                    if ok {
+                        let mut first = next.take();
+                        let (wrote, state, _written) = drain_writes(
+                            || first.take().or_else(|| rx.try_recv().ok()),
+                            |msg| ws.write(msg.to_string().into()).is_ok(),
+                        );
+                        ok = wrote;
+                        if let Some(state) = state {
+                            latest = Some(state);
+                        }
                     }
                     if ok {
                         ok = ws.flush().is_ok();
@@ -352,6 +356,34 @@ fn run(cfg: RelayConfig, rx: Receiver<Outgoing>, inbox: Sender<String>) {
         }
         thread::sleep(backoff(failures));
     }
+}
+
+/// One turn of the outgoing queue: write queued messages through `write` until the queue is
+/// empty, a write fails, or [`MAX_WRITES_PER_TURN`] messages were attempted. Never dequeues another
+/// message after a failed write: the State being written stays in the returned `latest` for the
+/// reconnect, and a queued Direct stays in the channel for the offline drain. Returns whether the
+/// connection is still good, the newest State attempted and how many messages were attempted.
+fn drain_writes(
+    mut next: impl FnMut() -> Option<Outgoing>,
+    mut write: impl FnMut(&str) -> bool,
+) -> (bool, Option<String>, usize) {
+    let mut ok = true;
+    let mut latest = None;
+    let mut attempted = 0;
+    while ok && attempted < MAX_WRITES_PER_TURN {
+        let Some(msg) = next() else {
+            break;
+        };
+        attempted += 1;
+        match msg {
+            Outgoing::State(msg) => {
+                ok = write(&msg);
+                latest = Some(msg);
+            }
+            Outgoing::Direct(msg) => ok = write(&msg),
+        }
+    }
+    (ok, latest, attempted)
 }
 
 /// Connect and put a read and a write timeout on the socket, so the loop never blocks on a silent
@@ -748,5 +780,79 @@ mod tests {
         assert_eq!(backoff(2), Duration::from_secs(2));
         assert_eq!(backoff(4), Duration::from_secs(8));
         assert_eq!(backoff(10), Duration::from_secs(30));
+    }
+
+    fn outgoing_text(msg: Outgoing) -> String {
+        match msg {
+            Outgoing::State(text) | Outgoing::Direct(text) => text,
+        }
+    }
+
+    #[test]
+    fn a_failed_write_stops_the_turn_and_leaves_the_next_message_queued() {
+        let (tx, rx) = mpsc::channel::<Outgoing>();
+        tx.send(Outgoing::Direct("first".into())).expect("queue");
+        tx.send(Outgoing::Direct("second".into())).expect("queue");
+        let mut attempted = Vec::new();
+        let (ok, latest, written) = drain_writes(
+            || rx.try_recv().ok(),
+            |msg| {
+                attempted.push(msg.to_string());
+                false
+            },
+        );
+        assert!(!ok);
+        assert_eq!(attempted, vec!["first".to_string()]);
+        assert_eq!(written, 1);
+        assert!(latest.is_none());
+        assert_eq!(
+            outgoing_text(rx.try_recv().expect("the next message is still queued")),
+            "second"
+        );
+
+        // A failed State write stays in `latest` for the reconnect; the Direct after it stays
+        // queued for the offline drain.
+        let (tx, rx) = mpsc::channel::<Outgoing>();
+        tx.send(Outgoing::State("s1".into())).expect("queue");
+        tx.send(Outgoing::State("s2".into())).expect("queue");
+        tx.send(Outgoing::Direct("d".into())).expect("queue");
+        let mut calls = 0;
+        let (ok, latest, _) = drain_writes(
+            || rx.try_recv().ok(),
+            |_| {
+                calls += 1;
+                calls == 1
+            },
+        );
+        assert!(!ok);
+        assert_eq!(latest.as_deref(), Some("s2"), "the failed State stays in latest");
+        assert_eq!(
+            outgoing_text(rx.try_recv().expect("the Direct is still queued")),
+            "d"
+        );
+    }
+
+    #[test]
+    fn a_sustained_backlog_writes_a_bounded_batch_per_turn() {
+        let (tx, rx) = mpsc::channel::<Outgoing>();
+        for index in 0..(MAX_WRITES_PER_TURN + 7) {
+            tx.send(Outgoing::Direct(format!("m{index}"))).expect("queue");
+        }
+        let mut written = 0usize;
+        let (ok, _, count) = drain_writes(
+            || rx.try_recv().ok(),
+            |_| {
+                written += 1;
+                true
+            },
+        );
+        assert!(ok);
+        assert_eq!(written, MAX_WRITES_PER_TURN);
+        assert_eq!(count, MAX_WRITES_PER_TURN);
+        let mut left = 0;
+        while rx.try_recv().is_ok() {
+            left += 1;
+        }
+        assert_eq!(left, 7, "the rest waits for the next turn, so reads get a turn");
     }
 }
