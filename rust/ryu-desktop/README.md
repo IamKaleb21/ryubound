@@ -446,7 +446,9 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   players' real levels. Nothing is written outside those addresses and the script variables.
 * **Packets and end.** Every frame new OUT-ring packets go to the friend as battle `pkt` relay
   messages (`seq` + 100-byte hex); received packets are delivered into the IN ring in sequence
-  order (the stub's `IN_SEQ` protocol). When the game leaves the link (`isEnded` path back to the
+  order (the stub's `IN_SEQ` protocol), never more than its 16 slots have room for (`IN_SEQ -
+  IN_READ`); the rest waits for the game's next poll. If the game overwrites OUT packets before
+  they are read, the link is ended as lost. When the game leaves the link (`isEnded` path back to the
   field — `pNet` and `sNetSystem` gone for 30 frames; `NetIwSystem` is freed right after
   negotiation and is not a signal) the app sends `end` and restores the original MAC bytes. A
   friend leaving the room (presence expires after ~10 s), a gap in the peer's packet sequence for

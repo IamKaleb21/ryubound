@@ -514,12 +514,25 @@ pub fn raise_error_write() -> RamWrite {
     u32_write(DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET, STUB_TRUE)
 }
 
-/// New OUT-ring packets since `last_seq`, updating `last_seq`.
-pub fn drain_out(ram: &[u8], last_seq: &mut u32) -> Vec<(u32, [u8; PACKET_SIZE])> {
+/// What one read of the OUT ring found: the new packets in order, and how many the game wrote
+/// over before we read them (the link cannot recover from those).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutDrain {
+    pub packets: Vec<(u32, [u8; PACKET_SIZE])>,
+    pub lost: u32,
+}
+
+/// Read the packets the game sent since `last_seq` (advanced past them). More than
+/// [`RING_SLOTS`] new packets means the oldest were overwritten: they are counted as lost.
+pub fn drain_out(ram: &[u8], last_seq: &mut u32) -> OutDrain {
+    let mut drain = OutDrain::default();
     let Some(out_seq) = read_u32(ram, OUT_SEQ_ADDR) else {
-        return Vec::new();
+        return drain;
     };
-    let mut packets = Vec::new();
+    if out_seq.saturating_sub(*last_seq) > RING_SLOTS {
+        drain.lost = out_seq - *last_seq - RING_SLOTS;
+        *last_seq = out_seq - RING_SLOTS;
+    }
     while *last_seq < out_seq {
         let seq = *last_seq;
         let slot = OUT_RING_ADDR + (seq % RING_SLOTS) * RING_SLOT_SIZE;
@@ -528,10 +541,31 @@ pub fn drain_out(ram: &[u8], last_seq: &mut u32) -> Vec<(u32, [u8; PACKET_SIZE])
         else {
             break;
         };
-        packets.push((seq, packet));
+        drain.packets.push((seq, packet));
         *last_seq += 1;
     }
-    packets
+    drain
+}
+
+/// Free IN ring slots: the game's poll has read up to `IN_READ`; `IN_SEQ` is what we delivered.
+#[must_use]
+pub fn in_ring_room(ram: &[u8]) -> u32 {
+    let (Some(delivered), Some(read)) = (read_u32(ram, IN_SEQ_ADDR), read_u32(ram, IN_READ_ADDR))
+    else {
+        return 0;
+    };
+    RING_SLOTS.saturating_sub(delivered.saturating_sub(read))
+}
+
+/// Take from the front of `queue` (in sequence order) as many packets as the IN ring has room
+/// for, and return their writes. The rest stays queued for a later frame.
+pub fn take_deliverable(ram: &[u8], queue: &mut Vec<(u32, [u8; PACKET_SIZE])>) -> Vec<RamWrite> {
+    let room = (in_ring_room(ram) as usize).min(queue.len());
+    if room == 0 {
+        return Vec::new();
+    }
+    let batch: Vec<_> = queue.drain(..room).collect();
+    in_ring_writes(&batch)
 }
 
 /// Writes delivering in-order packets into the IN ring and advancing `IN_SEQ`.
@@ -852,6 +886,48 @@ mod tests {
     }
 
     #[test]
+    fn the_in_ring_never_gets_more_packets_than_the_game_has_room_for() {
+        // Packets reach us in bursts over the network; the game's poll empties the ring once a
+        // frame. Writing past the 16 slots would overwrite packets it has not read yet.
+        let packet = |seq: u32| {
+            let mut p = [0u8; PACKET_SIZE];
+            p[0] = seq as u8;
+            p
+        };
+        let mut ram = vec![0u8; RAM_LEN];
+        let mut queue: Vec<(u32, [u8; PACKET_SIZE])> = (0..20).map(|seq| (seq, packet(seq))).collect();
+        assert_eq!(in_ring_room(&ram), RING_SLOTS);
+        let writes = take_deliverable(&ram, &mut queue);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 16, "only what fits");
+        assert_eq!(queue.len(), 4, "the rest waits");
+        assert_eq!(in_ring_room(&ram), 0);
+        assert!(take_deliverable(&ram, &mut queue).is_empty(), "no room: nothing written");
+        // The game read 10 of them: 10 slots are free again.
+        put32(&mut ram, IN_READ_ADDR, 10);
+        assert_eq!(in_ring_room(&ram), 10);
+        let writes = take_deliverable(&ram, &mut queue);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 20);
+        assert!(queue.is_empty());
+        // Seq 16..19 went to slots 0..3 (already read); slots 10..15 still hold 10..15 unread.
+        assert_eq!(ram[off(IN_RING_ADDR)], 16);
+        assert_eq!(ram[off(IN_RING_ADDR + 10 * RING_SLOT_SIZE)], 10);
+    }
+
+    #[test]
+    fn an_out_ring_overrun_is_reported_not_read_as_packets() {
+        let mut ram = vec![0u8; RAM_LEN];
+        put32(&mut ram, OUT_SEQ_ADDR, 40);
+        let mut last = 0;
+        let drained = drain_out(&ram, &mut last);
+        assert_eq!(drained.lost, 24, "the game overwrote 24 packets before we read them");
+        assert_eq!(drained.packets.first().map(|(seq, _)| *seq), Some(24));
+        assert_eq!(drained.packets.len(), 16);
+        assert_eq!(last, 40);
+    }
+
+    #[test]
     fn the_rings_move_packets_by_seq_slot_and_keep_in_order() {
         let mut ram = vec![0u8; RAM_LEN];
         let packet = |tag: u8| {
@@ -866,8 +942,9 @@ mod tests {
         let mut last = 0;
         let drained = drain_out(&ram, &mut last);
         assert_eq!(last, 2);
-        assert_eq!(drained, vec![(0, packet(7)), (1, packet(8))]);
-        assert!(drain_out(&ram, &mut last).is_empty(), "nothing new");
+        assert_eq!(drained.packets, vec![(0, packet(7)), (1, packet(8))]);
+        assert_eq!(drained.lost, 0);
+        assert!(drain_out(&ram, &mut last).packets.is_empty(), "nothing new");
 
         // Ring wrap: seq 16 lands in slot 0.
         put32(&mut ram, OUT_SEQ_ADDR, 18);
@@ -875,7 +952,7 @@ mod tests {
         put_bytes(&mut ram, OUT_RING_ADDR + RING_SLOT_SIZE, &packet(10));
         last = 16;
         assert_eq!(
-            drain_out(&ram, &mut last),
+            drain_out(&ram, &mut last).packets,
             vec![(16, packet(9)), (17, packet(10))]
         );
 

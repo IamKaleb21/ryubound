@@ -40,6 +40,8 @@ pub struct BattleRuntime {
     pkt_received: u64,
     /// First frame of the current gap in the peer's packet sequence, if any.
     gap_since: Option<u64>,
+    /// The game overwrote OUT packets before we read them: the link is broken.
+    out_lost: bool,
     in_ring: InRing,
     ready_in: Vec<(u32, [u8; PACKET_SIZE])>,
     pages_seen: u64,
@@ -79,6 +81,7 @@ impl BattleRuntime {
             pkt_sent: 0,
             pkt_received: 0,
             gap_since: None,
+            out_lost: false,
             in_ring: InRing::new(),
             ready_in: Vec::new(),
             pages_seen: 0,
@@ -111,18 +114,24 @@ impl BattleRuntime {
     }
 
     fn accept_packet(&mut self, emu: &mut Emulator, seq: u32, packet: [u8; PACKET_SIZE]) {
-        let delivered = self.in_ring.push(seq, packet);
-        if delivered.is_empty() {
+        // In sequence order into the queue; the ring gets only what it has room for.
+        self.ready_in.extend(self.in_ring.push(seq, packet));
+        self.deliver_ready(emu);
+    }
+
+    /// Write queued peer packets into the IN ring, as many as the game has room for.
+    fn deliver_ready(&mut self, emu: &mut Emulator) {
+        if !self.installed || self.ready_in.is_empty() {
             return;
         }
-        if self.installed {
-            for write in ram::in_ring_writes(&delivered) {
-                if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
-                    eprintln!("battle: cannot deliver packet at 0x{:08X}: {err}", write.addr);
-                }
+        let writes = {
+            let view = ram_view(emu);
+            ram::take_deliverable(view.data, &mut self.ready_in)
+        };
+        for write in writes {
+            if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                eprintln!("battle: cannot deliver packet at 0x{:08X}: {err}", write.addr);
             }
-        } else {
-            self.ready_in.extend(delivered);
         }
     }
 
@@ -224,17 +233,7 @@ impl BattleRuntime {
                     if ok {
                         self.installed = true;
                         eprintln!("battle: fake IR device installed; link running");
-                        if !self.ready_in.is_empty() {
-                            let deliveries = std::mem::take(&mut self.ready_in);
-                            for write in ram::in_ring_writes(&deliveries) {
-                                if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
-                                    eprintln!(
-                                        "battle: cannot deliver queued packet at 0x{:08X}: {err}",
-                                        write.addr
-                                    );
-                                }
-                            }
-                        }
+                        self.deliver_ready(emu);
                     }
                 }
                 BattleEffect::RaiseError => {
@@ -359,7 +358,7 @@ impl BattleRuntime {
                 ram::link_active(view.data),
             )
         };
-        let link_gap = if self.in_ring.has_gap() {
+        let link_gap = self.out_lost || if self.in_ring.has_gap() {
             frame.saturating_sub(*self.gap_since.get_or_insert(frame))
                 >= super::session::LINK_GAP_FRAMES
         } else {
@@ -394,18 +393,26 @@ impl BattleRuntime {
             }
         }
 
-        // Rings: new OUT packets go to the relay; the IN side is delivered when packets arrive.
+        // Rings: queued peer packets go in as the game frees slots; new OUT packets go to the relay.
+        self.deliver_ready(emu);
         if self.installed {
             let link = self
                 .session
                 .linking()
                 .map(|(id, friend, _)| (id.to_string(), friend.to_string()));
             if let Some((id, friend)) = link {
-                let packets = {
+                let drained = {
                     let view = ram_view(emu);
                     ram::drain_out(view.data, &mut self.out_last)
                 };
-                for (seq, packet) in packets {
+                if drained.lost > 0 {
+                    eprintln!(
+                        "battle: the game overwrote {} unsent packets; the link cannot recover",
+                        drained.lost
+                    );
+                    self.out_lost = true;
+                }
+                for (seq, packet) in drained.packets {
                     if let Some(relay) = &self.relay {
                         let message = BattleMessage::Pkt {
                             id: id.clone(),
@@ -433,6 +440,7 @@ impl BattleRuntime {
             self.pkt_sent = 0;
             self.pkt_received = 0;
             self.gap_since = None;
+            self.out_lost = false;
             self.prepared = false;
             self.installed = false;
             self.out_last = 0;
