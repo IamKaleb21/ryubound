@@ -17,6 +17,9 @@ pub const INVITE_TIMEOUT_FRAMES: u64 = 1800;
 /// A last resort only: a player may think on the move menu for long and it is not proven that the
 /// game sends packets meanwhile; a friend who is really gone is caught by room presence first.
 pub const PACKET_TIMEOUT_FRAMES: u64 = 10_800;
+/// Frames a gap in the peer's packet sequence may last before the link counts as lost (a packet
+/// lost on a relay reconnect never arrives; later ones keep coming but cannot be delivered).
+pub const LINK_GAP_FRAMES: u64 = 300;
 /// Consecutive frames without the game's net state before the link counts as ended (the state
 /// changes while the game switches screens; NetIwSystem is freed right after negotiation).
 pub const LINK_GONE_FRAMES: u64 = 30;
@@ -223,6 +226,8 @@ pub struct BattleObservation {
     pub install_ready: bool,
     /// After install, the game is still inside the IR event (pNet etc. present).
     pub link_active: bool,
+    /// A gap in the peer's packet sequence has lasted [`LINK_GAP_FRAMES`].
+    pub link_gap: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,7 +634,9 @@ impl BattleSession {
                         link.role,
                         &mut effects,
                     );
-                } else if frame.saturating_sub(link.last_rx) >= PACKET_TIMEOUT_FRAMES {
+                } else if obs.link_gap
+                    || frame.saturating_sub(link.last_rx) >= PACKET_TIMEOUT_FRAMES
+                {
                     effects.push(BattleEffect::Relay {
                         to: link.friend.clone(),
                         message: BattleMessage::Cancel { id: link.id.clone() },
@@ -1003,6 +1010,7 @@ mod tests {
             prepared: true,
             install_ready: false,
             link_active: true,
+            link_gap: false,
         }
     }
 
@@ -1302,6 +1310,21 @@ mod tests {
         assert!(cancelled.contains(&BattleEffect::RestoreMac));
         assert!(!cancelled.iter().any(|e| matches!(e, BattleEffect::Relay { .. })));
         assert_eq!(link.view().map(|v| v.phase), Some("cancelled"));
+    }
+
+    #[test]
+    fn a_lasting_gap_in_the_peer_packets_ends_the_link_like_a_lost_connection() {
+        // A packet lost on a relay reconnect never arrives: later ones cannot be delivered, yet
+        // they keep coming. The runtime reports a gap that lasted LINK_GAP_FRAMES.
+        let mut session = BattleSession::new();
+        inviter_to_link(&mut session);
+        let lost = session.tick(20, &BattleObservation { link_gap: true, ..obs() }, "b1");
+        assert!(lost.contains(&BattleEffect::RaiseError));
+        assert!(lost.contains(&BattleEffect::RestoreMac));
+        let card = page(&lost);
+        assert_eq!(card[0].phase, "failed");
+        assert_eq!(card[0].error.as_deref(), Some(ERR_CONNECTION_LOST));
+        assert!(session.linking().is_none());
     }
 
     #[test]

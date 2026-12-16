@@ -38,6 +38,8 @@ pub struct BattleRuntime {
     /// Packets sent to / received from the relay during this link (for the periodic diagnostic).
     pkt_sent: u64,
     pkt_received: u64,
+    /// First frame of the current gap in the peer's packet sequence, if any.
+    gap_since: Option<u64>,
     in_ring: InRing,
     ready_in: Vec<(u32, [u8; PACKET_SIZE])>,
     pages_seen: u64,
@@ -76,6 +78,7 @@ impl BattleRuntime {
             out_last: 0,
             pkt_sent: 0,
             pkt_received: 0,
+            gap_since: None,
             in_ring: InRing::new(),
             ready_in: Vec::new(),
             pages_seen: 0,
@@ -356,6 +359,13 @@ impl BattleRuntime {
                 ram::link_active(view.data),
             )
         };
+        let link_gap = if self.in_ring.has_gap() {
+            frame.saturating_sub(*self.gap_since.get_or_insert(frame))
+                >= super::session::LINK_GAP_FRAMES
+        } else {
+            self.gap_since = None;
+            false
+        };
         let observation = BattleObservation {
             friend_present: friend_present_now,
             script_active,
@@ -364,6 +374,7 @@ impl BattleRuntime {
             prepared: self.prepared,
             install_ready,
             link_active,
+            link_gap,
         };
         let new_id = super::new_id();
         let effects = self.session.tick(frame, &observation, &new_id);
@@ -421,6 +432,7 @@ impl BattleRuntime {
         if self.was_active && !active {
             self.pkt_sent = 0;
             self.pkt_received = 0;
+            self.gap_since = None;
             self.prepared = false;
             self.installed = false;
             self.out_last = 0;

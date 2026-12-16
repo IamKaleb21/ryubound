@@ -449,8 +449,9 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   order (the stub's `IN_SEQ` protocol). When the game leaves the link (`isEnded` path back to the
   field — `pNet` and `sNetSystem` gone for 30 frames; `NetIwSystem` is freed right after
   negotiation and is not a signal) the app sends `end` and restores the original MAC bytes. A
-  friend leaving the room (presence expires after ~10 s), no peer packet for ~3 min during the
-  link (a last resort), or the page's `Cancel` raises the table's `isError` so the
+  friend leaving the room (presence expires after ~10 s), a gap in the peer's packet sequence for
+  ~5 s (a packet lost on a relay reconnect), no peer packet for ~3 min during the link (a last
+  resort), or the page's `Cancel` raises the table's `isError` so the
   game shows its connection error and returns to the field; the MAC is restored.
 * **App-to-app messages.** Over the relay's `to`/`from` envelopes the body is
   `{"battle":{"kind":...,"id":...}}` with kinds `invite`, `accept`, `decline`, `cancel`,

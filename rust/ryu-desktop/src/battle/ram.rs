@@ -183,6 +183,12 @@ impl InRing {
         ready
     }
 
+    /// Packets arrived after a missing one and wait for it.
+    #[must_use]
+    pub fn has_gap(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn next_seq(&self) -> u32 {
@@ -722,6 +728,17 @@ mod tests {
         // Overlay 12 is already patched? leave original so the plan patches it.
         put_bytes(&mut ram, LEVEL_PATCH_ADDR, &[0x00, 0x20]);
         ram
+    }
+
+    #[test]
+    fn the_in_ring_reports_a_gap_until_the_missing_packet_arrives() {
+        let mut ring = InRing::new();
+        assert!(!ring.has_gap());
+        assert_eq!(ring.push(0, [0; PACKET_SIZE]).len(), 1);
+        assert!(ring.push(2, [2; PACKET_SIZE]).is_empty());
+        assert!(ring.has_gap(), "seq 1 is missing");
+        assert_eq!(ring.push(1, [1; PACKET_SIZE]).len(), 2);
+        assert!(!ring.has_gap());
     }
 
     #[test]
