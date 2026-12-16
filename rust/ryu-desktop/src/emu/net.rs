@@ -14,8 +14,16 @@ use serde_json::{Value, json};
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
-/// How long one socket read waits before the loop looks at the outgoing queue again.
-const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long one socket read waits before the loop looks at the outgoing queue again. Short: a
+/// link battle sends about one packet a frame each way, so reads and writes must interleave.
+const READ_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// How long the loop waits for something to send when nothing arrived.
+const SEND_WAIT: Duration = Duration::from_millis(5);
+
+/// At most this many messages are read before the loop sends what is queued (a busy room never
+/// starves the writer).
+const MAX_READS_PER_TURN: usize = 64;
 
 /// How long one socket write may take before the connection is judged dead.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -295,22 +303,32 @@ fn run(cfg: RelayConfig, rx: Receiver<Outgoing>, inbox: Sender<String>) {
                     if !ok {
                         break;
                     }
-                    match rx.recv_timeout(READ_TIMEOUT) {
-                        Ok(Outgoing::State(msg)) => {
-                            ok = ws.send(msg.clone().into()).is_ok();
-                            latest = Some(msg);
-                        }
-                        Ok(Outgoing::Direct(msg)) => {
-                            ok = ws.send(msg.into()).is_ok();
-                        }
+                    // Send everything queued: wait briefly for the first, then drain the rest.
+                    let mut next = match rx.recv_timeout(SEND_WAIT) {
+                        Ok(msg) => Some(msg),
                         // Keep the connection alive while the team does not change.
                         Err(RecvTimeoutError::Timeout) => {
                             if last_ping.elapsed() >= PING_EVERY {
                                 last_ping = Instant::now();
                                 ok = ws.send(Message::Ping(Vec::new().into())).is_ok();
                             }
+                            None
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    while ok && let Some(msg) = next.take() {
+                        ok = match msg {
+                            Outgoing::State(msg) => {
+                                let sent = ws.write(msg.clone().into()).is_ok();
+                                latest = Some(msg);
+                                sent
+                            }
+                            Outgoing::Direct(msg) => ws.write(msg.into()).is_ok(),
+                        };
+                        next = rx.try_recv().ok();
+                    }
+                    if ok {
+                        ok = ws.flush().is_ok();
                     }
                 }
                 eprintln!("relay: connection lost, reconnecting");
@@ -357,12 +375,13 @@ fn set_timeouts(stream: &mut MaybeTlsStream<TcpStream>) {
     let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
 }
 
-/// Forward every text message that arrived since the last call. `false` once the connection is gone.
+/// Forward the text messages that arrived since the last call (up to [`MAX_READS_PER_TURN`]).
+/// `false` once the connection is gone.
 fn pump<T: std::io::Read + std::io::Write>(
     ws: &mut tungstenite::WebSocket<T>,
     inbox: &Sender<String>,
 ) -> bool {
-    loop {
+    for _ in 0..MAX_READS_PER_TURN {
         match ws.read() {
             Ok(Message::Text(text)) => {
                 // The page gets the relay's own envelope (`snapshot`, `presence`) unchanged.
@@ -386,6 +405,8 @@ fn pump<T: std::io::Read + std::io::Write>(
             Err(_) => return false,
         }
     }
+    // A busy room: let the loop send what is queued before reading on.
+    true
 }
 
 #[cfg(test)]
@@ -638,6 +659,51 @@ mod tests {
         ] {
             assert_eq!(classify_incoming(page), Incoming::Page(page.to_string()), "{page}");
         }
+    }
+
+    #[test]
+    fn a_link_battle_rate_of_messages_flows_both_ways_at_once() {
+        // A link battle produces about one packet a frame each way: the client must keep sending
+        // while the room keeps talking to it, not one message per quiet read timeout.
+        const COUNT: usize = 120;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a client");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .expect("timeout");
+            let mut ws = tungstenite::accept(stream).expect("handshake");
+            let started = Instant::now();
+            let mut received = 0usize;
+            let mut next_send = Instant::now();
+            while received < COUNT && started.elapsed() < Duration::from_secs(10) {
+                if Instant::now() >= next_send {
+                    next_send += Duration::from_millis(16);
+                    let _ = ws.send(Message::Text(
+                        r#"{"type":"from","player":"beto","body":{"battle":{"kind":"pkt","id":"b1","seq":0,"hex":"00"}}}"#.into(),
+                    ));
+                }
+                match ws.read() {
+                    Ok(Message::Text(text)) if text.contains(r#""type":"to""#) => received += 1,
+                    _ => {}
+                }
+            }
+            (received, started.elapsed())
+        });
+        let (relay, _inbox) = Relay::spawn_inbox(RelayConfig {
+            url: format!("ws://127.0.0.1:{port}/ws"),
+            room: "boundless".into(),
+            player: "ana".into(),
+        });
+        let direct = relay.direct();
+        for seq in 0..COUNT {
+            direct.send_raw(to_message("beto", json!({ "battle": { "kind": "pkt", "id": "b1", "seq": seq } })));
+        }
+        let (received, elapsed) = server.join().expect("server");
+        drop(relay);
+        assert_eq!(received, COUNT, "every message reached the relay");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 
     #[test]
