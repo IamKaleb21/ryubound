@@ -388,10 +388,13 @@ executor are unchanged and remain the source of truth for the bytes.
   24 from the **source** ROM's `/a/1/6/3` through `ryu_core::world::link`; patched ROM image
   cache format version 6). The primary party range (`ptr + 0x197F8`) and shadow party range
   (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
-  exact 220 committed bytes from the journal. The game's trade starts (`VAR_GO = 1`) only after
+  exact 220 committed bytes from the journal, but only once the same 220 bytes were seen on an
+  earlier emulated frame (the game builds its copy over several frames; a repeated frame, e.g.
+  while paused, does not count). The game's trade starts (`VAR_GO = 1`) only after
   the commit is durable on disk and acknowledged. The game keeps updating the party for a moment
   after its script ends, so the slot is judged only once it holds the received bytes or has stayed
-  unchanged for 2 s. Then, if the chosen party slot
+  unchanged for `SLOT_SETTLE_FRAMES` = 120 emulated frames (~2 s; repeated frames do not advance
+  the wait). Then, if the chosen party slot
   equals the received bytes the journal is marked `written` through the existing journal/engine
   path; otherwise the trade falls back to step 1's executor raw write of that slot behind the same
   safe-state gate, journal checks and read-back — but only over what this trade left there: the
@@ -429,7 +432,10 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   shows the game's waiting message. The friend accepts either with the Binder's invite card
   (`Accept` / `Decline`) or by talking to the inviter's ghost and choosing `Combatir` (talking +
   `Combatir` while that friend has an open invite to us = accept). Decline/cancel/B and a friend
-  leaving the room close the waiting script with `VAR_GO=2`.
+  leaving the room close the waiting script with `VAR_GO=2`. Choosing `Combatir` on *another*
+  friend's ghost while an invite is open releases that script (`VAR_GO=2`) and keeps the invite.
+  A peer `Decline`/`Cancel` received in Preparing ends it like a local cancel (`VAR_GO=2` for a
+  waiting script, MAC restore, page).
 * **Start.** Both sides exchange `ready`; the script side sets `VAR_GO=1` (the script halts
   within a few frames) and, once `ScriptWork` is gone and the field gate (`safe_to_write`) holds,
   pushes the `CallIRC` event through the field TCB hook stub. A Binder-accepting side pushes the
@@ -440,7 +446,11 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   callback slot of the field-map task, found by walking the field TCB manager's list
   (`0x02234D50`) for the callback `0x02180955` — the field rebuilds its tasks after a battle, so
   the slot is never assumed. If the task is not found, nothing is written and the battle is
-  cancelled. The slot is never restored.
+  cancelled. The slot is never restored. Preparing has a deadline (`PREPARE_TIMEOUT_FRAMES` = 1800
+  frames, ~30 s): on expiry the app sends `cancel`, ends a waiting script with `VAR_GO=2`,
+  restores the MAC and shows `failed` (`Could not start the battle in time.`); if the event was
+  already pushed the card also hints to tap ATRÁS on the touch screen when the game still shows
+  its infrared wait (B/A do nothing there).
 * **Install.** When the L23 conditions hold (overlay manager entries 31 and 174 active, pNet
   with `pDevTable == 0x02176640`, `_pNetState` at `NetState_IrcConnect`, `NetIwSystem` state 0,
   `sNetSystem` non-null) the app writes the fake IR table `0x02176640` (callbacks/replies/voids
@@ -453,11 +463,18 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   IN_READ`); the rest waits for the game's next poll. If the game overwrites OUT packets before
   they are read, the link is ended as lost. When the game leaves the link (`isEnded` path back to the
   field — `pNet` and `sNetSystem` gone for 30 frames; `NetIwSystem` is freed right after
-  negotiation and is not a signal) the app sends `end` and restores the original MAC bytes. A
+  negotiation and is not a signal) the app sends `end` and restores the original MAC bytes. Every
+  terminal exit from Preparing and the link restores the MAC (a no-op when nothing was captured),
+  and the runtime restores a captured MAC whenever a session becomes inactive as a safety net. A
   friend leaving the room (presence expires after ~10 s), a gap in the peer's packet sequence for
   ~5 s (a packet lost on a relay reconnect), no peer packet for ~3 min during the link (a last
   resort), or the page's `Cancel` raises the table's `isError` so the
-  game shows its connection error and returns to the field; the MAC is restored.
+  game shows its connection error and returns to the field. `isError` is written only while the
+  fake table is still ours (overlay 31 active and its send entry still the stub), so the game's
+  own table is never touched after overlay 31 unloads. The relay client writes at most 256 queued
+  messages per turn so reads get a turn under a backlog, and after a failed write it stops
+  draining the queue (the newest State stays for reconnect; a queued Direct waits for the offline
+  drain).
 * **App-to-app messages.** Over the relay's `to`/`from` envelopes the body is
   `{"battle":{"kind":...,"id":...}}` with kinds `invite`, `accept`, `decline`, `cancel`,
   `ready`, `pkt{seq,hex}` and `end`. The relay forwards the body unchanged.

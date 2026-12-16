@@ -81,6 +81,8 @@ const TCB_WALK_LIMIT: usize = 64;
 /// IR device table in overlay 31 (`NetDevIrcTable`), 51 pointers = 0xCC bytes.
 pub const DEV_TABLE_ADDR: u32 = 0x0217_6640;
 pub const DEV_TABLE_LEN: usize = 0xCC;
+/// `send` slot in the table (+0x64): how [`raise_error_write`] knows the table is still ours.
+pub const DEV_TABLE_SEND_OFFSET: u32 = 0x64;
 /// `isError` slot in the table (+0x88), raised on loss or cancel (spike 6).
 pub const DEV_TABLE_IS_ERROR_OFFSET: u32 = 0x88;
 
@@ -545,10 +547,19 @@ pub fn install_writes(ram: &[u8]) -> Option<Vec<RamWrite>> {
     Some(writes)
 }
 
-/// The single write raising `isError` (`DEV_TABLE_ADDR + 0x88` = `STUB_TRUE`).
+/// The single write raising `isError` (`DEV_TABLE_ADDR + 0x88` = `STUB_TRUE`), only while the
+/// fake IR device table is still ours right now: overlay 31 active and the table's send entry
+/// (`+0x64`) still points at [`STUB_SEND`]. `None` otherwise, so the game's own table is never
+/// touched after overlay 31 unloads or the table is replaced.
 #[must_use]
-pub fn raise_error_write() -> RamWrite {
-    u32_write(DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET, STUB_TRUE)
+pub fn raise_error_write(ram: &[u8]) -> Option<RamWrite> {
+    if !overlay_active(ram, OVERLAY_NET_IRC_DEVICE) {
+        return None;
+    }
+    if read_u32(ram, DEV_TABLE_ADDR + DEV_TABLE_SEND_OFFSET)? != STUB_SEND {
+        return None;
+    }
+    Some(u32_write(DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET, STUB_TRUE))
 }
 
 /// What one read of the OUT ring found: the new packets in order, and how many the game wrote
@@ -958,9 +969,45 @@ mod tests {
         let mut broken = ready_ram();
         put32(&mut broken, PNET_GLOBAL, 0);
         assert_eq!(install_writes(&broken), None);
-        let write = raise_error_write();
+        let mut armed = ready_ram();
+        let installed = install_writes(&armed).expect("conditions hold");
+        apply(&mut armed, &installed);
+        let write = raise_error_write(&armed).expect("the fake table is ours");
         assert_eq!(write.addr, DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET);
         assert_eq!(write.bytes, STUB_TRUE.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn is_error_is_raised_only_while_the_fake_table_is_still_ours() {
+        // B3: RaiseError must not write the dev table after overlay 31 unloads or once the table
+        // is the game's own again.
+        let mut ram = ready_ram();
+        let installed = install_writes(&ram).expect("conditions hold");
+        apply(&mut ram, &installed);
+        assert_eq!(
+            get32(&ram, DEV_TABLE_ADDR + DEV_TABLE_SEND_OFFSET),
+            STUB_SEND,
+            "send is our stub"
+        );
+        let write = raise_error_write(&ram).expect("overlay 31 active and fake table in place");
+        assert_eq!(write.addr, DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET);
+        assert_eq!(write.bytes, STUB_TRUE.to_le_bytes().to_vec());
+        let mut raised = ram.clone();
+        apply(&mut raised, &[write]);
+        assert_eq!(get32(&raised, DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET), STUB_TRUE);
+
+        // Overlay 31 unloaded: no write at all, RAM byte-identical.
+        let mut unloaded = ram.clone();
+        put32(&mut unloaded, 0x0223_4AC0 + 3 * 8 + 4, 0);
+        assert!(!overlay_active(&unloaded, OVERLAY_NET_IRC_DEVICE));
+        let before = unloaded.clone();
+        assert_eq!(raise_error_write(&unloaded), None);
+        assert_eq!(unloaded, before, "RAM byte-identical");
+
+        // The table's send entry is not our stub: nothing written either.
+        let mut replaced = ram.clone();
+        put32(&mut replaced, DEV_TABLE_ADDR + DEV_TABLE_SEND_OFFSET, 0x0201_0001);
+        assert_eq!(raise_error_write(&replaced), None);
     }
 
     #[test]

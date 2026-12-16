@@ -13,6 +13,9 @@ use crate::trade::hex_decode;
 
 /// Frames an invite may wait for an answer or a decision (~30 s at 60 fps).
 pub const INVITE_TIMEOUT_FRAMES: u64 = 1800;
+/// Frames Preparing may last (ready handshake, event push and fake table install) before the
+/// battle is cancelled (~30 s at 60 fps).
+pub const PREPARE_TIMEOUT_FRAMES: u64 = 1800;
 /// Frames the link may go without a peer packet before the friend is considered lost (~3 min).
 /// A last resort only: a player may think on the move menu for long and it is not proven that the
 /// game sends packets meanwhile; a friend who is really gone is caught by room presence first.
@@ -29,6 +32,10 @@ pub const PACKET_SIZE: usize = 100;
 /// Page hint shown while the friend is lost on the move menu (L30: the game only reacts after
 /// the player chooses a move).
 pub const HINT_LEFT_MOVE: &str = "Your friend left — choose a move to leave the battle";
+/// Page hint when Preparing timed out after the event push and the game may still be on its
+/// infrared wait screen (B/A do nothing there; ATRÁS is touch-only).
+pub const HINT_IR_WAIT: &str =
+    "If the game still shows the infrared wait, tap ATRÁS on the touch screen";
 /// Failure reason when the friend's presence disappeared.
 pub const ERR_FRIEND_LEFT: &str = "Your friend left.";
 /// Failure reason when no peer packet arrived for [`PACKET_TIMEOUT_FRAMES`].
@@ -37,6 +44,8 @@ pub const ERR_CONNECTION_LOST: &str = "The connection was lost.";
 pub const ERR_NO_ANSWER: &str = "No answer from your friend.";
 /// Failure reason when an incoming invite was never answered.
 pub const ERR_INVITE_EXPIRED: &str = "The battle invite expired.";
+/// Failure reason when Preparing never reached the running link before its deadline.
+pub const ERR_PREPARE_TIMEOUT: &str = "Could not start the battle in time.";
 
 /// Who is who in the link: the inviter is netId 0 (server), the accepter netId 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,9 +487,8 @@ impl BattleSession {
                 }
             }
             State::Incoming { id, friend, since } => {
-                let talking = obs.script_active
-                    && obs.script_choice == CHOICE_BATTLE
-                    && self.armed.as_deref() == Some(friend.as_str());
+                let battle_chosen = obs.script_active && obs.script_choice == CHOICE_BATTLE;
+                let talking = battle_chosen && self.armed.as_deref() == Some(friend.as_str());
                 if talking && obs.friend_present {
                     self.armed = None;
                     effects.push(BattleEffect::Relay {
@@ -519,6 +527,12 @@ impl BattleSession {
                         &mut effects,
                     );
                 } else {
+                    // The player chose Combatir on another friend's ghost while this invite is
+                    // open: end that waiting script instead of stranding it, and keep the invite.
+                    if battle_chosen && self.armed.is_some() {
+                        self.armed = None;
+                        effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
+                    }
                     self.state = State::Incoming { id, friend, since };
                 }
             }
@@ -529,6 +543,7 @@ impl BattleSession {
                 if p.pending.is_none() && !obs.friend_present {
                     p.pending = Some(Outcome::Failed { error: ERR_FRIEND_LEFT, hint: None });
                 }
+                let expired = frame.saturating_sub(p.since) >= PREPARE_TIMEOUT_FRAMES;
                 if let Some(outcome) = p.pending {
                     if p.event_pushed {
                         if obs.install_ready {
@@ -536,9 +551,22 @@ impl BattleSession {
                             if p.role == BattleRole::Accepter || p.role == BattleRole::Inviter {
                                 effects.push(BattleEffect::RaiseError);
                             }
-                            if p.wrote_mac {
-                                effects.push(BattleEffect::RestoreMac);
-                            }
+                            effects.push(BattleEffect::RestoreMac);
+                            self.terminal_effects(outcome, &p.id, &p.friend, p.role, &mut effects);
+                        } else if expired {
+                            // The event was pushed but the fake table never installed: the game
+                            // may sit on its infrared wait screen (B/A do nothing there), so the
+                            // page tells the player to tap ATRÁS.
+                            effects.push(BattleEffect::Relay {
+                                to: p.friend.clone(),
+                                message: BattleMessage::Cancel { id: p.id.clone() },
+                            });
+                            effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
+                            effects.push(BattleEffect::RestoreMac);
+                            let outcome = Outcome::Failed {
+                                error: ERR_PREPARE_TIMEOUT,
+                                hint: Some(HINT_IR_WAIT),
+                            };
                             self.terminal_effects(outcome, &p.id, &p.friend, p.role, &mut effects);
                         } else {
                             self.state = State::Preparing(p);
@@ -547,11 +575,24 @@ impl BattleSession {
                         if p.script_side {
                             effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
                         }
-                        if p.wrote_mac {
-                            effects.push(BattleEffect::RestoreMac);
-                        }
+                        effects.push(BattleEffect::RestoreMac);
                         self.terminal_effects(outcome, &p.id, &p.friend, p.role, &mut effects);
                     }
+                    return effects;
+                }
+                if expired {
+                    // Never ready, never pushed or never installed in time: give up cleanly.
+                    effects.push(BattleEffect::Relay {
+                        to: p.friend.clone(),
+                        message: BattleMessage::Cancel { id: p.id.clone() },
+                    });
+                    effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
+                    effects.push(BattleEffect::RestoreMac);
+                    let outcome = Outcome::Failed {
+                        error: ERR_PREPARE_TIMEOUT,
+                        hint: p.event_pushed.then_some(HINT_IR_WAIT),
+                    };
+                    self.terminal_effects(outcome, &p.id, &p.friend, p.role, &mut effects);
                     return effects;
                 }
                 if !p.wrote_mac {
@@ -675,7 +716,6 @@ impl BattleSession {
         frame: u64,
         command: BattleCommand,
     ) -> Result<Vec<BattleEffect>, String> {
-        let _ = frame;
         let mut effects = Vec::new();
         match command {
             BattleCommand::Accept { id } => match std::mem::replace(&mut self.state, State::Idle) {
@@ -691,7 +731,7 @@ impl BattleSession {
                         friend,
                         role: BattleRole::Accepter,
                         script_side: false,
-                        since: 0,
+                        since: frame,
                         local_ready: false,
                         peer_ready: false,
                         var_go_sent: false,
@@ -771,9 +811,7 @@ impl BattleSession {
                             if p.script_side {
                                 effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
                             }
-                            if p.wrote_mac {
-                                effects.push(BattleEffect::RestoreMac);
-                            }
+                            effects.push(BattleEffect::RestoreMac);
                             self.terminal_effects(
                                 Outcome::Cancelled,
                                 &p.id,
@@ -879,6 +917,24 @@ impl BattleSession {
                             &mut effects,
                         );
                     }
+                    State::Preparing(mut p) if p.id == id => {
+                        if p.event_pushed {
+                            p.pending = Some(Outcome::Cancelled);
+                            self.state = State::Preparing(p);
+                        } else {
+                            if p.script_side {
+                                effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
+                            }
+                            effects.push(BattleEffect::RestoreMac);
+                            self.terminal_effects(
+                                Outcome::Cancelled,
+                                &p.id,
+                                &p.friend,
+                                p.role,
+                                &mut effects,
+                            );
+                        }
+                    }
                     other => self.state = other,
                 }
             }
@@ -922,9 +978,7 @@ impl BattleSession {
                             if p.script_side {
                                 effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
                             }
-                            if p.wrote_mac {
-                                effects.push(BattleEffect::RestoreMac);
-                            }
+                            effects.push(BattleEffect::RestoreMac);
                             self.terminal_effects(
                                 Outcome::Cancelled,
                                 &p.id,
@@ -983,9 +1037,7 @@ impl BattleSession {
                             if p.script_side {
                                 effects.push(BattleEffect::SetVarGo(VAR_GO_CANCEL));
                             }
-                            if p.wrote_mac {
-                                effects.push(BattleEffect::RestoreMac);
-                            }
+                            effects.push(BattleEffect::RestoreMac);
                             self.terminal_effects(
                                 Outcome::Cancelled,
                                 &p.id,
@@ -1489,5 +1541,177 @@ mod tests {
         ] {
             assert_eq!(BattleMessage::from_body(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn talking_to_another_friends_ghost_with_an_invite_open_releases_the_script() {
+        // B1a: beto's invite is open and the player chooses Combatir on carla's ghost: carla's
+        // waiting script must end (VAR_GO=2) while beto's invite stays answerable.
+        let mut session = BattleSession::new();
+        session.receive(1, "beto", BattleMessage::Invite { id: "b1".into() });
+        session.on_poked("carla");
+        let effects = session.tick(2, &menu(), "b2");
+        assert!(
+            effects.contains(&BattleEffect::SetVarGo(VAR_GO_CANCEL)),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, BattleEffect::Relay { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(session.view().map(|v| v.phase), Some("invited"));
+        assert_eq!(session.view().map(|v| v.partner.as_str()), Some("beto"));
+        assert!(session.is_active());
+        // Talking to beto's ghost afterwards still accepts beto's invite.
+        session.on_poked("beto");
+        let accepted = session.tick(3, &menu(), "b3");
+        assert!(
+            accepted.contains(&relay("beto", BattleMessage::Accept { id: "b1".into() })),
+            "{accepted:?}"
+        );
+    }
+
+    #[test]
+    fn preparing_times_out_with_a_cancel_restore_and_the_ir_wait_hint() {
+        // B1b: accepted, never ready -> by the deadline the script is released, the MAC is
+        // restored, the friend is told and ghost talk is back.
+        let mut session = BattleSession::new();
+        session.on_poked("ana");
+        session.tick(1, &menu(), "b1");
+        session.receive(2, "ana", BattleMessage::Accept { id: "b1".into() });
+        let deadline = 2 + PREPARE_TIMEOUT_FRAMES;
+        let early = session.tick(deadline - 1, &menu(), "b1");
+        assert!(
+            !early.contains(&BattleEffect::SetVarGo(VAR_GO_CANCEL)),
+            "{early:?}"
+        );
+        assert_eq!(session.view().map(|v| v.phase), Some("waiting"));
+        let expired = session.tick(deadline, &menu(), "b1");
+        assert!(
+            expired.contains(&relay("ana", BattleMessage::Cancel { id: "b1".into() })),
+            "{expired:?}"
+        );
+        assert!(expired.contains(&BattleEffect::SetVarGo(VAR_GO_CANCEL)), "{expired:?}");
+        assert!(expired.contains(&BattleEffect::RestoreMac), "{expired:?}");
+        let card = page(&expired);
+        assert_eq!(card[0].phase, "failed");
+        assert_eq!(card[0].error.as_deref(), Some(ERR_PREPARE_TIMEOUT));
+        assert!(!expired.contains(&BattleEffect::RaiseError));
+        assert!(!session.blocks_trigger());
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn preparing_times_out_after_the_event_push_with_the_ir_wait_hint() {
+        // B1b: the event was pushed but the fake table never installed: same exit by the deadline
+        // and the page hint tells the player to tap ATRÁS on the game's wait screen.
+        let mut session = BattleSession::new();
+        session.on_poked("ana");
+        session.tick(1, &menu(), "b1");
+        session.receive(2, "ana", BattleMessage::Accept { id: "b1".into() });
+        session.tick(3, &menu(), "b1");
+        session.receive(4, "ana", BattleMessage::Ready { id: "b1".into() });
+        let go = session.tick(5, &menu(), "b1");
+        assert!(go.contains(&BattleEffect::SetVarGo(VAR_GO_TRADE)), "{go:?}");
+        let pushed = session.tick(6, &obs(), "b1");
+        assert!(pushed.contains(&BattleEffect::PushEvent), "{pushed:?}");
+        let deadline = 2 + PREPARE_TIMEOUT_FRAMES;
+        let early = session.tick(deadline - 1, &obs(), "b1");
+        assert!(
+            !early.iter().any(|e| matches!(e, BattleEffect::Relay { .. })),
+            "{early:?}"
+        );
+        let expired = session.tick(deadline, &obs(), "b1");
+        assert!(
+            expired.contains(&relay("ana", BattleMessage::Cancel { id: "b1".into() })),
+            "{expired:?}"
+        );
+        assert!(expired.contains(&BattleEffect::SetVarGo(VAR_GO_CANCEL)), "{expired:?}");
+        assert!(expired.contains(&BattleEffect::RestoreMac), "{expired:?}");
+        let card = page(&expired);
+        assert_eq!(card[0].phase, "failed");
+        assert_eq!(card[0].error.as_deref(), Some(ERR_PREPARE_TIMEOUT));
+        assert_eq!(card[0].hint.as_deref(), Some(HINT_IR_WAIT));
+        assert!(!expired.contains(&BattleEffect::RaiseError));
+        assert!(!session.blocks_trigger());
+    }
+
+    #[test]
+    fn cancel_right_after_prepare_restores_the_mac_before_prepared_is_observed() {
+        // B2: Cancel between Prepare's RAM writes and the next tick used to skip RestoreMac
+        // because wrote_mac was not known yet; every terminal exit emits it regardless.
+        let mut session = BattleSession::new();
+        session.receive(1, "ana", BattleMessage::Invite { id: "b1".into() });
+        session
+            .command(2, BattleCommand::Accept { id: "b1".into() })
+            .expect("accept");
+        let prepare = session.tick(
+            3,
+            &BattleObservation {
+                prepared: false,
+                ..obs()
+            },
+            "b1",
+        );
+        assert!(prepare.contains(&BattleEffect::Prepare), "{prepare:?}");
+        let cancelled = session
+            .command(4, BattleCommand::Cancel { id: "b1".into() })
+            .expect("cancel");
+        assert!(
+            cancelled.contains(&relay("ana", BattleMessage::Cancel { id: "b1".into() })),
+            "{cancelled:?}"
+        );
+        assert!(cancelled.contains(&BattleEffect::RestoreMac), "{cancelled:?}");
+        assert!(
+            !cancelled
+                .iter()
+                .any(|e| matches!(e, BattleEffect::SetVarGo(_))),
+            "{cancelled:?}"
+        );
+        assert_eq!(session.view().map(|v| v.phase), Some("cancelled"));
+    }
+
+    #[test]
+    fn a_peer_decline_or_cancel_in_preparing_ends_it_like_a_local_cancel() {
+        // B2: peer Decline/Cancel during Preparing ends the waiting script and restores the MAC.
+        for message in [
+            BattleMessage::Decline { id: "b1".into() },
+            BattleMessage::Cancel { id: "b1".into() },
+        ] {
+            let mut session = BattleSession::new();
+            session.on_poked("ana");
+            session.tick(1, &menu(), "b1");
+            session.receive(2, "ana", BattleMessage::Accept { id: "b1".into() });
+            let effects = session.receive(3, "ana", message.clone());
+            assert!(
+                effects.contains(&BattleEffect::SetVarGo(VAR_GO_CANCEL)),
+                "{message:?}: {effects:?}"
+            );
+            assert!(effects.contains(&BattleEffect::RestoreMac), "{message:?}: {effects:?}");
+            assert!(
+                !effects.iter().any(|e| matches!(e, BattleEffect::Relay { .. })),
+                "{message:?}: {effects:?}"
+            );
+            assert!(!effects.contains(&BattleEffect::RaiseError), "{message:?}");
+            assert_eq!(session.view().map(|v| v.phase), Some("cancelled"));
+            assert!(!session.is_active());
+        }
+        // The Binder-accepting side has no waiting script: restore and page, no VAR_GO write.
+        let mut session = BattleSession::new();
+        session.receive(1, "ana", BattleMessage::Invite { id: "b2".into() });
+        session
+            .command(2, BattleCommand::Accept { id: "b2".into() })
+            .expect("accept");
+        let effects = session.receive(3, "ana", BattleMessage::Decline { id: "b2".into() });
+        assert!(effects.contains(&BattleEffect::RestoreMac), "{effects:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, BattleEffect::SetVarGo(_))),
+            "{effects:?}"
+        );
+        assert_eq!(session.view().map(|v| v.phase), Some("cancelled"));
     }
 }

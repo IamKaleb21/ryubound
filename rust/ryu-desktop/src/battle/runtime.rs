@@ -119,6 +119,23 @@ impl BattleRuntime {
         self.deliver_ready(emu);
     }
 
+    /// Put the captured original MAC back in both MAC words; no-op when nothing was captured (or
+    /// it was already restored).
+    fn restore_mac(&mut self, emu: &mut Emulator) {
+        let Some(original) = self.mac_original.take() else {
+            return;
+        };
+        for write in ram::restore_mac_writes(original) {
+            if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                eprintln!(
+                    "battle: cannot restore the MAC at 0x{:08X}: {err}",
+                    write.addr
+                );
+            }
+        }
+        eprintln!("battle: MAC restored");
+    }
+
     /// Write queued peer packets into the IN ring, as many as the game has room for.
     fn deliver_ready(&mut self, emu: &mut Emulator) {
         if !self.installed || self.ready_in.is_empty() {
@@ -253,30 +270,24 @@ impl BattleRuntime {
                     }
                 }
                 BattleEffect::RaiseError => {
-                    if self.installed {
-                        let write = ram::raise_error_write();
-                        if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
-                            eprintln!("battle: cannot raise isError: {err}");
-                        } else {
-                            eprintln!("battle: isError raised in the IR device table");
-                        }
-                    } else {
-                        eprintln!("battle: isError not raised (no installed table)");
-                    }
-                }
-                BattleEffect::RestoreMac => {
-                    if let Some(original) = self.mac_original.take() {
-                        for write in ram::restore_mac_writes(original) {
+                    let write = {
+                        let view = ram_view(emu);
+                        ram::raise_error_write(view.data)
+                    };
+                    match write {
+                        Some(write) => {
                             if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
-                                eprintln!(
-                                    "battle: cannot restore the MAC at 0x{:08X}: {err}",
-                                    write.addr
-                                );
+                                eprintln!("battle: cannot raise isError: {err}");
+                            } else {
+                                eprintln!("battle: isError raised in the IR device table");
                             }
                         }
-                        eprintln!("battle: MAC restored");
+                        None => eprintln!(
+                            "battle: isError not raised (the fake IR table is not ours)"
+                        ),
                     }
                 }
+                BattleEffect::RestoreMac => self.restore_mac(emu),
                 BattleEffect::Page(view) => {
                     hub.publish_text(
                         json!({ "type": "battle", "battle": view.json() }).to_string(),
@@ -459,6 +470,9 @@ impl BattleRuntime {
 
         let active = self.session.is_active();
         if self.was_active && !active {
+            // Safety net: whatever terminal path the session took, a captured MAC must not stay
+            // patched after the session is over.
+            self.restore_mac(emu);
             self.pkt_sent = 0;
             self.pkt_received = 0;
             self.gap_since = None;
