@@ -390,6 +390,33 @@ pub fn install_ready(ram: &[u8]) -> bool {
     read_u32(ram, SNET_SYSTEM_GLOBAL).is_some_and(|value| value != 0)
 }
 
+/// One line of link state for the app log: the mailbox sequences, the net globals, the NetIw
+/// state byte and the net state function (what a stalled link needs to be diagnosed).
+#[must_use]
+pub fn link_diagnostic(ram: &[u8]) -> String {
+    let word = |addr: u32| read_u32(ram, addr).map_or("-".to_string(), |v| format!("{v:#x}"));
+    let netiw = read_u32(ram, NETIW_GLOBAL).filter(|v| *v != 0);
+    let netiw_state = netiw
+        .and_then(|base| base.checked_add(NETIW_STATE_OFFSET))
+        .and_then(|addr| addr.checked_sub(DS_RAM_START))
+        .and_then(|at| ram.get(at as usize))
+        .map_or("-".to_string(), |b| format!("{b:#x}"));
+    let state_func = read_u32(ram, PNET_STATE_GLOBAL)
+        .filter(|v| *v != 0)
+        .and_then(|base| base.checked_add(PNET_STATE_FUNC_OFFSET))
+        .map_or("-".to_string(), word);
+    format!(
+        "out_seq {} in_seq {} pNet {} sNetSystem {} NetIwSystem {} state {} netstate {}",
+        word(OUT_SEQ_ADDR),
+        word(IN_SEQ_ADDR),
+        word(PNET_GLOBAL),
+        word(SNET_SYSTEM_GLOBAL),
+        word(NETIW_GLOBAL),
+        netiw_state,
+        state_func,
+    )
+}
+
 /// Whether the game is still inside the IR event (pNet and sNetSystem present).
 #[must_use]
 pub fn link_active(ram: &[u8]) -> bool {
@@ -695,6 +722,17 @@ mod tests {
         // Overlay 12 is already patched? leave original so the plan patches it.
         put_bytes(&mut ram, LEVEL_PATCH_ADDR, &[0x00, 0x20]);
         ram
+    }
+
+    #[test]
+    fn the_link_diagnostic_names_the_sequences_and_the_net_state() {
+        let ram = ready_ram();
+        let line = link_diagnostic(&ram);
+        for part in ["out_seq 0x0", "in_seq 0x0", "pNet 0x2272034", "state 0x0", "netstate 0x20419a9"] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+        let empty = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        assert!(link_diagnostic(&empty).contains("NetIwSystem 0x0 state -"));
     }
 
     #[test]

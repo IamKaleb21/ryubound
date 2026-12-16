@@ -19,6 +19,9 @@ use crate::trade::executor::{self, ZoneTable};
 use crate::trade::hex_decode;
 
 /// Everything one session's PvP battle support needs on the emulator thread.
+/// Frames between two link diagnostic lines in the app log (~2 s).
+const LINK_DIAGNOSTIC_FRAMES: u64 = 120;
+
 pub struct BattleRuntime {
     session: BattleSession,
     player: String,
@@ -32,6 +35,9 @@ pub struct BattleRuntime {
     installed: bool,
     mac_original: Option<MacOriginal>,
     out_last: u32,
+    /// Packets sent to / received from the relay during this link (for the periodic diagnostic).
+    pkt_sent: u64,
+    pkt_received: u64,
     in_ring: InRing,
     ready_in: Vec<(u32, [u8; PACKET_SIZE])>,
     pages_seen: u64,
@@ -68,6 +74,8 @@ impl BattleRuntime {
             installed: false,
             mac_original: None,
             out_last: 0,
+            pkt_sent: 0,
+            pkt_received: 0,
             in_ring: InRing::new(),
             ready_in: Vec::new(),
             pages_seen: 0,
@@ -286,6 +294,7 @@ impl BattleRuntime {
                                 <[u8; PACKET_SIZE]>::try_from(bytes.as_slice())
                         {
                             pending_packets.push((*seq, packet));
+                            self.pkt_received += 1;
                         }
                     }
                     let effects = self.session.receive(frame, &from, message);
@@ -393,13 +402,25 @@ impl BattleRuntime {
                             hex: crate::trade::hex_encode(&packet),
                         };
                         relay.send_raw(net::to_message(&friend, message.to_body()));
+                        self.pkt_sent += 1;
                     }
                 }
             }
         }
 
+        // Every ~2 s while the fake device is installed: what moved and where the game stands.
+        if self.installed && frame.is_multiple_of(LINK_DIAGNOSTIC_FRAMES) {
+            let state = ram::link_diagnostic(ram_view(emu).data);
+            eprintln!(
+                "battle: link sent {} received {}; {state}",
+                self.pkt_sent, self.pkt_received
+            );
+        }
+
         let active = self.session.is_active();
         if self.was_active && !active {
+            self.pkt_sent = 0;
+            self.pkt_received = 0;
             self.prepared = false;
             self.installed = false;
             self.out_last = 0;
