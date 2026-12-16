@@ -385,7 +385,9 @@ executor are unchanged and remain the source of truth for the bytes.
   cache format version 4). The primary party range (`ptr + 0x197F8`) and shadow party range
   (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
   exact 220 committed bytes from the journal. The game's trade starts (`VAR_GO = 1`) only after
-  the commit is durable on disk and acknowledged. When the script ends, if the chosen party slot
+  the commit is durable on disk and acknowledged. The game keeps updating the party for a moment
+  after its script ends, so the slot is judged only once it holds the received bytes or has stayed
+  unchanged for 2 s. Then, if the chosen party slot
   equals the received bytes the journal is marked `written` through the existing journal/engine
   path; otherwise the trade falls back to step 1's executor raw write of that slot behind the same
   safe-state gate, journal checks and read-back — but only over what this trade left there: the

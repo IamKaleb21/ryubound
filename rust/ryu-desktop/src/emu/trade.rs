@@ -63,6 +63,8 @@ struct PendingVerify {
     seen_pids: Vec<u32>,
     /// PIDs in the party when the game's trade started.
     party_before: Vec<u32>,
+    /// Waits for the chosen slot to settle before it is judged.
+    settle: ingame::SlotSettle,
 }
 
 /// Everything trading needs on the emulator thread for one session.
@@ -307,6 +309,7 @@ impl TradeRuntime {
                         id,
                         seen_pids,
                         party_before,
+                        settle: ingame::SlotSettle::default(),
                     });
                 }
             }
@@ -398,6 +401,18 @@ impl TradeRuntime {
             self.pending_verify = None;
             self.game_deferred.remove(&pending.id);
             return false;
+        }
+        // Judge the slot only once the game has finished with it (or it already holds the
+        // received bytes): the party is still being updated right after the script ends.
+        if let Ok(received) = crate::trade::slot_from_hex(&entry.received_bytes) {
+            let slot = ingame::party_slot(ram_view(emu).data, self.layout, entry.slot);
+            let settled = self
+                .pending_verify
+                .as_mut()
+                .is_some_and(|pending| pending.settle.settled(slot.as_ref(), &received, now));
+            if !settled {
+                return false;
+            }
         }
         let zones = self.places.as_ref().map(|places| places as &dyn ZoneTable);
         let copies = self.offer_record.map(|offer| ingame::GameCopies {

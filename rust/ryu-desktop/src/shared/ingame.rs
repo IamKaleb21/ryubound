@@ -851,6 +851,56 @@ pub fn is_offer_copy(slot: &[u8; 220], offer: OfferRecord) -> bool {
     offer_copy_at(slot, 0, offer, &a, &b)
 }
 
+/// How long the chosen party slot must stay unchanged after the trade script ends before it is
+/// judged. The game keeps updating the party for a moment after its script has ended (e2e rerun
+/// at abd17da): judging earlier sees an intermediate state, and a fallback write could be
+/// overwritten by the game's own update.
+pub const SLOT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits for the chosen party slot to settle once the trade script has ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotSettle {
+    last: Option<[u8; 220]>,
+    since: std::time::Duration,
+}
+
+impl SlotSettle {
+    /// Feed this frame's slot (`None` when the party is unreadable). True once the slot holds the
+    /// received bytes, or has held the same bytes for [`SLOT_SETTLE`].
+    pub fn settled(
+        &mut self,
+        slot: Option<&[u8; 220]>,
+        received: &[u8; 220],
+        now: std::time::Duration,
+    ) -> bool {
+        let Some(slot) = slot else {
+            self.last = None;
+            return false;
+        };
+        if slot == received {
+            return true;
+        }
+        if self.last.as_ref() != Some(slot) {
+            self.last = Some(*slot);
+            self.since = now;
+            return false;
+        }
+        now.saturating_sub(self.since) >= SLOT_SETTLE
+    }
+}
+
+/// The raw bytes of party slot `slot`, or `None` when the party is unreadable or shorter.
+#[must_use]
+pub fn party_slot(ram: &[u8], layout: PartyLayout, slot: u8) -> Option<[u8; 220]> {
+    let view = RamView::new(ram, RamSource::MemoryMap);
+    let dump = ram::read_party(&view, layout).ok()?;
+    let index = usize::from(slot);
+    if u32::try_from(index).ok()? >= dump.count {
+        return None;
+    }
+    dump.slots.get(index).copied()
+}
+
 /// What to do with a committed in-game trade once the trade script has ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AfterScript {
@@ -1213,6 +1263,31 @@ mod tests {
         // The journal line is readable for both, but only the acknowledged commit counts.
         assert!(!trades[0].committed && trades[0].prepared);
         assert!(trades[1].committed && trades[1].prepared);
+    }
+
+    #[test]
+    fn the_slot_is_judged_only_once_the_game_has_finished_with_it() {
+        use std::time::Duration;
+        let received = slot_bytes(0x2222, 26);
+        let given = slot_bytes(0x1111, 25);
+        let other = slot_bytes(0x3333, 27);
+        let ms = Duration::from_millis;
+        let mut settle = SlotSettle::default();
+        // The script ended but the game is still updating the party: keep waiting while it changes.
+        assert!(!settle.settled(Some(&given), &received, ms(0)));
+        assert!(!settle.settled(Some(&given), &received, ms(1000)));
+        assert!(!settle.settled(Some(&other), &received, ms(1500)), "a change restarts the wait");
+        assert!(!settle.settled(Some(&other), &received, ms(1500) + SLOT_SETTLE - ms(1)));
+        assert!(settle.settled(Some(&other), &received, ms(1500) + SLOT_SETTLE));
+        // The received bytes are final at once.
+        let mut settle = SlotSettle::default();
+        assert!(settle.settled(Some(&received), &received, ms(0)));
+        // An unreadable party is never settled and restarts the wait.
+        let mut settle = SlotSettle::default();
+        assert!(!settle.settled(Some(&given), &received, ms(0)));
+        assert!(!settle.settled(None, &received, ms(500)));
+        assert!(!settle.settled(Some(&given), &received, SLOT_SETTLE));
+        assert!(settle.settled(Some(&given), &received, ms(500) + SLOT_SETTLE + SLOT_SETTLE));
     }
 
     #[test]
