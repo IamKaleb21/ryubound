@@ -27,6 +27,7 @@ pub fn emu_config(play: &Play) -> emu::Config {
             player: play.name.clone(),
         }),
         trade: None,
+        battle: None,
         shared_world: play.shared_world,
     }
 }

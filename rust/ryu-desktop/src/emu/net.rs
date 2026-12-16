@@ -45,13 +45,24 @@ pub enum RelayTrade {
     Undelivered { player: String, body: Value },
 }
 
+/// One relay text that belongs to the battle session: a `from` or `undelivered` envelope whose
+/// body carries `{battle:{...}}`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RelayBattle {
+    From { from: String, body: Value },
+    Undelivered { player: String, body: Value },
+}
+
 /// Where an incoming relay text goes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Incoming {
-    /// To the page unchanged (`snapshot`, `presence`, anything that is not a trade or pos message).
+    /// To the page unchanged (`snapshot`, `presence`, anything that is not a trade, battle or pos
+    /// message).
     Page(String),
     /// To the trade engine.
     Trade(RelayTrade),
+    /// To the battle runtime.
+    Battle(RelayBattle),
     /// A relay `pos` broadcast for the shared world's ghost driver.
     Pos(crate::shared::pos::PosEnvelope),
 }
@@ -91,6 +102,26 @@ pub fn classify_incoming(text: &str) -> Incoming {
             return Incoming::Pos(crate::shared::pos::PosEnvelope {
                 player: player.to_string(),
                 pos,
+            });
+        }
+        let is_battle = value
+            .get("body")
+            .and_then(|body| body.get("battle"))
+            .is_some_and(Value::is_object);
+        if is_battle && matches!(kind, Some("from" | "undelivered")) {
+            let player = value
+                .get("player")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let body = value.get("body").cloned().unwrap_or(Value::Null);
+            return Incoming::Battle(if kind == Some("from") {
+                RelayBattle::From {
+                    from: player,
+                    body,
+                }
+            } else {
+                RelayBattle::Undelivered { player, body }
             });
         }
         let is_trade = value
@@ -559,6 +590,26 @@ mod tests {
             json!({ "type": "to", "player": "beto",
                     "body": { "trade": { "kind": "offer", "id": "t1" } } })
         );
+    }
+
+    #[test]
+    fn battle_envelopes_take_the_battle_route_and_not_the_page() {
+        let from_battle = r#"{"type":"from","player":"ana","body":{"battle":{"kind":"invite","id":"b1"}}}"#;
+        assert_eq!(
+            classify_incoming(from_battle),
+            Incoming::Battle(RelayBattle::From {
+                from: "ana".into(),
+                body: json!({ "battle": { "kind": "invite", "id": "b1" } }),
+            })
+        );
+        let undelivered =
+            r#"{"type":"undelivered","player":"beto","body":{"battle":{"kind":"pkt","id":"b1","seq":0,"hex":"00"}}}"#;
+        match classify_incoming(undelivered) {
+            Incoming::Battle(RelayBattle::Undelivered { player, .. }) => assert_eq!(player, "beto"),
+            other => panic!("expected a battle undelivered envelope, got {other:?}"),
+        }
+        let page = r#"{"type":"from","player":"ana","body":{"battle":"not an object"}}"#;
+        assert_eq!(classify_incoming(page), Incoming::Page(page.to_string()));
     }
 
     #[test]

@@ -85,6 +85,15 @@ const panel = createPanel(document.getElementById('panel'), {
     state = { ...state, trades: dismissTrade(state.trades, id) };
     panel.render(state);
   },
+  battleAccept: (id) => {
+    api.battleAccept(id).catch(refused('battle_accept', 'Battle'));
+  },
+  battleDecline: (id) => {
+    api.battleDecline(id).catch(refused('battle_decline', 'Battle'));
+  },
+  battleCancel: (id) => {
+    api.battleCancel(id).catch(refused('battle_cancel', 'Battle'));
+  },
   onInputChange: () => syncInput(),
 });
 

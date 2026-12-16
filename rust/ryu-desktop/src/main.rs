@@ -19,6 +19,7 @@
 //! the spike's other transport, Tauri's IPC, measured the same on Linux and is the slower path on
 //! Windows' WebView2 for raw payloads of this size.
 
+mod battle;
 mod emu;
 mod frame;
 mod hub;
@@ -118,6 +119,7 @@ fn main() -> Result<(), String> {
                 player: direct_player(),
                 relay: None,
                 trade: None,
+                battle: None,
                 shared_world: true,
             },
         )?),
@@ -154,6 +156,9 @@ fn main() -> Result<(), String> {
             trade_answer,
             trade_confirm,
             trade_cancel,
+            battle_accept,
+            battle_decline,
+            battle_cancel,
             set_shared_world
         ])
         .setup(move |tauri_app| {
@@ -219,6 +224,8 @@ struct Session {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Page trade commands queued for the emulator thread.
     trade: trade::Handle,
+    /// Page battle commands queued for the emulator thread.
+    battle: battle::Handle,
 }
 
 impl Session {
@@ -232,6 +239,8 @@ impl Session {
         eprintln!("ws: frames and messages on {}", server.url());
         let (trade, inbox) = trade::channel();
         config.trade = Some(inbox);
+        let (battle, battle_inbox) = battle::channel();
+        config.battle = Some(battle_inbox);
         controls.set_shared_world(config.shared_world);
         let thread = emu::spawn(
             config,
@@ -247,6 +256,7 @@ impl Session {
             server,
             thread: Some(thread),
             trade,
+            battle,
         })
     }
 
@@ -267,6 +277,15 @@ impl App {
             .map_err(|_| "the game is in an unknown state".to_string())?
             .as_ref()
             .map(|session| session.trade.clone())
+            .ok_or_else(|| "No game is running.".to_string())
+    }
+
+    fn battle_handle(&self) -> Result<battle::Handle, String> {
+        self.session
+            .lock()
+            .map_err(|_| "the game is in an unknown state".to_string())?
+            .as_ref()
+            .map(|session| session.battle.clone())
             .ok_or_else(|| "No game is running.".to_string())
     }
 
@@ -804,6 +823,33 @@ fn trade_cancel(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
         return Err("A trade id is required.".to_string());
     }
     state.trade_handle()?.cancel(id)
+}
+
+/// Accept a friend's open battle invite.
+#[tauri::command]
+fn battle_accept(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A battle id is required.".to_string());
+    }
+    state.battle_handle()?.accept(id)
+}
+
+/// Decline a friend's open battle invite.
+#[tauri::command]
+fn battle_decline(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A battle id is required.".to_string());
+    }
+    state.battle_handle()?.decline(id)
+}
+
+/// Cancel the waiting or running battle.
+#[tauri::command]
+fn battle_cancel(state: State<'_, Arc<App>>, id: String) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("A battle id is required.".to_string());
+    }
+    state.battle_handle()?.cancel(id)
 }
 
 /// Turn the shared world on or off for the running session (the `world` status message reports

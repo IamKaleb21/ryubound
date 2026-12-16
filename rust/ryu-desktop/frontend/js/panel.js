@@ -15,6 +15,7 @@ import {
   tradeText,
 } from './trades.js';
 import { chartable } from './types.js';
+import { battleActions, battleHint, battleText } from './battle.js';
 
 const BADGE_SLOTS = 8;
 const BATTERY_CELLS = 6;
@@ -46,6 +47,7 @@ export function createPanel(root, actions = {}) {
     switchRow: id('switch-row'),
     friends: id('friends'),
     trades: id('trades'),
+    battles: id('battles'),
     roomCount: id('room-count'),
     empty: id('empty'),
     error: id('panel-error'),
@@ -70,7 +72,8 @@ export function createPanel(root, actions = {}) {
     const model = binder(state);
     document.documentElement.dataset.state = model.battle ? 'battle' : 'world';
     const key = JSON.stringify([
-      model, state.paused, state.speed, state.pad, state.world ?? null, state.trades ?? [], chooser,
+      model, state.paused, state.speed, state.pad, state.world ?? null, state.trades ?? [],
+      state.battle ?? null, chooser,
     ]);
     if (key === lastKey) {
       syncTradeFocus();
@@ -82,13 +85,14 @@ export function createPanel(root, actions = {}) {
     drawFight(model);
     drawRoom(model);
     drawTrades(model, state);
+    drawBattles(state);
     syncTradeFocus();
   }
 
   // A trade control that holds focus owns the keyboard; the game must not see its keys.
   function isTradeControl(node) {
     return Boolean(node && typeof node.closest === 'function'
-      && node.closest('#trades, .trade-open'));
+      && node.closest('#trades, #battles, .trade-open'));
   }
 
   function setTradeFocus(next) {
@@ -331,6 +335,75 @@ export function createPanel(root, actions = {}) {
     }
     if (row.childElementCount > 0) card.append(row);
 
+    return card;
+  }
+
+  function drawBattles(state) {
+    if (!el.battles) return;
+    const battle = state.battle ?? null;
+    if (!battle) {
+      el.battles.hidden = true;
+      el.battles.replaceChildren();
+      return;
+    }
+    el.battles.hidden = false;
+    el.battles.replaceChildren(battleCard(battle));
+  }
+
+  function battleCard(battle) {
+    const card = document.createElement('article');
+    card.className = `tradecard battlecard is-${battle.phase}`;
+    card.setAttribute('data-battle-id', battle.id);
+    card.setAttribute('data-battle-role', battle.role);
+    card.setAttribute('data-battle-phase', battle.phase);
+
+    const head = document.createElement('div');
+    head.className = 'trade-head';
+    const title = document.createElement('span');
+    title.className = 'trade-title';
+    title.textContent = `Battle with ${battle.partner || 'a friend'}`;
+    const tag = document.createElement('span');
+    tag.className = 'trade-tag';
+    tag.textContent = battle.role === 'accepter' ? 'Incoming' : 'Your invite';
+    head.append(title, tag);
+    card.append(head);
+
+    const line = document.createElement('p');
+    line.className = 'trade-line';
+    line.textContent = battleText(battle);
+    card.append(line);
+
+    const hint = battleHint(battle);
+    if (hint) {
+      const note = document.createElement('p');
+      note.className = 'battle-hint';
+      note.setAttribute('role', 'status');
+      note.textContent = hint;
+      card.append(note);
+    }
+
+    const list = battleActions(battle);
+    if (list.length > 0) {
+      const row = document.createElement('div');
+      row.className = 'trade-actions';
+      for (const { action, label } of list) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = action === 'accept'
+          ? `button small trade-act battle-act battle-${action}`
+          : `button ghost small trade-act battle-act battle-${action}`;
+        button.setAttribute('data-battle-action', action);
+        button.setAttribute('data-battle-id', battle.id);
+        button.textContent = label;
+        button.addEventListener('click', () => {
+          if (action === 'accept') actions.battleAccept?.(battle.id);
+          else if (action === 'decline') actions.battleDecline?.(battle.id);
+          else if (action === 'cancel') actions.battleCancel?.(battle.id);
+        });
+        row.append(button);
+      }
+      card.append(row);
+    }
     return card;
   }
 

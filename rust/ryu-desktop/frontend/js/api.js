@@ -32,6 +32,11 @@ export const api = {
   tradeConfirm: (id) => call('trade_confirm', { id }, undefined),
   tradeCancel: (id) => call('trade_cancel', { id }, undefined),
 
+  /** PvP battles (L31): accept/decline an invite, cancel a waiting or running battle. */
+  battleAccept: (id) => call('battle_accept', { id }, undefined),
+  battleDecline: (id) => call('battle_decline', { id }, undefined),
+  battleCancel: (id) => call('battle_cancel', { id }, undefined),
+
   /** Shared world: turn the ghost driver on or off for the running session. */
   setSharedWorld: (on) => call('set_shared_world', { on: Boolean(on) }, undefined),
 

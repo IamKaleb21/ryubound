@@ -312,6 +312,10 @@ impl TradeRuntime {
                         settle: ingame::SlotSettle::default(),
                     });
                 }
+                GameEffect::Battle { friend } => {
+                    // The link menu chose Combatir: the battle runtime observes the same script.
+                    eprintln!("trade: link menu chose battle with {friend}; handing the script over");
+                }
             }
         }
         if let Some(pending) = self.pending_verify.clone() {
@@ -519,7 +523,7 @@ impl TradeRuntime {
         emu: &mut Emulator,
         feed: &mut Option<Feed>,
         hub: &Hub,
-        relay_texts: Vec<String>,
+        relay_texts: &[String],
         frame: u64,
         friend_present: &dyn Fn(&str) -> bool,
     ) -> bool {
@@ -530,7 +534,7 @@ impl TradeRuntime {
             self.engine.set_party_pids(&pids);
         }
         for text in relay_texts {
-            if let net::Incoming::Trade(trade) = net::classify_incoming(&text) {
+            if let net::Incoming::Trade(trade) = net::classify_incoming(text) {
                 self.handle_relay(trade, emu, hub, now);
             }
         }

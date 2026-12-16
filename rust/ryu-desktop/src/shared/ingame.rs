@@ -11,7 +11,8 @@ use crate::trade::protocol::{Phase, Role};
 
 use super::ghost::RamWrite;
 use super::link_contract::{
-    self, OfferRecord, TRADE_SCRIPT_ID, VAR_GO, VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
+    self, CHOICE_BATTLE, CHOICE_TRADE, OfferRecord, TRADE_SCRIPT_ID, VAR_CHOICE, VAR_GO,
+    VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
 };
 use super::pos::LocalPlayer;
 
@@ -259,16 +260,19 @@ pub fn plan_trigger_writes(ram: &[u8], actions: &[TriggerAction]) -> Vec<RamWrit
     out
 }
 
-/// The active trade script's variables read from RAM.
+/// The active link script's variables read from RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptSnapshot {
     pub base: u32,
     pub picked: u16,
     pub slot: u16,
     pub go: u16,
+    /// The link menu choice: `CHOICE_TRADE`, `CHOICE_BATTLE`, `0` while the menu is open or
+    /// `0xFFFE` after B cancelled.
+    pub choice: u16,
 }
 
-/// Read the active trade ScriptWork and its three variables; `None` when the trade script is not
+/// Read the active link ScriptWork and its variables; `None` when the link script is not
 /// standing in RAM.
 #[must_use]
 pub fn read_script(ram: &[u8]) -> Option<ScriptSnapshot> {
@@ -278,6 +282,7 @@ pub fn read_script(ram: &[u8]) -> Option<ScriptSnapshot> {
         picked: link_contract::read_var(ram, base, VAR_PICKED)?,
         slot: link_contract::read_var(ram, base, VAR_SLOT)?,
         go: link_contract::read_var(ram, base, VAR_GO)?,
+        choice: link_contract::read_var(ram, base, VAR_CHOICE)?,
     })
 }
 
@@ -356,6 +361,9 @@ pub enum GameEffect {
     BeginInject { id: String, slot: u8 },
     /// The script ended: verify the party slot (or fall back to the executor raw write).
     Verify { id: String, slot: u8 },
+    /// The link menu chose Combatir: stop trading and let the battle bridge take the waiting
+    /// script (odd task L31 (1)).
+    Battle { friend: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,7 +472,15 @@ impl GameBridge {
         match self.state.clone() {
             BridgeState::Idle => Vec::new(),
             BridgeState::Armed { friend, since } => {
-                if obs.script.is_some() {
+                if let Some(script) = obs.script {
+                    if script.choice == CHOICE_BATTLE {
+                        self.state = BridgeState::Idle;
+                        return vec![GameEffect::Battle { friend }];
+                    }
+                    if script.choice == 0xFFFE {
+                        self.state = BridgeState::Idle;
+                        return Vec::new();
+                    }
                     let open = obs
                         .trades
                         .iter()
@@ -488,6 +504,25 @@ impl GameBridge {
                     self.state = BridgeState::Idle;
                     return Vec::new();
                 };
+                if script.choice == CHOICE_BATTLE {
+                    self.state = BridgeState::Idle;
+                    return vec![GameEffect::Battle { friend }];
+                }
+                if script.choice == 0xFFFE {
+                    // B cancelled the link menu: the script halts on its own.
+                    self.state = BridgeState::Idle;
+                    return Vec::new();
+                }
+                if script.choice != CHOICE_TRADE && script.choice != 0 {
+                    // The menu has not chosen the trade entry yet: keep waiting.
+                    self.state = BridgeState::Selecting { friend, open };
+                    return Vec::new();
+                }
+                if script.choice == 0 && script.picked != 0 {
+                    // A picked value without the trade choice is not our flow.
+                    self.state = BridgeState::Selecting { friend, open };
+                    return Vec::new();
+                }
                 if !obs.friend_present {
                     self.state = BridgeState::Idle;
                     return vec![GameEffect::SetGo(VAR_GO_CANCEL)];
@@ -1520,6 +1555,65 @@ mod tests {
         assert_eq!(read_script(&ram_bytes), None);
     }
 
+    #[test]
+    fn the_link_menu_choice_is_read_with_the_script_variables() {
+        let mut ram_bytes = script_ram(0, 0, 0);
+        put16(&mut ram_bytes, 0x0228_CB4C + 0xC0, CHOICE_BATTLE);
+        assert_eq!(read_script(&ram_bytes).expect("script").choice, CHOICE_BATTLE);
+        put16(&mut ram_bytes, 0x0228_CB4C + 0xC0, CHOICE_TRADE);
+        assert_eq!(read_script(&ram_bytes).expect("script").choice, CHOICE_TRADE);
+    }
+
+    #[test]
+    fn choosing_battle_hands_the_script_to_the_battle_bridge_instead_of_trading() {
+        let mut bridge = GameBridge::new();
+        bridge.arm("ana".into(), 0);
+        let combatir = Some(ScriptSnapshot {
+            base: 0x0228_CB4C,
+            picked: 0,
+            slot: 0,
+            go: 0,
+            choice: CHOICE_BATTLE,
+        });
+        let handed = bridge.observe(1, &obs(combatir, true, vec![]), "t_new");
+        assert_eq!(handed, vec![GameEffect::Battle { friend: "ana".into() }]);
+        assert!(!bridge.busy(), "the trade bridge stops driving this script");
+
+        // The menu is still open: no offer and no handoff yet.
+        let mut menu = GameBridge::new();
+        menu.arm("ana".into(), 0);
+        let open = Some(ScriptSnapshot {
+            base: 0x0228_CB4C,
+            picked: 0,
+            slot: 0,
+            go: 0,
+            choice: 0,
+        });
+        assert!(menu.observe(1, &obs(open, true, vec![]), "t_new").is_empty());
+        // Choosing Intercambiar then proceeds with the trade flow exactly as before.
+        let trade = snap(1, 2, 0);
+        assert_eq!(
+            menu.observe(2, &obs(trade, true, vec![]), "t_new"),
+            vec![GameEffect::Offer {
+                id: "t_new".into(),
+                to: "ana".into(),
+                slot: 2,
+            }]
+        );
+        // B cancel (0xFFFE) ends the script: nothing is offered.
+        let mut cancel = GameBridge::new();
+        cancel.arm("ana".into(), 0);
+        let cancelled = Some(ScriptSnapshot {
+            base: 0x0228_CB4C,
+            picked: 0,
+            slot: 0,
+            go: 0,
+            choice: 0xFFFE,
+        });
+        assert!(cancel.observe(1, &obs(cancelled, true, vec![]), "t_new").is_empty());
+        assert!(!cancel.busy());
+    }
+
     fn trade_obs(
         id: &str,
         role: Role,
@@ -1553,6 +1647,7 @@ mod tests {
             picked,
             slot,
             go,
+            choice: CHOICE_TRADE,
         })
     }
 

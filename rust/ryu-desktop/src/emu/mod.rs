@@ -63,6 +63,8 @@ pub struct Config {
     pub relay: Option<net::RelayConfig>,
     /// Page trade actions for the windowed session (`Session::start` fills this).
     pub trade: Option<crate::trade::Inbox>,
+    /// Page battle actions for the windowed session (`Session::start` fills this).
+    pub battle: Option<crate::battle::Inbox>,
     /// Whether the shared world starts on (the page's switch can still flip it in the window).
     pub shared_world: bool,
 }
@@ -259,9 +261,17 @@ fn run(
         trade::TradeRuntime::new(
             &source_rom,
             Some(inbox),
-            relay_sender,
+            relay_sender.clone(),
             crate::trade::journal::Journal::new(crate::launcher::config::trades_file()),
             save_path,
+        )
+    });
+    let mut battle = config.battle.take().map(|inbox| {
+        crate::battle::runtime::BattleRuntime::new(
+            &source_rom,
+            &world_player,
+            Some(inbox),
+            relay_sender.clone(),
         )
     });
 
@@ -308,10 +318,13 @@ fn run(
                 a_pressed,
                 controls.shared_world(),
             );
-            if let Some(event) = trigger
-                && let Some(trade) = trade.as_mut()
-            {
-                trade.on_trigger(event, next_frame);
+            if let Some(event) = trigger {
+                if let Some(trade) = trade.as_mut() {
+                    trade.on_trigger(event.clone(), next_frame);
+                }
+                if let Some(battle) = battle.as_mut() {
+                    battle.on_trigger(event, next_frame);
+                }
             }
             emu.run(&inputs);
             frames += 1;
@@ -390,7 +403,16 @@ fn run(
                 &mut emu,
                 &mut feed,
                 hub,
-                relay_trades,
+                &relay_trades,
+                frames,
+                &|name| world.friend_present(name),
+            );
+        }
+        if let Some(battle) = battle.as_mut() {
+            battle.pump(
+                &mut emu,
+                hub,
+                &relay_trades,
                 frames,
                 &|name| world.friend_present(name),
             );

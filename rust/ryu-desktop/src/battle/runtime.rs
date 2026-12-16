@@ -1,0 +1,423 @@
+//! The emulator-thread glue for PvP link battles: reads the RAM conditions, drives the pure
+//! session, applies its effects to the living RAM, the relay and the page, and pumps the mailbox
+//! rings. All exact writes live in [`super::ram`]; this module only follows their conditions.
+
+use std::path::Path;
+
+use retro_rs::Emulator;
+use serde_json::{Value, json};
+
+use super::ram::{self, InRing, MacOriginal, PACKET_SIZE};
+use super::session::{BattleEffect, BattleMessage, BattleObservation, BattleSession};
+use crate::emu::net::{self, Direct, Incoming, RelayBattle};
+use crate::emu::ram::PartyLayout;
+use crate::emu::{ram_view, report, write_ram};
+use crate::hub::Hub;
+use crate::shared::ingame::TriggerEvent;
+use crate::shared::link_contract::{VAR_CHOICE, VAR_GO, find_trade_script_work, local_var_addr};
+use crate::trade::executor::{self, ZoneTable};
+use crate::trade::hex_decode;
+
+/// Everything one session's PvP battle support needs on the emulator thread.
+pub struct BattleRuntime {
+    session: BattleSession,
+    player: String,
+    layout: PartyLayout,
+    game_code: Vec<u8>,
+    battle: Option<ryu_core::battle::BattleFlag>,
+    places: Option<ryu_core::places::Places>,
+    relay: Option<Direct>,
+    inbox: Option<super::Inbox>,
+    prepared: bool,
+    installed: bool,
+    mac_original: Option<MacOriginal>,
+    out_last: u32,
+    in_ring: InRing,
+    ready_in: Vec<(u32, [u8; PACKET_SIZE])>,
+    pages_seen: u64,
+    was_active: bool,
+}
+
+impl BattleRuntime {
+    /// Build the runtime for one session from the SOURCE ROM (for the field gate and the party
+    /// layout); `player` is the identity the distinct MAC is derived from.
+    #[must_use]
+    pub fn new(
+        rom: &Path,
+        player: &str,
+        inbox: Option<super::Inbox>,
+        relay: Option<Direct>,
+    ) -> BattleRuntime {
+        let game_code = report::game_code(rom).unwrap_or_default();
+        let layout = crate::emu::ram::layout_for_game_code(&game_code);
+        let battle = report::battle_flag(rom);
+        let places = ryu_core::places::Places::from_file(rom).ok();
+        if places.is_none() {
+            eprintln!("battle: no zone-name table from the ROM; PvP battles stay idle");
+        }
+        BattleRuntime {
+            session: BattleSession::new(),
+            player: player.to_string(),
+            layout,
+            game_code,
+            battle,
+            places,
+            relay,
+            inbox,
+            prepared: false,
+            installed: false,
+            mac_original: None,
+            out_last: 0,
+            in_ring: InRing::new(),
+            ready_in: Vec::new(),
+            pages_seen: 0,
+            was_active: false,
+        }
+    }
+
+    /// The shared world poked a friend's ghost (or the interaction missed).
+    pub fn on_trigger(&mut self, event: TriggerEvent, _frame: u64) {
+        match event {
+            TriggerEvent::Poked { friend } => self.session.on_poked(&friend),
+            TriggerEvent::Missed => self.session.on_missed(),
+        }
+    }
+
+    fn field_ok_in(&self, emu: &Emulator) -> bool {
+        if self.places.is_none() {
+            return false;
+        }
+        let view = ram_view(emu);
+        let zones = self.places.as_ref().map(|p| p as &dyn ZoneTable);
+        executor::safe_to_write(
+            view.data,
+            self.layout,
+            &self.game_code,
+            self.battle.as_ref(),
+            zones,
+        )
+        .is_ok()
+    }
+
+    fn accept_packet(&mut self, emu: &mut Emulator, seq: u32, packet: [u8; PACKET_SIZE]) {
+        let delivered = self.in_ring.push(seq, packet);
+        if delivered.is_empty() {
+            return;
+        }
+        if self.installed {
+            for write in ram::in_ring_writes(&delivered) {
+                if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                    eprintln!("battle: cannot deliver packet at 0x{:08X}: {err}", write.addr);
+                }
+            }
+        } else {
+            self.ready_in.extend(delivered);
+        }
+    }
+
+    fn apply_effects(
+        &mut self,
+        emu: &mut Emulator,
+        hub: &Hub,
+        effects: Vec<BattleEffect>,
+        _frame: u64,
+    ) {
+        for effect in effects {
+            match effect {
+                BattleEffect::Relay { to, message } => {
+                    if let Some(relay) = &self.relay {
+                        relay.send_raw(net::to_message(&to, message.to_body()));
+                    } else {
+                        eprintln!("battle: no relay; cannot send {:?} to {to}", message.kind());
+                    }
+                }
+                BattleEffect::SetVarGo(value) => {
+                    let addr = {
+                        let view = ram_view(emu);
+                        find_trade_script_work(view.data)
+                            .and_then(|base| local_var_addr(base, VAR_GO))
+                    };
+                    if let Some(addr) = addr {
+                        if let Err(err) = write_ram(emu, addr, &value.to_le_bytes()) {
+                            eprintln!("battle: cannot write VAR_GO at 0x{addr:08X}: {err}");
+                        } else {
+                            eprintln!("battle: VAR_GO = {value}");
+                        }
+                    }
+                }
+                BattleEffect::Prepare => {
+                    if !self.prepared && self.field_ok_in(emu) {
+                        if self.mac_original.is_none() {
+                            let view = ram_view(emu);
+                            self.mac_original = ram::capture_mac(view.data);
+                        }
+                        let Some(role) = self.session.current_role() else {
+                            continue;
+                        };
+                        let writes = ram::pre_event_writes(&self.player, role);
+                        let mut ok = true;
+                        for write in writes {
+                            if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                                eprintln!(
+                                    "battle: cannot write pre-event bytes at 0x{:08X}: {err}",
+                                    write.addr
+                                );
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            self.prepared = true;
+                            self.out_last = 0;
+                            self.in_ring = InRing::new();
+                            self.ready_in.clear();
+                            eprintln!(
+                                "battle: pre-event writes in place for {} (netId {})",
+                                self.player,
+                                role.net_id()
+                            );
+                        }
+                    }
+                }
+                BattleEffect::PushEvent => {
+                    if self.prepared && self.field_ok_in(emu) {
+                        if let Err(err) =
+                            write_ram(emu, ram::EV_TRIGGER_ADDR, &1u32.to_le_bytes())
+                        {
+                            eprintln!("battle: cannot write the event trigger: {err}");
+                        } else {
+                            eprintln!("battle: CallIRC event pushed through the TCB hook");
+                        }
+                    } else {
+                        eprintln!("battle: event push skipped (hook or field gate not ready)");
+                    }
+                }
+                BattleEffect::Install => {
+                    let plan = {
+                        let view = ram_view(emu);
+                        ram::install_writes(view.data)
+                    };
+                    let Some(writes) = plan else {
+                        eprintln!("battle: install conditions vanished; nothing written");
+                        continue;
+                    };
+                    let mut ok = true;
+                    for write in writes {
+                        if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                            eprintln!(
+                                "battle: cannot install at 0x{:08X}: {err}",
+                                write.addr
+                            );
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        self.installed = true;
+                        eprintln!("battle: fake IR device installed; link running");
+                        if !self.ready_in.is_empty() {
+                            let deliveries = std::mem::take(&mut self.ready_in);
+                            for write in ram::in_ring_writes(&deliveries) {
+                                if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                                    eprintln!(
+                                        "battle: cannot deliver queued packet at 0x{:08X}: {err}",
+                                        write.addr
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                BattleEffect::RaiseError => {
+                    if self.installed {
+                        let write = ram::raise_error_write();
+                        if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                            eprintln!("battle: cannot raise isError: {err}");
+                        } else {
+                            eprintln!("battle: isError raised in the IR device table");
+                        }
+                    } else {
+                        eprintln!("battle: isError not raised (no installed table)");
+                    }
+                }
+                BattleEffect::RestoreMac => {
+                    if let Some(original) = self.mac_original.take() {
+                        for write in ram::restore_mac_writes(original) {
+                            if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
+                                eprintln!(
+                                    "battle: cannot restore the MAC at 0x{:08X}: {err}",
+                                    write.addr
+                                );
+                            }
+                        }
+                        eprintln!("battle: MAC restored");
+                    }
+                }
+                BattleEffect::Page(view) => {
+                    hub.publish_text(
+                        json!({ "type": "battle", "battle": view.json() }).to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// One tick of the emulator loop (after the frame stepped): relay enemy packets, page
+    /// commands, the session observation, all effects, the overlay-12 level patch and the rings.
+    pub fn pump(
+        &mut self,
+        emu: &mut Emulator,
+        hub: &Hub,
+        relay_texts: &[String],
+        frame: u64,
+        friend_present: &dyn Fn(&str) -> bool,
+    ) {
+        let mut pending_packets: Vec<(u32, [u8; PACKET_SIZE])> = Vec::new();
+        for text in relay_texts {
+            match net::classify_incoming(text) {
+                Incoming::Battle(RelayBattle::From { from, body }) => {
+                    let Some(message) = BattleMessage::from_body(&body) else {
+                        continue;
+                    };
+                    if let BattleMessage::Pkt { id, seq, hex } = &message {
+                        let same_battle = self.session.battle_id() == Some(id.as_str());
+                        let same_friend = self.session.current_friend() == Some(from.as_str());
+                        if same_battle && same_friend
+                            && let Ok(bytes) = hex_decode(hex)
+                            && let Ok(packet) =
+                                <[u8; PACKET_SIZE]>::try_from(bytes.as_slice())
+                        {
+                            pending_packets.push((*seq, packet));
+                        }
+                    }
+                    let effects = self.session.receive(frame, &from, message);
+                    self.apply_effects(emu, hub, effects, frame);
+                }
+                Incoming::Battle(RelayBattle::Undelivered { player, body }) => {
+                    eprintln!("battle: the relay could not deliver to {player}: {body}");
+                }
+                _ => {}
+            }
+        }
+        for (seq, packet) in pending_packets {
+            self.accept_packet(emu, seq, packet);
+        }
+
+        let requests = self
+            .inbox
+            .as_ref()
+            .map(super::Inbox::requests)
+            .unwrap_or_default();
+        for request in requests {
+            let result = match self.session.command(frame, request.action) {
+                Ok(effects) => {
+                    self.apply_effects(emu, hub, effects, frame);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+            if let Some(reply) = request.reply {
+                let _ = reply.send(result);
+            }
+        }
+
+        let friend_present_now = self
+            .session
+            .current_friend()
+            .is_none_or(friend_present);
+        let (script_active, script_choice, field_ok, install_ready, link_active) = {
+            let view = ram_view(emu);
+            let script = find_trade_script_work(view.data);
+            let script_choice = script
+                .and_then(|base| crate::shared::link_contract::read_var(view.data, base, VAR_CHOICE))
+                .unwrap_or(0);
+            let zones = self.places.as_ref().map(|p| p as &dyn ZoneTable);
+            let field_ok = self.places.is_some()
+                && executor::safe_to_write(
+                    view.data,
+                    self.layout,
+                    &self.game_code,
+                    self.battle.as_ref(),
+                    zones,
+                )
+                .is_ok();
+            (
+                script.is_some(),
+                script_choice,
+                field_ok,
+                ram::install_ready(view.data),
+                ram::link_active(view.data),
+            )
+        };
+        let observation = BattleObservation {
+            friend_present: friend_present_now,
+            script_active,
+            script_choice,
+            field_ok,
+            prepared: self.prepared,
+            install_ready,
+            link_active,
+        };
+        let new_id = super::new_id();
+        let effects = self.session.tick(frame, &observation, &new_id);
+        self.apply_effects(emu, hub, effects, frame);
+
+        // The level patch follows overlay 12 whenever our battle session is active and the overlay
+        // is loaded (and the call is not already `bx lr`).
+        if self.session.is_active() {
+            let write = {
+                let view = ram_view(emu);
+                ram::level_patch_write(view.data)
+            };
+            if let Some(write) = write
+                && let Err(err) = write_ram(emu, write.addr, &write.bytes)
+            {
+                eprintln!("battle: cannot patch the level call: {err}");
+            }
+        }
+
+        // Rings: new OUT packets go to the relay; the IN side is delivered when packets arrive.
+        if self.installed {
+            let link = self
+                .session
+                .linking()
+                .map(|(id, friend, _)| (id.to_string(), friend.to_string()));
+            if let Some((id, friend)) = link {
+                let packets = {
+                    let view = ram_view(emu);
+                    ram::drain_out(view.data, &mut self.out_last)
+                };
+                for (seq, packet) in packets {
+                    if let Some(relay) = &self.relay {
+                        let message = BattleMessage::Pkt {
+                            id: id.clone(),
+                            seq,
+                            hex: crate::trade::hex_encode(&packet),
+                        };
+                        relay.send_raw(net::to_message(&friend, message.to_body()));
+                    }
+                }
+            }
+        }
+
+        let active = self.session.is_active();
+        if self.was_active && !active {
+            self.prepared = false;
+            self.installed = false;
+            self.out_last = 0;
+            self.in_ring = InRing::new();
+            self.ready_in.clear();
+        }
+        self.was_active = active;
+
+        let pages = hub.page_count();
+        if pages != self.pages_seen {
+            self.pages_seen = pages;
+            let battles: Vec<Value> = self
+                .session
+                .view()
+                .map(|view| vec![view.json()])
+                .unwrap_or_default();
+            hub.publish_text(json!({ "type": "battles", "battles": battles }).to_string());
+        }
+    }
+
+}

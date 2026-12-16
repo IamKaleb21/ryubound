@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// The format version of the ghost patch: bump it when the patched image layout changes.
-pub const PATCH_FORMAT_VERSION: u32 = 4;
+pub const PATCH_FORMAT_VERSION: u32 = 5;
 
 /// The cache file name for one source ROM hash and patch format version.
 #[must_use]

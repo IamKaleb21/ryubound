@@ -137,7 +137,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
 | the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
-| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-4.nds` (`$XDG_CACHE_HOME`) |
+| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-5.nds` (`$XDG_CACHE_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -201,6 +201,7 @@ follows.
 | `js/settings.js` | the layout menu: the popover, its controls, its keys |
 | `js/panel.js` | drawing the binder: trainer card, sleeves, the battle spread, room pages |
 | `js/messages.js` | the messages turned into that view model — pure, and tested |
+| `js/trades.js`, `js/battle.js` | the Binder's trade and PvP battle reducers — pure, tested |
 | `js/types.js` | the Gen 6+ type chart, effectiveness and "?" for unknown types — pure, tested |
 | `js/sprites.js` | runtime sprites by dex number: icons, then HOME, cached, initials on failure |
 | `js/api.js` | the only place the page calls the backend |
@@ -268,6 +269,9 @@ messages are binary; text is JSON). Contract v2 (odd/tasks/ryu-binder.md):
 {"type":"presence","room":"boundless","online":["imkaleb21","nando"]}
 {"type":"status","paused":false,"speed":2,"pad":"DualSense"}
 {"type":"world","on":true,"available":true,"shown":["ana"]}
+{"type":"battle","battle":{"id":"b1","role":"inviter","partner":"ana","phase":"waiting",
+  "error":"Your friend left.","hint":"Your friend left — choose a move to leave the battle"}}
+{"type":"battles","battles":[...]}                             // once when the page connects
 ```
 
 `status` is the whole status on every change; `snapshot` replaces the room's players, and
@@ -284,7 +288,7 @@ Every session patches a cached copy of the ROM so the game itself spawns six hid
 (three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
 modified. The patched image is **for DS mode only**: it moves NTR content, so the DSi extended
 header digests/hashes no longer match (the DSi data regions themselves are preserved). It lives at
-`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-4.nds` (written atomically with a SHA-256
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-5.nds` (written atomically with a SHA-256
 sidecar; reused only when the sidecar matches the file's full hash and the ARM9/ARM7 bytes still
 match the source). All reads of tables, names, places and trade validation still use the source
 ROM. If patching fails, the session starts with the source ROM and the shared world is disabled
@@ -382,7 +386,7 @@ executor are unchanged and remain the source of truth for the bytes.
   (`SCAN_FRAMES = 340`; the display latches at ~326 frames) for 220-byte windows that decrypt as
   Gen 5 PK5 with a valid checksum to the offer record's species and trainer-id low 16 bits (record
   24 from the **source** ROM's `/a/1/6/3` through `ryu_core::world::link`; patched ROM image
-  cache format version 4). The primary party range (`ptr + 0x197F8`) and shadow party range
+  cache format version 5). The primary party range (`ptr + 0x197F8`) and shadow party range
   (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
   exact 220 committed bytes from the journal. The game's trade starts (`VAR_GO = 1`) only after
   the commit is durable on disk and acknowledged. The game keeps updating the party for a moment
@@ -408,6 +412,61 @@ step or an ack; duplicates are ignored by `(id, kind)`; a trade with no progress
 `confirmed` means both raw slots crossed and were acknowledged; `done` is sent after the RAM write.
 Received bytes must decrypt with a valid checksum (through `ryu-core`'s `party5` reader) and carry
 the announced PID.
+
+## Link battles (PvP)
+
+Talk to a friend's ghost and choose `Combatir` in the game's own link menu (script `10250`):
+the game's real IR battle runs byte-identically over Ryubound's relay.
+
+* **Menu and script variables.** The patched script 10250 is the link menu (`Intercambiar` = 1,
+  `Combatir` = 2, B cancels). Its local variables are `VAR_CHOICE 0x8022`, `VAR_PICKED 0x8010`,
+  `VAR_SLOT 0x8020` and `VAR_GO 0x8021` at `ScriptWork + 0x7C + 2*(id - 0x8000)`. The trade
+  bridge reads `VAR_CHOICE`: only `CHOICE_TRADE` (1) runs the trade flow; `CHOICE_BATTLE` (2)
+  hands the waiting script to the battle runtime; B (`0xFFFE`) ends the script as before. The
+  menu/wait texts are the extra entries appended to `/a/0/0/3` file 208 (ids from the patch
+  report). The ROM cache format is version 5.
+* **Invite and accept.** Choosing `Combatir` sends a relay battle `invite` to the friend and
+  shows the game's waiting message. The friend accepts either with the Binder's invite card
+  (`Accept` / `Decline`) or by talking to the inviter's ghost and choosing `Combatir` (talking +
+  `Combatir` while that friend has an open invite to us = accept). Decline/cancel/B and a friend
+  leaving the room close the waiting script with `VAR_GO=2`.
+* **Start.** Both sides exchange `ready`; the script side sets `VAR_GO=1` (the script halts
+  within a few frames) and, once `ScriptWork` is gone and the field gate (`safe_to_write`) holds,
+  pushes the `CallIRC` event through the field TCB hook stub. A Binder-accepting side pushes the
+  same event when its field gate opens. Pre-event writes happen only in the field: the mailbox
+  stubs (`stub3`, vendored byte-pinned from the spike), data and rings, local/peer net ids
+  (inviter = netId 0/server, accepter = 1), a distinct MAC derived from this player's name in
+  both MAC words (`0x023FFCF4` and `0x02141A16`), and the event-push hook (`stub4d`, TCB slot
+  `0x02234DDC`; the field slot is never restored).
+* **Install.** When the L23 conditions hold (overlay manager entries 31 and 174 active, pNet
+  with `pDevTable == 0x02176640`, `_pNetState` at `NetState_IrcConnect`, `NetIwSystem` state 0,
+  `sNetSystem` non-null) the app writes the fake IR table `0x02176640` (callbacks/replies/voids
+  as in the spike, `isEnded` TRUE and `setDisconnectError` void), pokes `NetIwSystem+0x109 = 0x0D`
+  and patches overlay 12's `setPartyLv50` at `0x021503C0` to `70 47` so the battle keeps the
+  players' real levels. Nothing is written outside those addresses and the script variables.
+* **Packets and end.** Every frame new OUT-ring packets go to the friend as battle `pkt` relay
+  messages (`seq` + 100-byte hex); received packets are delivered into the IN ring in sequence
+  order (the stub's `IN_SEQ` protocol). When the game leaves the link (`isEnded` path back to the
+  field) the app sends `end` and restores the original MAC bytes. A friend leaving the room, no
+  packets for ~30 s during the link, or the page's `Cancel` raises the table's `isError` so the
+  game shows its connection error and returns to the field; the MAC is restored.
+* **App-to-app messages.** Over the relay's `to`/`from` envelopes the body is
+  `{"battle":{"kind":...,"id":...}}` with kinds `invite`, `accept`, `decline`, `cancel`,
+  `ready`, `pkt{seq,hex}` and `end`. The relay forwards the body unchanged.
+* **Binder.** The new `battle`/`battles` page events carry one card: an incoming invite with
+  `Accept` / `Decline`, a waiting or in-battle status with `Cancel`, and on a loss the exact hint
+  `Your friend left — choose a move to leave the battle`. Tauri commands: `battle_accept {id}`,
+  `battle_decline {id}`, `battle_cancel {id}`.
+* **What changes in the save (L30).** The battle runs on copies of the parties, so party
+  Pokémon, HP, status and exp are unchanged (the party block stays intact). Only RAM changes
+  until a normal in-game save: JOIN_AVENUE gains the IR visitor, RECORDS gains battles played
+  (and IR battles/wins/losses and faint counters only when the battle completes normally — a
+  lost link never counts a win/loss), and MISC records the met trainer. The EventIRC path never
+  starts a save itself; the save file is unchanged unless the player saves.
+* **Limits.** Single battles only; real levels instead of the game's Lv50 rule; ATRÁS on the
+  wait screen is touch-only (the app's `Cancel` uses `isError`); link battles have no command
+  time limit, so when the friend is lost while the move menu is open the game only reacts after
+  a move is chosen — the Binder shows the move-menu hint meanwhile; Windows is untested.
 
 ### Safety: journal, prepared trades, stable writes, enforcement
 

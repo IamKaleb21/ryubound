@@ -69,7 +69,9 @@ fn route_relay(inbox: &Receiver<String>, hub: &Hub) -> Vec<String> {
     let mut events = Vec::new();
     while let Ok(text) = inbox.try_recv() {
         match net::classify_incoming(&text) {
-            net::Incoming::Trade(_) | net::Incoming::Pos(_) => events.push(text),
+            net::Incoming::Trade(_) | net::Incoming::Battle(_) | net::Incoming::Pos(_) => {
+                events.push(text);
+            }
             net::Incoming::Page(page) => {
                 // Presence still reaches the page unchanged, and also the shared world so a
                 // friend's ghost can disappear as soon as presence says they left.

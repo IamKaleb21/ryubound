@@ -175,6 +175,11 @@ pub fn channel() -> (Handle, Inbox) {
 /// A random 128-bit trade id (no time-only ids): 16 bytes from `/dev/urandom`, or a mixed fallback
 /// when the device is unavailable.
 pub fn new_id() -> String {
+    new_prefixed_id('t')
+}
+
+/// A random 128-bit id with the given prefix (`t` for trades, `b` for battles).
+pub fn new_prefixed_id(prefix: char) -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
@@ -197,7 +202,7 @@ pub fn new_id() -> String {
             chunk.copy_from_slice(&raw[..chunk.len()]);
         }
     }
-    format!("t{}", hex_encode(&bytes))
+    format!("{prefix}{}", hex_encode(&bytes))
 }
 
 /// Lowercase hex of `bytes`, two digits per byte.

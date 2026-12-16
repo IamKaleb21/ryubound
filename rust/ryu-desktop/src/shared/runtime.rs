@@ -256,7 +256,8 @@ impl WorldRuntime {
                         self.driver.observe_pos(&name, friend, frame);
                     }
                 }
-                _ => {
+                Incoming::Trade(_) | Incoming::Battle(_) => {}
+                Incoming::Page(_) => {
                     if let Some(online) = net::presence_online(text) {
                         self.driver.retain_online(&online);
                     }

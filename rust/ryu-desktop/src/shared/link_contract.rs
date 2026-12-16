@@ -5,7 +5,8 @@
 use std::path::Path;
 
 pub use ryu_core::world::link::{
-    SCRIPT_WORK_MAGIC, TRADE_SCRIPT_ID, VAR_GO, VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
+    CHOICE_BATTLE, CHOICE_TRADE, SCRIPT_WORK_MAGIC, TRADE_SCRIPT_ID, VAR_CHOICE, VAR_GO,
+    VAR_GO_CANCEL, VAR_GO_TRADE, VAR_PICKED, VAR_SLOT,
 };
 
 /// The offer record in `/a/1/6/3` the trade script uses (Black 2 Calla's Petilil, index 24).

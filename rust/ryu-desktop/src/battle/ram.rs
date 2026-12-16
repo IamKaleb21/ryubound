@@ -1,0 +1,848 @@
+//! The pure RAM driver for PvP link battles (odd tasks L23, L30, L31 (3)-(6)).
+//!
+//! Every address and layout constant comes from the spike's stub sources (`stub3.s` and `stub4d.s`
+//! next to this module) and the spike notes. The stubs are vendored as pinned byte arrays; the
+//! plans here only ever write the allowed addresses: the cave `0x023F9E4A..0x023FF800`, the two
+//! MAC words, the IR device table `0x02176640`, `NetIwSystem+0x109`, overlay 12's level call
+//! `0x021503C0` and the field TCB hook slot `0x02234DDC` (never restoring that slot).
+
+#[cfg(test)]
+use sha2::{Digest, Sha256};
+
+use crate::emu::ram::{DS_RAM_END, DS_RAM_START};
+use crate::shared::ghost::RamWrite;
+
+// ---- addresses and layout constants (odd/spikes/pvp-ref stub3.s / stub4d.s) -------------------
+
+/// Cave base of the mailbox stubs (`stub3.s` `.text`).
+pub const STUB3_ADDR: u32 = 0x023F_A000;
+/// Length of the vendored `stub3.bin`.
+pub const STUB3_LEN: usize = 260;
+/// Entry offsets from `stub3.s` (ARM function labels).
+pub const STUB_TRUE_OFFSET: u32 = 0x000;
+pub const STUB_FALSE_OFFSET: u32 = 0x008;
+pub const STUB_THREE_OFFSET: u32 = 0x010;
+pub const STUB_VOID_OFFSET: u32 = 0x018;
+pub const STUB_NETID_OFFSET: u32 = 0x01C;
+pub const STUB_SETRECV_OFFSET: u32 = 0x028;
+pub const STUB_SEND_OFFSET: u32 = 0x038;
+pub const STUB_POLL_OFFSET: u32 = 0x080;
+
+pub const STUB_TRUE: u32 = STUB3_ADDR + STUB_TRUE_OFFSET;
+pub const STUB_FALSE: u32 = STUB3_ADDR + STUB_FALSE_OFFSET;
+pub const STUB_THREE: u32 = STUB3_ADDR + STUB_THREE_OFFSET;
+pub const STUB_VOID: u32 = STUB3_ADDR + STUB_VOID_OFFSET;
+pub const STUB_NETID: u32 = STUB3_ADDR + STUB_NETID_OFFSET;
+pub const STUB_SETRECV: u32 = STUB3_ADDR + STUB_SETRECV_OFFSET;
+pub const STUB_SEND: u32 = STUB3_ADDR + STUB_SEND_OFFSET;
+pub const STUB_POLL: u32 = STUB3_ADDR + STUB_POLL_OFFSET;
+
+/// Mailbox data (`stub3.s` `.equ DATA`).
+pub const DATA_ADDR: u32 = 0x023F_A800;
+pub const LOCAL_NETID_ADDR: u32 = DATA_ADDR; // +0x00
+pub const PEER_NETID_ADDR: u32 = DATA_ADDR + 0x04;
+pub const RECV_CB_ADDR: u32 = DATA_ADDR + 0x08;
+pub const OUT_SEQ_ADDR: u32 = DATA_ADDR + 0x0C;
+pub const IN_SEQ_ADDR: u32 = DATA_ADDR + 0x10;
+pub const IN_READ_ADDR: u32 = DATA_ADDR + 0x14;
+/// Mailbox data length zeroed before a session.
+pub const DATA_LEN: usize = 0x20;
+/// `NetSystem_RecvInfraredCallback` (Thumb | 1) the spike installs in `RECV_CB`.
+pub const RECV_CALLBACK: u32 = 0x0203_ECC9;
+/// Ring layout from `stub3.s`: `OUT_RING`, `IN_RING`, 16 slots of 128 bytes.
+pub const OUT_RING_ADDR: u32 = 0x023F_A840;
+pub const IN_RING_ADDR: u32 = 0x023F_B040;
+pub const RING_SLOTS: u32 = 16;
+pub const RING_SLOT_SIZE: u32 = 128;
+pub const RING_BYTES: usize = (RING_SLOTS * RING_SLOT_SIZE) as usize;
+/// One NetSystem packet in the rings.
+pub const PACKET_SIZE: usize = 100;
+
+/// Event-push hook stub `stub4d.s` / `stub4d.bin`.
+pub const EV_STUB_ADDR: u32 = 0x023F_D000;
+pub const EV_STUB_LEN: usize = 204;
+/// `stub4d.s` `.equ TRIGGER` and `.equ MAILBOX`.
+pub const EV_TRIGGER_ADDR: u32 = 0x023F_D800;
+pub const EV_MAILBOX_ADDR: u32 = 0x023F_D808;
+/// Field TCB callback slot the hook stub goes in (never restored; spike 4).
+pub const TCB_HOOK_ADDR: u32 = 0x0223_4DDC;
+
+/// IR device table in overlay 31 (`NetDevIrcTable`), 51 pointers = 0xCC bytes.
+pub const DEV_TABLE_ADDR: u32 = 0x0217_6640;
+pub const DEV_TABLE_LEN: usize = 0xCC;
+/// `isError` slot in the table (+0x88), raised on loss or cancel (spike 6).
+pub const DEV_TABLE_IS_ERROR_OFFSET: u32 = 0x88;
+
+/// Overlay 12's `setPartyLv50` (patched to Thumb `bx lr` so levels stay real).
+pub const LEVEL_PATCH_ADDR: u32 = 0x0215_03C0;
+pub const LEVEL_PATCH_BYTES: [u8; 2] = [0x70, 0x47];
+
+/// GFL_NET globals checked by the install-condition detector (L23 / spike 4).
+pub const OVL_MANAGER_GLOBAL: u32 = 0x0214_1880;
+pub const PNET_GLOBAL: u32 = 0x0214_18B0;
+pub const PNET_DEV_TABLE_OFFSET: u32 = 0x340;
+pub const PNET_STATE_GLOBAL: u32 = 0x0214_18A4;
+pub const PNET_STATE_FUNC_OFFSET: u32 = 8;
+/// `NetState_IrcConnect` (Thumb | 1).
+pub const NETSTATE_IRC_CONNECT: u32 = 0x0204_19A9;
+pub const NETIW_GLOBAL: u32 = 0x0214_18B8;
+/// `NetIwSystem` state byte (`+0x109`): 0 = `WAIT_LINK`, 0x0D = `WAIT_NEGOTIATED`.
+pub const NETIW_STATE_OFFSET: u32 = 0x109;
+pub const NETIW_STATE_WAIT_NEGOTIATED: u8 = 0x0D;
+pub const SNET_SYSTEM_GLOBAL: u32 = 0x0214_1898;
+/// Overlay manager: `manager + 0x10` is the `(id, refs)` entry array (spike 2/4).
+pub const OVL_ENTRIES_OFFSET: u32 = 0x10;
+pub const OVL_ENTRY_COUNT: usize = 40;
+pub const OVERLAY_IRC_BATTLE: u32 = 12;
+pub const OVERLAY_NET_IRC_DEVICE: u32 = 31;
+pub const OVERLAY_IRC_MATCH: u32 = 174;
+
+/// OS_GetMacAddress source bytes and its cached copy (spike 3/4).
+pub const MAC_SOURCE_ADDR: u32 = 0x023F_FCF4;
+pub const MAC_CACHE_ADDR: u32 = 0x0214_1A16;
+pub const MAC_LEN: usize = 6;
+
+/// The vendored `stub3.bin` (odd/spikes/pvp-ref/stub3.bin), pinned byte for byte; the assembly
+/// source is `stub3.s` next to this module.
+pub const STUB3: [u8; STUB3_LEN] = [
+    0x01, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1, 0x00, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1,
+    0x03, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1, 0x1e, 0xff, 0x2f, 0xe1, 0xc0, 0x00, 0x9f, 0xe5,
+    0x00, 0x00, 0x90, 0xe5, 0x1e, 0xff, 0x2f, 0xe1, 0xb8, 0x10, 0x9f, 0xe5, 0x00, 0x00, 0x81, 0xe5,
+    0x01, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1, 0xf0, 0x4f, 0x2d, 0xe9, 0x00, 0x40, 0xa0, 0xe1,
+    0xa4, 0x50, 0x9f, 0xe5, 0x00, 0x60, 0x95, 0xe5, 0x0f, 0x70, 0x06, 0xe2, 0x87, 0x73, 0xa0, 0xe1,
+    0x98, 0x80, 0x9f, 0xe5, 0x07, 0x80, 0x88, 0xe0, 0x19, 0x90, 0xa0, 0xe3, 0x04, 0xa0, 0x94, 0xe4,
+    0x04, 0xa0, 0x88, 0xe4, 0x01, 0x90, 0x59, 0xe2, 0xfb, 0xff, 0xff, 0x1a, 0x01, 0x60, 0x86, 0xe2,
+    0x00, 0x60, 0x85, 0xe5, 0x01, 0x00, 0xa0, 0xe3, 0xf0, 0x4f, 0xbd, 0xe8, 0x1e, 0xff, 0x2f, 0xe1,
+    0xf0, 0x4f, 0x2d, 0xe9, 0x68, 0x40, 0x9f, 0xe5, 0x00, 0x50, 0x94, 0xe5, 0x64, 0x60, 0x9f, 0xe5,
+    0x00, 0x70, 0x96, 0xe5, 0x07, 0x00, 0x55, 0xe1, 0x0f, 0x00, 0x00, 0x2a, 0x0f, 0x80, 0x05, 0xe2,
+    0x88, 0x83, 0xa0, 0xe1, 0x50, 0x90, 0x9f, 0xe5, 0x08, 0x90, 0x89, 0xe0, 0x01, 0x50, 0x85, 0xe2,
+    0x00, 0x50, 0x84, 0xe5, 0x2c, 0xa0, 0x9f, 0xe5, 0x00, 0xa0, 0x9a, 0xe5, 0x00, 0x00, 0x5a, 0xe3,
+    0xef, 0xff, 0xff, 0x0a, 0x34, 0x00, 0x9f, 0xe5, 0x00, 0x00, 0x90, 0xe5, 0x09, 0x10, 0xa0, 0xe1,
+    0x64, 0x20, 0xa0, 0xe3, 0x3a, 0xff, 0x2f, 0xe1, 0xe9, 0xff, 0xff, 0xea, 0xf0, 0x4f, 0xbd, 0xe8,
+    0x1e, 0xff, 0x2f, 0xe1, 0x00, 0xa8, 0x3f, 0x02, 0x08, 0xa8, 0x3f, 0x02, 0x0c, 0xa8, 0x3f, 0x02,
+    0x40, 0xa8, 0x3f, 0x02, 0x14, 0xa8, 0x3f, 0x02, 0x10, 0xa8, 0x3f, 0x02, 0x40, 0xb0, 0x3f, 0x02,
+    0x04, 0xa8, 0x3f, 0x02,
+];
+
+/// The vendored `stub4d.bin` (odd/spikes/pvp-ref/stub4d.bin), pinned byte for byte; the assembly
+/// source is `stub4d.s` next to this module.
+pub const STUB4D: [u8; EV_STUB_LEN] = [
+    0xff, 0x5f, 0x2d, 0xe9, 0xa0, 0x40, 0x9f, 0xe5, 0x00, 0x50, 0x94, 0xe5, 0x01, 0x00, 0x55, 0xe3,
+    0x22, 0x00, 0x00, 0x1a, 0x02, 0x60, 0xa0, 0xe3, 0x00, 0x60, 0x84, 0xe5, 0x8c, 0x40, 0x9f, 0xe5,
+    0x00, 0x40, 0x94, 0xe5, 0x04, 0x00, 0xa0, 0xe1, 0x00, 0x10, 0xa0, 0xe3, 0x00, 0x20, 0xa0, 0xe3,
+    0x01, 0x30, 0xa0, 0xe3, 0x78, 0xc0, 0x9f, 0xe5, 0x3c, 0xff, 0x2f, 0xe1, 0x74, 0x50, 0x9f, 0xe5,
+    0x00, 0x00, 0x85, 0xe5, 0x0c, 0x60, 0x90, 0xe5, 0x04, 0x60, 0x85, 0xe5, 0x01, 0x70, 0xa0, 0xe3,
+    0x50, 0x70, 0x86, 0xe5, 0x00, 0x70, 0xa0, 0xe3, 0x58, 0x70, 0x86, 0xe5, 0x04, 0x70, 0xa0, 0xe3,
+    0x08, 0x70, 0x80, 0xe5, 0x04, 0x00, 0xa0, 0xe1, 0x4c, 0xc0, 0x9f, 0xe5, 0x3c, 0xff, 0x2f, 0xe1,
+    0x00, 0x10, 0xa0, 0xe1, 0x04, 0x00, 0xa0, 0xe1, 0x40, 0xc0, 0x9f, 0xe5, 0x3c, 0xff, 0x2f, 0xe1,
+    0x30, 0x50, 0x9f, 0xe5, 0x00, 0x60, 0x95, 0xe5, 0x00, 0x60, 0x80, 0xe5, 0x00, 0x20, 0xa0, 0xe1,
+    0x04, 0x00, 0xa0, 0xe1, 0x02, 0x10, 0xa0, 0xe1, 0x24, 0xc0, 0x9f, 0xe5, 0x3c, 0xff, 0x2f, 0xe1,
+    0xff, 0x5f, 0xbd, 0xe8, 0x1c, 0xc0, 0x9f, 0xe5, 0x1c, 0xff, 0x2f, 0xe1, 0x00, 0xd8, 0x3f, 0x02,
+    0xf4, 0x10, 0x14, 0x02, 0x45, 0x0c, 0x15, 0x02, 0x08, 0xd8, 0x3f, 0x02, 0xf1, 0x6a, 0x01, 0x02,
+    0xa5, 0x93, 0x01, 0x02, 0xed, 0x6a, 0x01, 0x02, 0x55, 0x09, 0x18, 0x02,
+];
+
+/// The original MAC bytes captured before a battle patches them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacOriginal {
+    pub source: [u8; MAC_LEN],
+    pub cache: [u8; MAC_LEN],
+}
+
+/// In-order receiver for `pkt` messages: the peer's `seq` is contiguous from 0; packets are
+/// handed to the IN ring in order and duplicates are ignored (stub3's `IN_SEQ` protocol).
+#[derive(Debug, Clone, Default)]
+pub struct InRing {
+    next: u32,
+    pending: std::collections::BTreeMap<u32, [u8; PACKET_SIZE]>,
+}
+
+impl InRing {
+    #[must_use]
+    pub fn new() -> InRing {
+        InRing::default()
+    }
+
+    /// Accept one packet from the peer; returns the packets now ready in sequence order.
+    pub fn push(&mut self, seq: u32, packet: [u8; PACKET_SIZE]) -> Vec<(u32, [u8; PACKET_SIZE])> {
+        if seq < self.next {
+            return Vec::new();
+        }
+        if seq > self.next {
+            if self.pending.len() < 64 {
+                self.pending.insert(seq, packet);
+            }
+            return Vec::new();
+        }
+        let mut ready = vec![(seq, packet)];
+        self.next += 1;
+        while let Some(next) = self.pending.remove(&self.next) {
+            ready.push((self.next, next));
+            self.next += 1;
+        }
+        ready
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn next_seq(&self) -> u32 {
+        self.next
+    }
+}
+
+/// Derive this player's distinct MAC from the player identity: a stable FNV-1a hash of the name
+/// over the spike's `00:09:bf` prefix (the default was `00:09:bf:11:22:33`).
+#[must_use]
+pub fn derive_mac(player: &str) -> [u8; MAC_LEN] {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in player.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    [
+        0x00,
+        0x09,
+        0xbf,
+        (hash >> 16) as u8,
+        (hash >> 8) as u8,
+        hash as u8,
+    ]
+}
+
+/// Read `len` bytes at `addr` from main RAM (`ram[0]` is `0x02000000`).
+fn bytes_at(ram: &[u8], addr: u32, len: usize) -> Option<&[u8]> {
+    let at = offset(addr)?;
+    let end = at.checked_add(len)?;
+    ram.get(at..end)
+}
+
+fn read_u32(ram: &[u8], addr: u32) -> Option<u32> {
+    let bytes = bytes_at(ram, addr, 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u8(ram: &[u8], addr: u32) -> Option<u8> {
+    bytes_at(ram, addr, 1)?.first().copied()
+}
+
+/// The MAC bytes currently in RAM at the source and cache addresses.
+#[must_use]
+pub fn capture_mac(ram: &[u8]) -> Option<MacOriginal> {
+    let source: [u8; MAC_LEN] = bytes_at(ram, MAC_SOURCE_ADDR, MAC_LEN)?.try_into().ok()?;
+    let cache: [u8; MAC_LEN] = bytes_at(ram, MAC_CACHE_ADDR, MAC_LEN)?.try_into().ok()?;
+    Some(MacOriginal { source, cache })
+}
+
+/// Writes that put `player`'s derived MAC in both MAC words.
+#[must_use]
+pub fn mac_patch_writes(player: &str) -> Vec<RamWrite> {
+    let mac = derive_mac(player).to_vec();
+    vec![
+        RamWrite {
+            addr: MAC_SOURCE_ADDR,
+            bytes: mac.clone(),
+        },
+        RamWrite {
+            addr: MAC_CACHE_ADDR,
+            bytes: mac,
+        },
+    ]
+}
+
+/// Writes that put the captured original MAC back in both MAC words.
+#[must_use]
+pub fn restore_mac_writes(original: MacOriginal) -> Vec<RamWrite> {
+    vec![
+        RamWrite {
+            addr: MAC_SOURCE_ADDR,
+            bytes: original.source.to_vec(),
+        },
+        RamWrite {
+            addr: MAC_CACHE_ADDR,
+            bytes: original.cache.to_vec(),
+        },
+    ]
+}
+
+fn u32_write(addr: u32, value: u32) -> RamWrite {
+    RamWrite {
+        addr,
+        bytes: value.to_le_bytes().to_vec(),
+    }
+}
+
+/// The pre-event writes applied in the field before the event: stubs, data, rings, net ids,
+/// MAC and the event-push hook.
+#[must_use]
+pub fn pre_event_writes(player: &str, role: crate::battle::session::BattleRole) -> Vec<RamWrite> {
+    let mut writes = vec![
+        RamWrite {
+            addr: STUB3_ADDR,
+            bytes: STUB3.to_vec(),
+        },
+        RamWrite {
+            addr: DATA_ADDR,
+            bytes: vec![0; DATA_LEN],
+        },
+        RamWrite {
+            addr: OUT_RING_ADDR,
+            bytes: vec![0; RING_BYTES],
+        },
+        RamWrite {
+            addr: IN_RING_ADDR,
+            bytes: vec![0; RING_BYTES],
+        },
+        u32_write(LOCAL_NETID_ADDR, u32::from(role.net_id())),
+        u32_write(PEER_NETID_ADDR, u32::from(role.peer_net_id())),
+        u32_write(RECV_CB_ADDR, RECV_CALLBACK),
+        u32_write(OUT_SEQ_ADDR, 0),
+        u32_write(IN_SEQ_ADDR, 0),
+        u32_write(IN_READ_ADDR, 0),
+    ];
+    writes.extend(mac_patch_writes(player));
+    writes.extend([
+        RamWrite {
+            addr: EV_STUB_ADDR,
+            bytes: STUB4D.to_vec(),
+        },
+        u32_write(EV_TRIGGER_ADDR, 0),
+        RamWrite {
+            addr: EV_MAILBOX_ADDR,
+            bytes: vec![0; 16],
+        },
+        u32_write(TCB_HOOK_ADDR, EV_STUB_ADDR),
+    ]);
+    writes
+}
+
+/// Whether overlay `id` is active in the overlay manager (refs > 0).
+#[must_use]
+pub fn overlay_active(ram: &[u8], id: u32) -> bool {
+    let Some(manager) = read_u32(ram, OVL_MANAGER_GLOBAL) else {
+        return false;
+    };
+    if manager == 0 {
+        return false;
+    }
+    let Some(entries) = manager.checked_add(OVL_ENTRIES_OFFSET) else {
+        return false;
+    };
+    for index in 0..OVL_ENTRY_COUNT {
+        let Some(at) = entries.checked_add((index * 8) as u32) else {
+            break;
+        };
+        let (Some(entry_id), Some(refs)) = (read_u32(ram, at), read_u32(ram, at + 4)) else {
+            break;
+        };
+        if entry_id == 0 && refs == 0 && index > 0 {
+            break;
+        }
+        if entry_id == id && refs > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The L23 install conditions: overlays 31 and 174 active, pNet with the IR device table,
+/// `_pNetState` at `NetState_IrcConnect`, `NetIwSystem` at state 0 and `sNetSystem` non-null.
+#[must_use]
+pub fn install_ready(ram: &[u8]) -> bool {
+    if !overlay_active(ram, OVERLAY_NET_IRC_DEVICE) || !overlay_active(ram, OVERLAY_IRC_MATCH) {
+        return false;
+    }
+    let Some(pnet) = read_u32(ram, PNET_GLOBAL).filter(|value| *value != 0) else {
+        return false;
+    };
+    let Some(dev_table) = pnet
+        .checked_add(PNET_DEV_TABLE_OFFSET)
+        .and_then(|addr| read_u32(ram, addr))
+    else {
+        return false;
+    };
+    if dev_table != DEV_TABLE_ADDR {
+        return false;
+    }
+    let Some(state) = read_u32(ram, PNET_STATE_GLOBAL).filter(|value| *value != 0) else {
+        return false;
+    };
+    let Some(func) = state
+        .checked_add(PNET_STATE_FUNC_OFFSET)
+        .and_then(|addr| read_u32(ram, addr))
+    else {
+        return false;
+    };
+    if func != NETSTATE_IRC_CONNECT {
+        return false;
+    }
+    let Some(netiw) = read_u32(ram, NETIW_GLOBAL).filter(|value| *value != 0) else {
+        return false;
+    };
+    let Some(netiw_state) = netiw
+        .checked_add(NETIW_STATE_OFFSET)
+        .and_then(|addr| read_u8(ram, addr))
+    else {
+        return false;
+    };
+    if netiw_state != 0 {
+        return false;
+    }
+    read_u32(ram, SNET_SYSTEM_GLOBAL).is_some_and(|value| value != 0)
+}
+
+/// Whether the game is still inside the IR event (pNet, NetIwSystem and sNetSystem present).
+#[must_use]
+pub fn link_active(ram: &[u8]) -> bool {
+    [PNET_GLOBAL, NETIW_GLOBAL, SNET_SYSTEM_GLOBAL].iter().all(|addr| {
+        read_u32(ram, *addr).is_some_and(|value| value != 0)
+    })
+}
+
+/// The 0xCC-byte fake IR device table (stub3/spike 6: `isEnded` TRUE, `setDisconnectError` void).
+#[must_use]
+pub fn dev_table() -> [u8; DEV_TABLE_LEN] {
+    let mut table = [0u8; DEV_TABLE_LEN];
+    let entries: [(usize, u32); 24] = [
+        (0x04, STUB_TRUE),
+        (0x08, STUB_TRUE),
+        (0x0C, STUB_FALSE),
+        (0x10, STUB_TRUE),
+        (0x14, STUB_TRUE),
+        (0x64, STUB_SEND),
+        (0x68, STUB_SETRECV),
+        (0x6C, STUB_TRUE),
+        (0x70, STUB_TRUE),
+        (0x74, STUB_TRUE),
+        (0x78, STUB_TRUE),
+        (0x7C, STUB_THREE),
+        (0x80, STUB_NETID),
+        (0x88, STUB_FALSE),
+        (0x8C, STUB_VOID),
+        (0x9C, STUB_POLL),
+        (0xA0, STUB_TRUE),
+        (0xA4, STUB_TRUE),
+        (0xA8, STUB_TRUE),
+        (0xAC, STUB_TRUE),
+        (0xB0, STUB_FALSE),
+        (0xB4, STUB_VOID),
+        (0xC4, STUB_VOID),
+        (0xC8, STUB_VOID),
+    ];
+    for (offset, value) in entries {
+        table[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    table
+}
+
+/// The overlay-12 level patch when overlay 12 is loaded and the bytes are not already `70 47`.
+#[must_use]
+pub fn level_patch_write(ram: &[u8]) -> Option<RamWrite> {
+    if !overlay_active(ram, OVERLAY_IRC_BATTLE) {
+        return None;
+    }
+    let current = bytes_at(ram, LEVEL_PATCH_ADDR, 2)?;
+    if current == LEVEL_PATCH_BYTES {
+        return None;
+    }
+    Some(RamWrite {
+        addr: LEVEL_PATCH_ADDR,
+        bytes: LEVEL_PATCH_BYTES.to_vec(),
+    })
+}
+
+/// Writes that install the fake device layer, only when the L23 conditions hold.
+#[must_use]
+pub fn install_writes(ram: &[u8]) -> Option<Vec<RamWrite>> {
+    if !install_ready(ram) {
+        return None;
+    }
+    let netiw = read_u32(ram, NETIW_GLOBAL)?;
+    let mut writes = vec![
+        RamWrite {
+            addr: DEV_TABLE_ADDR,
+            bytes: dev_table().to_vec(),
+        },
+        RamWrite {
+            addr: netiw.checked_add(NETIW_STATE_OFFSET)?,
+            bytes: vec![NETIW_STATE_WAIT_NEGOTIATED],
+        },
+    ];
+    if let Some(level) = level_patch_write(ram) {
+        writes.push(level);
+    }
+    Some(writes)
+}
+
+/// The single write raising `isError` (`DEV_TABLE_ADDR + 0x88` = `STUB_TRUE`).
+#[must_use]
+pub fn raise_error_write() -> RamWrite {
+    u32_write(DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET, STUB_TRUE)
+}
+
+/// New OUT-ring packets since `last_seq`, updating `last_seq`.
+pub fn drain_out(ram: &[u8], last_seq: &mut u32) -> Vec<(u32, [u8; PACKET_SIZE])> {
+    let Some(out_seq) = read_u32(ram, OUT_SEQ_ADDR) else {
+        return Vec::new();
+    };
+    let mut packets = Vec::new();
+    while *last_seq < out_seq {
+        let seq = *last_seq;
+        let slot = OUT_RING_ADDR + (seq % RING_SLOTS) * RING_SLOT_SIZE;
+        let Some(packet) = bytes_at(ram, slot, PACKET_SIZE)
+            .and_then(|bytes| <[u8; PACKET_SIZE]>::try_from(bytes).ok())
+        else {
+            break;
+        };
+        packets.push((seq, packet));
+        *last_seq += 1;
+    }
+    packets
+}
+
+/// Writes delivering in-order packets into the IN ring and advancing `IN_SEQ`.
+#[must_use]
+pub fn in_ring_writes(deliveries: &[(u32, [u8; PACKET_SIZE])]) -> Vec<RamWrite> {
+    let mut writes = Vec::new();
+    for (seq, packet) in deliveries {
+        writes.push(RamWrite {
+            addr: IN_RING_ADDR + (seq % RING_SLOTS) * RING_SLOT_SIZE,
+            bytes: packet.to_vec(),
+        });
+    }
+    if let Some((last, _)) = deliveries.last() {
+        writes.push(u32_write(IN_SEQ_ADDR, last + 1));
+    }
+    writes
+}
+
+fn offset(addr: u32) -> Option<usize> {
+    let at = addr.checked_sub(DS_RAM_START)?;
+    (u64::from(addr) <= u64::from(DS_RAM_END)).then_some(at as usize)
+}
+
+/// SHA-256 of bytes, for the pinned stub test.
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::session::BattleRole;
+
+    const RAM_LEN: usize = (DS_RAM_END - DS_RAM_START) as usize;
+
+    fn off(addr: u32) -> usize {
+        (addr - DS_RAM_START) as usize
+    }
+
+    fn put32(ram: &mut [u8], addr: u32, value: u32) {
+        ram[off(addr)..off(addr) + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_bytes(ram: &mut [u8], addr: u32, bytes: &[u8]) {
+        ram[off(addr)..off(addr) + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn get32(ram: &[u8], addr: u32) -> u32 {
+        u32::from_le_bytes(ram[off(addr)..off(addr) + 4].try_into().unwrap())
+    }
+
+    fn apply(ram: &mut [u8], writes: &[RamWrite]) {
+        for write in writes {
+            put_bytes(ram, write.addr, &write.bytes);
+        }
+    }
+
+    fn allowed(addr: u32, len: usize) -> bool {
+        let end = u64::from(addr) + len as u64;
+        let inside = |start: u32, size: u32| {
+            u64::from(addr) >= u64::from(start) && end <= u64::from(start) + u64::from(size)
+        };
+        (addr >= 0x023F_9E4A && end <= 0x023F_F800)
+            || inside(MAC_SOURCE_ADDR, 6)
+            || inside(MAC_CACHE_ADDR, 6)
+            || inside(DEV_TABLE_ADDR, DEV_TABLE_LEN as u32)
+            || inside(LEVEL_PATCH_ADDR, 2)
+            || inside(TCB_HOOK_ADDR, 4)
+            || inside(0x023D_D9B8 + NETIW_STATE_OFFSET, 1)
+    }
+
+    #[test]
+    fn the_vendored_stubs_are_pinned_to_the_spike_bytes() {
+        assert_eq!(STUB3.len(), 260);
+        assert_eq!(
+            sha256_hex(&STUB3),
+            "778c59b8eb11a83a4468546541fd1b453faa4dd08a33511fc0df06cf511f9683"
+        );
+        assert_eq!(STUB4D.len(), 204);
+        assert_eq!(
+            sha256_hex(&STUB4D),
+            "db07708fa8eb972d1d0632e3466cea946541074775896f64a1a4795cd19821de"
+        );
+        // The STS source files sit beside the module for reference.
+        assert!(include_str!("stub3.s").contains(".equ OUT_RING,    0x023FA840"));
+        assert!(include_str!("stub4d.s").contains(".equ TRIGGER, 0x023FD800"));
+    }
+
+    #[test]
+    fn the_mac_is_derived_from_the_player_identity_and_restored_exactly() {
+        let ana = derive_mac("ana");
+        assert_eq!(ana, derive_mac("ana"), "deterministic");
+        assert_ne!(ana, derive_mac("beto"), "distinct players get distinct MACs");
+        assert_ne!(ana, derive_mac("Ana"));
+        assert_eq!(ana.len(), 6);
+        assert!(ana.iter().any(|b| *b != 0), "a real MAC, not zeroes");
+
+        let mut ram = vec![0u8; RAM_LEN];
+        let original = [0x00, 0x09, 0xbf, 0x11, 0x22, 0x33];
+        put_bytes(&mut ram, MAC_SOURCE_ADDR, &original);
+        put_bytes(&mut ram, MAC_CACHE_ADDR, &original);
+        assert_eq!(
+            capture_mac(&ram),
+            Some(MacOriginal {
+                source: original,
+                cache: original
+            })
+        );
+        let patch = mac_patch_writes("beto");
+        assert_eq!(patch.len(), 2);
+        apply(&mut ram, &patch);
+        assert_eq!(&ram[off(MAC_SOURCE_ADDR)..off(MAC_SOURCE_ADDR) + 6], derive_mac("beto"));
+        assert_eq!(&ram[off(MAC_CACHE_ADDR)..off(MAC_CACHE_ADDR) + 6], derive_mac("beto"));
+        let restore = restore_mac_writes(MacOriginal {
+            source: original,
+            cache: original,
+        });
+        apply(&mut ram, &restore);
+        assert_eq!(&ram[off(MAC_SOURCE_ADDR)..off(MAC_SOURCE_ADDR) + 6], original);
+        assert_eq!(&ram[off(MAC_CACHE_ADDR)..off(MAC_CACHE_ADDR) + 6], original);
+        assert_eq!(capture_mac(&[0u8; 16]), None);
+    }
+
+    #[test]
+    fn the_pre_event_writes_fill_the_mailbox_rings_net_ids_mac_and_event_hook_only() {
+        for (role, local, peer) in [
+            (BattleRole::Inviter, 0u32, 1u32),
+            (BattleRole::Accepter, 1, 0),
+        ] {
+            let writes = pre_event_writes("beto", role);
+            let mut ram = vec![0u8; RAM_LEN];
+            apply(&mut ram, &writes);
+            for write in &writes {
+                assert!(
+                    allowed(write.addr, write.bytes.len()),
+                    "write outside the allowed addresses: 0x{:08X}+{}",
+                    write.addr,
+                    write.bytes.len()
+                );
+            }
+            assert_eq!(&ram[off(STUB3_ADDR)..off(STUB3_ADDR) + STUB3_LEN], STUB3);
+            assert_eq!(get32(&ram, LOCAL_NETID_ADDR), local);
+            assert_eq!(get32(&ram, PEER_NETID_ADDR), peer);
+            assert_eq!(get32(&ram, RECV_CB_ADDR), RECV_CALLBACK);
+            assert_eq!(get32(&ram, OUT_SEQ_ADDR), 0);
+            assert_eq!(get32(&ram, IN_SEQ_ADDR), 0);
+            assert_eq!(get32(&ram, IN_READ_ADDR), 0);
+            assert!(ram[off(OUT_RING_ADDR)..off(OUT_RING_ADDR) + RING_BYTES].iter().all(|b| *b == 0));
+            assert!(ram[off(IN_RING_ADDR)..off(IN_RING_ADDR) + RING_BYTES].iter().all(|b| *b == 0));
+            assert_eq!(
+                &ram[off(MAC_SOURCE_ADDR)..off(MAC_SOURCE_ADDR) + 6],
+                derive_mac("beto")
+            );
+            assert_eq!(
+                &ram[off(MAC_CACHE_ADDR)..off(MAC_CACHE_ADDR) + 6],
+                derive_mac("beto")
+            );
+            assert_eq!(&ram[off(EV_STUB_ADDR)..off(EV_STUB_ADDR) + EV_STUB_LEN], STUB4D);
+            assert_eq!(get32(&ram, EV_TRIGGER_ADDR), 0, "the trigger starts off");
+            assert!(ram[off(EV_MAILBOX_ADDR)..off(EV_MAILBOX_ADDR) + 16].iter().all(|b| *b == 0));
+            assert_eq!(get32(&ram, TCB_HOOK_ADDR), EV_STUB_ADDR);
+        }
+    }
+
+    fn ready_ram() -> Vec<u8> {
+        let mut ram = vec![0u8; RAM_LEN];
+        let manager = 0x0223_4AB0u32;
+        put32(&mut ram, OVL_MANAGER_GLOBAL, manager);
+        for (i, (id, refs)) in [
+            (OVERLAY_IRC_BATTLE, 1u32),
+            (27, 1),
+            (OVERLAY_IRC_MATCH, 1),
+            (OVERLAY_NET_IRC_DEVICE, 1),
+            (33, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut ram, manager + OVL_ENTRIES_OFFSET + (i * 8) as u32, id);
+            put32(&mut ram, manager + OVL_ENTRIES_OFFSET + (i * 8) as u32 + 4, refs);
+        }
+        let pnet = 0x0227_2034u32;
+        put32(&mut ram, PNET_GLOBAL, pnet);
+        put32(&mut ram, pnet + PNET_DEV_TABLE_OFFSET, DEV_TABLE_ADDR);
+        let state = 0x0227_23B4u32;
+        put32(&mut ram, PNET_STATE_GLOBAL, state);
+        put32(&mut ram, state + PNET_STATE_FUNC_OFFSET, NETSTATE_IRC_CONNECT);
+        let netiw = 0x023D_D9B8u32;
+        put32(&mut ram, NETIW_GLOBAL, netiw);
+        ram[off(netiw + NETIW_STATE_OFFSET)] = 0;
+        put32(&mut ram, SNET_SYSTEM_GLOBAL, 0x0227_2670);
+        // Overlay 12 is already patched? leave original so the plan patches it.
+        put_bytes(&mut ram, LEVEL_PATCH_ADDR, &[0x00, 0x20]);
+        ram
+    }
+
+    #[test]
+    fn the_install_detector_requires_every_l23_condition() {
+        let ram = ready_ram();
+        assert!(overlay_active(&ram, OVERLAY_NET_IRC_DEVICE));
+        assert!(overlay_active(&ram, OVERLAY_IRC_MATCH));
+        assert!(overlay_active(&ram, OVERLAY_IRC_BATTLE));
+        assert!(!overlay_active(&ram, 30));
+        assert!(install_ready(&ram));
+        assert!(link_active(&ram));
+
+        // Any condition missing makes the detector false.
+        type Case = (&'static str, Box<dyn Fn(&mut Vec<u8>)>);
+        let cases: Vec<Case> = vec![
+            ("overlay 31 gone", Box::new(|r| put32(r, 0x0223_4AC0 + 24, 0))),
+            ("overlay 174 gone", Box::new(|r| put32(r, 0x0223_4AC0 + 16, 0))),
+            ("pNet null", Box::new(|r| put32(r, PNET_GLOBAL, 0))),
+            ("pDevTable wrong", Box::new(|r| put32(r, 0x0227_2034 + PNET_DEV_TABLE_OFFSET, 0x0217_56A0))),
+            ("pNetState func wrong", Box::new(|r| put32(r, 0x0227_23B4 + PNET_STATE_FUNC_OFFSET, 0x0204_1855))),
+            ("NetIwSystem null", Box::new(|r| put32(r, NETIW_GLOBAL, 0))),
+            ("NetIwSystem state not 0", Box::new(|r| r[off(0x023D_D9B8 + NETIW_STATE_OFFSET)] = 1)),
+            ("sNetSystem null", Box::new(|r| put32(r, SNET_SYSTEM_GLOBAL, 0))),
+        ];
+        for (name, break_one) in cases {
+            let mut broken = ram.clone();
+            break_one(&mut broken);
+            assert!(!install_ready(&broken), "{name}");
+        }
+
+        // After the game exits the IR event the link is gone.
+        let mut exited = ram.clone();
+        put32(&mut exited, PNET_GLOBAL, 0);
+        put32(&mut exited, NETIW_GLOBAL, 0);
+        put32(&mut exited, SNET_SYSTEM_GLOBAL, 0);
+        assert!(!link_active(&exited));
+    }
+
+    #[test]
+    fn the_table_patch_maps_the_stubs_and_only_writes_when_the_conditions_hold() {
+        let table = dev_table();
+        let at = |offset: usize| u32::from_le_bytes(table[offset..offset + 4].try_into().unwrap());
+        assert_eq!(at(0x64), STUB_SEND, "send");
+        assert_eq!(at(0x68), STUB_SETRECV, "setRecvCallback");
+        assert_eq!(at(0x7C), STUB_THREE, "getConnectBits = 3");
+        assert_eq!(at(0x80), STUB_NETID, "getNetId");
+        assert_eq!(at(0x74), STUB_TRUE, "isEnded TRUE (spike 4/6)");
+        assert_eq!(at(0x88), STUB_FALSE, "isError starts false");
+        assert_eq!(at(0x8C), STUB_VOID, "setDisconnectError void");
+        assert_eq!(at(0x9C), STUB_POLL, "poll");
+        assert_eq!(at(0x0C), STUB_FALSE, "update false");
+        assert_eq!(at(0x10), STUB_TRUE, "disconnect? true");
+        assert_eq!(at(0x00), 0, "prepare stays NULL");
+        assert_eq!(at(0x14), STUB_TRUE, "end true");
+        assert_eq!(at(0xB4), STUB_VOID, "startLink void");
+
+        let mut ram = ready_ram();
+        let writes = install_writes(&ram).expect("conditions hold");
+        for write in &writes {
+            assert!(
+                allowed(write.addr, write.bytes.len()),
+                "write outside allowed: 0x{:08X}+{}",
+                write.addr,
+                write.bytes.len()
+            );
+        }
+        assert!(writes.iter().any(|w| w.addr == DEV_TABLE_ADDR && w.bytes == table));
+        assert!(writes.iter().any(|w| {
+            w.addr == 0x023D_D9B8 + NETIW_STATE_OFFSET
+                && w.bytes.as_slice() == [NETIW_STATE_WAIT_NEGOTIATED]
+        }));
+        assert!(writes.iter().any(|w| {
+            w.addr == LEVEL_PATCH_ADDR && w.bytes == LEVEL_PATCH_BYTES.to_vec()
+        }));
+        apply(&mut ram, &writes);
+        assert_eq!(&ram[off(DEV_TABLE_ADDR)..off(DEV_TABLE_ADDR) + DEV_TABLE_LEN], table);
+        assert_eq!(ram[off(0x023D_D9B8 + NETIW_STATE_OFFSET)], 0x0D);
+        assert_eq!(&ram[off(LEVEL_PATCH_ADDR)..off(LEVEL_PATCH_ADDR) + 2], [0x70, 0x47]);
+
+        // Overlay 12 not loaded: no level write, still table + NetIwSystem.
+        let mut no12 = ready_ram();
+        put32(&mut no12, 0x0223_4AC0, 99);
+        let writes = install_writes(&no12).expect("conditions hold");
+        assert!(!writes.iter().any(|w| w.addr == LEVEL_PATCH_ADDR));
+        // Already patched overlay 12: no extra write.
+        assert_eq!(level_patch_write(&ram), None);
+        // Conditions missing: nothing is written at all.
+        let mut broken = ready_ram();
+        put32(&mut broken, PNET_GLOBAL, 0);
+        assert_eq!(install_writes(&broken), None);
+        let write = raise_error_write();
+        assert_eq!(write.addr, DEV_TABLE_ADDR + DEV_TABLE_IS_ERROR_OFFSET);
+        assert_eq!(write.bytes, STUB_TRUE.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn the_rings_move_packets_by_seq_slot_and_keep_in_order() {
+        let mut ram = vec![0u8; RAM_LEN];
+        let packet = |tag: u8| {
+            let mut p = [0u8; PACKET_SIZE];
+            p[0] = tag;
+            p[PACKET_SIZE - 1] = tag.wrapping_add(1);
+            p
+        };
+        put32(&mut ram, OUT_SEQ_ADDR, 2);
+        put_bytes(&mut ram, OUT_RING_ADDR, &packet(7));
+        put_bytes(&mut ram, OUT_RING_ADDR + RING_SLOT_SIZE, &packet(8));
+        let mut last = 0;
+        let drained = drain_out(&ram, &mut last);
+        assert_eq!(last, 2);
+        assert_eq!(drained, vec![(0, packet(7)), (1, packet(8))]);
+        assert!(drain_out(&ram, &mut last).is_empty(), "nothing new");
+
+        // Ring wrap: seq 16 lands in slot 0.
+        put32(&mut ram, OUT_SEQ_ADDR, 18);
+        put_bytes(&mut ram, OUT_RING_ADDR, &packet(9));
+        put_bytes(&mut ram, OUT_RING_ADDR + RING_SLOT_SIZE, &packet(10));
+        last = 16;
+        assert_eq!(
+            drain_out(&ram, &mut last),
+            vec![(16, packet(9)), (17, packet(10))]
+        );
+
+        // In-ring ordering: out-of-order arrives first, then the gap fills in sequence order.
+        let mut ring = InRing::new();
+        assert!(ring.push(2, packet(3)).is_empty());
+        assert_eq!(ring.push(0, packet(1)), vec![(0, packet(1))]);
+        assert_eq!(
+            ring.push(1, packet(2)),
+            vec![(1, packet(2)), (2, packet(3))]
+        );
+        assert!(ring.push(0, packet(1)).is_empty(), "duplicate ignored");
+        assert_eq!(ring.next_seq(), 3);
+        let writes = in_ring_writes(&[(0, packet(1)), (1, packet(2))]);
+        let mut ram2 = vec![0u8; RAM_LEN];
+        apply(&mut ram2, &writes);
+        assert_eq!(
+            &ram2[off(IN_RING_ADDR)..off(IN_RING_ADDR) + PACKET_SIZE],
+            packet(1)
+        );
+        assert_eq!(
+            &ram2[off(IN_RING_ADDR + RING_SLOT_SIZE)..off(IN_RING_ADDR + RING_SLOT_SIZE) + PACKET_SIZE],
+            packet(2)
+        );
+        assert_eq!(get32(&ram2, IN_SEQ_ADDR), 2);
+        for write in &writes {
+            assert!(
+                write.addr >= IN_RING_ADDR && write.addr < IN_RING_ADDR + RING_BYTES as u32
+                    || write.addr == IN_SEQ_ADDR
+            );
+        }
+    }
+}

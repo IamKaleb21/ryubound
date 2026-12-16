@@ -14,6 +14,7 @@
 
 import { effectiveness, formatMultiplier } from './types.js';
 import { applyTrades } from './trades.js';
+import { applyBattle } from './battle.js';
 
 export const DASH = '\u2014';
 
@@ -35,6 +36,7 @@ export function initial(youName = 'you') {
     pad: null,
     error: null,
     trades: [],
+    battle: null,
     world: null,
   };
 }
@@ -97,6 +99,11 @@ export function apply(state, message) {
       // The trades reducer owns the rules; an ignored or unchanged message keeps the state object.
       const trades = applyTrades(state.trades, message);
       return trades === state.trades ? state : { ...state, trades };
+    }
+    case 'battle':
+    case 'battles': {
+      const battle = applyBattle(state.battle ?? null, message);
+      return battle === (state.battle ?? null) ? state : { ...state, battle };
     }
     default:
       return state;
