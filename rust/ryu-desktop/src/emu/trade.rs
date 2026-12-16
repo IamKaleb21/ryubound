@@ -53,6 +53,8 @@ struct GameInject {
     seen_pids: Vec<u32>,
     /// PIDs in the party when the game's trade started (VAR_GO=1).
     party_before: Vec<u32>,
+    /// Holds writes back until each copy is finished.
+    stable: ingame::StableCopies,
 }
 
 /// The in-game trade whose script ended and whose party slot is being verified / fallback-written.
@@ -350,6 +352,7 @@ impl TradeRuntime {
             received,
             seen_pids: Vec::new(),
             party_before,
+            stable: ingame::StableCopies::default(),
         });
     }
 
@@ -367,7 +370,11 @@ impl TradeRuntime {
         };
         let writes = {
             let view = ram_view(emu);
-            ingame::plan_received_writes(view.data, offer, &received)
+            let planned = ingame::plan_received_writes(view.data, offer, &received);
+            match self.inject.as_mut() {
+                Some(inject) => inject.stable.filter(view.data, planned),
+                None => Vec::new(),
+            }
         };
         for write in writes {
             let pid = ram_view(emu)

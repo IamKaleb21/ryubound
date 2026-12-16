@@ -936,6 +936,40 @@ pub fn party_slot(ram: &[u8], layout: PartyLayout, slot: u8) -> Option<[u8; 220]
     dump.slots.get(index).copied()
 }
 
+/// Holds back received-copy writes until the copy is finished: the game builds its 220-byte
+/// copy over several frames and the checksum covers only bytes 0x08..0x87, so a copy that
+/// already matches may still get its tail written. Overwriting it then leaves a hybrid record
+/// (link-spike.md, spike 5). A match is written only when it held the same 220 bytes on the
+/// previous frame too.
+#[derive(Debug, Clone, Default)]
+pub struct StableCopies {
+    last: Vec<(u32, [u8; 220])>,
+}
+
+impl StableCopies {
+    /// Keep the planned writes whose target held the same bytes on the previous call.
+    pub fn filter(&mut self, ram: &[u8], writes: Vec<RamWrite>) -> Vec<RamWrite> {
+        let mut seen = Vec::with_capacity(writes.len());
+        let mut out = Vec::new();
+        for write in writes {
+            let Some(at) = write.addr.checked_sub(DS_RAM_START).map(|at| at as usize) else {
+                continue;
+            };
+            let Some(current) = ram.get(at..at + 220).and_then(|b| <[u8; 220]>::try_from(b).ok())
+            else {
+                continue;
+            };
+            let addr = write.addr;
+            if self.last.iter().any(|(was, bytes)| *was == addr && *bytes == current) {
+                out.push(write);
+            }
+            seen.push((addr, current));
+        }
+        self.last = seen;
+        out
+    }
+}
+
 /// What to do with a committed in-game trade once the trade script has ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AfterScript {
@@ -1876,6 +1910,30 @@ mod tests {
         assert!(effects.is_empty());
         assert!(!bridge.busy());
         let _ = BOUNDLESS;
+    }
+
+    #[test]
+    fn a_received_copy_is_overwritten_only_once_the_game_has_finished_building_it() {
+        // The game builds its 220-byte copy over several frames and the checksum covers only
+        // bytes 0x08..0x87: a copy that already matches may still get its tail written. Writing
+        // then leaves a hybrid record (link-spike.md, spike 5), so a match is overwritten only
+        // when it held the same 220 bytes on the previous frame too.
+        let addr = 0x0229_0180;
+        let building = vec![RamWrite { addr, bytes: vec![0xAA; 220] }];
+        let ram_at = |tail: u8| {
+            let mut ram = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+            let mut copy = slot_bytes(0x1111, 25);
+            copy[0x88..].fill(tail);
+            put_bytes(&mut ram, addr, &copy);
+            ram
+        };
+        let mut stable = StableCopies::default();
+        assert!(stable.filter(&ram_at(0), building.clone()).is_empty(), "first sight: wait");
+        assert!(stable.filter(&ram_at(1), building.clone()).is_empty(), "tail changed: wait");
+        assert_eq!(stable.filter(&ram_at(1), building.clone()), building, "unchanged: write");
+        // A match that disappears and comes back is new again.
+        assert!(stable.filter(&ram_at(1), Vec::new()).is_empty());
+        assert!(stable.filter(&ram_at(1), building.clone()).is_empty());
     }
 
     #[test]
