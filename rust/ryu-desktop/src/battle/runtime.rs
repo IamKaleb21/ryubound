@@ -272,6 +272,12 @@ impl BattleRuntime {
 
     /// One tick of the emulator loop (after the frame stepped): relay enemy packets, page
     /// commands, the session observation, all effects, the overlay-12 level patch and the rings.
+    /// Whether the ghost trigger must stay off (see [`super::session::BattleSession::blocks_trigger`]).
+    #[must_use]
+    pub fn blocks_trigger(&self) -> bool {
+        self.session.blocks_trigger()
+    }
+
     pub fn pump(
         &mut self,
         emu: &mut Emulator,

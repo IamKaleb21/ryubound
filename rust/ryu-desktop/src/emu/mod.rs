@@ -312,12 +312,10 @@ fn run(
             let a_now = mask & (1u16 << crate::input::libretro_id::A) != 0;
             let a_pressed = a_now && !a_prev;
             a_prev = a_now;
-            let trigger = world.pre_frame(
-                &mut emu,
-                next_frame,
-                a_pressed,
-                controls.shared_world(),
-            );
+            // No ghost talk while a battle event is being prepared or the link runs.
+            let talk_enabled = controls.shared_world()
+                && !battle.as_ref().is_some_and(|battle| battle.blocks_trigger());
+            let trigger = world.pre_frame(&mut emu, next_frame, a_pressed, talk_enabled);
             if let Some(event) = trigger {
                 if let Some(trade) = trade.as_mut() {
                     trade.on_trigger(event.clone(), next_frame);

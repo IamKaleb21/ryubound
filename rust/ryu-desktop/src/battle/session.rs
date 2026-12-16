@@ -317,6 +317,14 @@ impl BattleSession {
         !matches!(self.state, State::Idle)
     }
 
+    /// Talking to ghosts is off while the battle event is being prepared and during the link:
+    /// the field is free between the menu script's end and the IR event, and A on the ghost would
+    /// open the menu again. An incoming invite stays answerable by talking.
+    #[must_use]
+    pub fn blocks_trigger(&self) -> bool {
+        matches!(self.state, State::Preparing(_) | State::Link(_))
+    }
+
     /// The running link's id, friend and role; `None` until the table is installed.
     #[must_use]
     pub fn linking(&self) -> Option<(&str, &str, BattleRole)> {
@@ -1040,6 +1048,29 @@ mod tests {
     }
 
     /// Drive an inviter from the ghost's Combatir to the installed link.
+    #[test]
+    fn talking_to_a_ghost_is_off_from_the_go_until_the_link_ends() {
+        // Between the menu script's end and the IR event the player is free in the field: A on
+        // the ghost would open the menu again and stop the battle from starting.
+        let mut session = BattleSession::new();
+        assert!(!session.blocks_trigger(), "idle");
+        session.on_poked("ana");
+        session.tick(1, &menu(), "b1");
+        assert!(!session.blocks_trigger(), "inviting: our own script is waiting");
+        session.receive(2, "ana", BattleMessage::Accept { id: "b1".into() });
+        session.tick(3, &menu(), "b1");
+        session.receive(4, "ana", BattleMessage::Ready { id: "b1".into() });
+        session.tick(5, &menu(), "b1");
+        assert!(session.blocks_trigger(), "preparing the event");
+        let mut linked = BattleSession::new();
+        inviter_to_link(&mut linked);
+        assert!(linked.blocks_trigger(), "in the link");
+        // An incoming invite stays answerable by talking to the friend's ghost.
+        let mut incoming = BattleSession::new();
+        incoming.receive(1, "ana", BattleMessage::Invite { id: "b9".into() });
+        assert!(!incoming.blocks_trigger());
+    }
+
     fn inviter_to_link(session: &mut BattleSession) {
         session.on_poked("ana");
         assert!(!session.tick(1, &menu(), "b1").is_empty());
