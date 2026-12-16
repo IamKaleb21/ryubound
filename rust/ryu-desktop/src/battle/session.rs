@@ -13,8 +13,13 @@ use crate::trade::hex_decode;
 
 /// Frames an invite may wait for an answer or a decision (~30 s at 60 fps).
 pub const INVITE_TIMEOUT_FRAMES: u64 = 1800;
-/// Frames the link may go without a peer packet before the friend is considered lost (~30 s).
-pub const PACKET_TIMEOUT_FRAMES: u64 = 1800;
+/// Frames the link may go without a peer packet before the friend is considered lost (~3 min).
+/// A last resort only: a player may think on the move menu for long and it is not proven that the
+/// game sends packets meanwhile; a friend who is really gone is caught by room presence first.
+pub const PACKET_TIMEOUT_FRAMES: u64 = 10_800;
+/// Consecutive frames without the game's net state before the link counts as ended (the state
+/// changes while the game switches screens; NetIwSystem is freed right after negotiation).
+pub const LINK_GONE_FRAMES: u64 = 30;
 /// Size of one NetSystem packet in the mailbox rings (spike 3).
 pub const PACKET_SIZE: usize = 100;
 
@@ -249,6 +254,8 @@ struct Linking {
     friend: String,
     role: BattleRole,
     last_rx: u64,
+    /// First frame of the current run of frames without the link, if any.
+    gone_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,13 +586,20 @@ impl BattleSession {
                         friend: p.friend,
                         role: p.role,
                         last_rx: frame,
+                        gone_since: None,
                     });
                 } else {
                     self.state = State::Preparing(p);
                 }
             }
-            State::Link(link) => {
-                if !obs.link_active {
+            State::Link(mut link) => {
+                let gone_for = if obs.link_active {
+                    link.gone_since = None;
+                    0
+                } else {
+                    frame.saturating_sub(*link.gone_since.get_or_insert(frame))
+                };
+                if gone_for >= LINK_GONE_FRAMES {
                     effects.push(BattleEffect::Relay {
                         to: link.friend.clone(),
                         message: BattleMessage::End { id: link.id.clone() },
@@ -1346,12 +1360,16 @@ mod tests {
         let ignored = session.receive(10, "ana", BattleMessage::End { id: "b1".into() });
         assert!(ignored.is_empty());
         assert!(session.linking().is_some());
-        // Our game left the link (pNet etc. gone): send end, restore MAC, page ended.
-        let ended = session.tick(
-            11,
-            &BattleObservation { link_active: false, ..obs() },
-            "b1",
-        );
+        // One frame without the link is not an end (the net state may flicker while it changes).
+        let gone = BattleObservation { link_active: false, ..obs() };
+        assert!(session.tick(11, &gone, "b1").is_empty());
+        assert!(session.linking().is_some());
+        // Our game left the link (pNet etc. gone) for LINK_GONE_FRAMES: send end, restore MAC,
+        // page ended.
+        for frame in 12..11 + LINK_GONE_FRAMES {
+            assert!(session.tick(frame, &gone, "b1").is_empty(), "frame {frame}");
+        }
+        let ended = session.tick(11 + LINK_GONE_FRAMES, &gone, "b1");
         assert_eq!(
             ended,
             vec![

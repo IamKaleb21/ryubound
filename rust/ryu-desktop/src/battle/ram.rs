@@ -390,10 +390,12 @@ pub fn install_ready(ram: &[u8]) -> bool {
     read_u32(ram, SNET_SYSTEM_GLOBAL).is_some_and(|value| value != 0)
 }
 
-/// Whether the game is still inside the IR event (pNet, NetIwSystem and sNetSystem present).
+/// Whether the game is still inside the IR event (pNet and sNetSystem present).
 #[must_use]
 pub fn link_active(ram: &[u8]) -> bool {
-    [PNET_GLOBAL, NETIW_GLOBAL, SNET_SYSTEM_GLOBAL].iter().all(|addr| {
+    // Not NetIwSystem: NetIw_Update frees it as soon as negotiation is done (state 13, the 0x0D
+    // poke) while the link keeps running.
+    [PNET_GLOBAL, SNET_SYSTEM_GLOBAL].iter().all(|addr| {
         read_u32(ram, *addr).is_some_and(|value| value != 0)
     })
 }
@@ -722,6 +724,12 @@ mod tests {
             break_one(&mut broken);
             assert!(!install_ready(&broken), "{name}");
         }
+
+        // The game frees NetIwSystem as soon as negotiation is done (NetIw_Update state 13, the
+        // 0x0D poke): the link is still running.
+        let mut negotiated = ram.clone();
+        put32(&mut negotiated, NETIW_GLOBAL, 0);
+        assert!(link_active(&negotiated), "NetIwSystem is freed while the link runs");
 
         // After the game exits the IR event the link is gone.
         let mut exited = ram.clone();
