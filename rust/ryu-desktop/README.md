@@ -137,7 +137,7 @@ The Ryubound app passes `~/.local/share/ryubound/backups` as the backup dir.
 | backups of the save, taken before each session | `~/.local/share/ryubound/backups` (`$XDG_DATA_HOME`) |
 | the log | `~/.local/state/ryubound/ryubound.log` (`$XDG_STATE_HOME`) |
 | the trade journal | `~/.local/share/ryubound/trades.jsonl` (`$XDG_DATA_HOME`) |
-| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-5.nds` (`$XDG_CACHE_HOME`) |
+| the cached ghost-patched ROM | `~/.cache/ryubound/rom/<sha256 of the source ROM>-6.nds` (`$XDG_CACHE_HOME`) |
 | the core, installed | next to the binary in `~/.local/share/ryubound/` (the old `~/.local/share/ryu/` is still checked) |
 | the app itself, installed | `rust/packaging/linux/install.sh` puts `ryubound` in `~/.local/share/ryubound/ryubound`, a symlink in `~/.local/bin`, the menu entry `ryubound.desktop` and its icon |
 
@@ -288,7 +288,7 @@ Every session patches a cached copy of the ROM so the game itself spawns six hid
 (three friend slots, male and female protagonist sprites) in every zone; the source ROM is never
 modified. The patched image is **for DS mode only**: it moves NTR content, so the DSi extended
 header digests/hashes no longer match (the DSi data regions themselves are preserved). It lives at
-`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-5.nds` (written atomically with a SHA-256
+`$XDG_CACHE_HOME/ryubound/rom/<sha256 of the source ROM>-6.nds` (written atomically with a SHA-256
 sidecar; reused only when the sidecar matches the file's full hash and the ARM9/ARM7 bytes still
 match the source). All reads of tables, names, places and trade validation still use the source
 ROM. If patching fails, the session starts with the source ROM and the shared world is disabled
@@ -386,7 +386,7 @@ executor are unchanged and remain the source of truth for the bytes.
   (`SCAN_FRAMES = 340`; the display latches at ~326 frames) for 220-byte windows that decrypt as
   Gen 5 PK5 with a valid checksum to the offer record's species and trainer-id low 16 bits (record
   24 from the **source** ROM's `/a/1/6/3` through `ryu_core::world::link`; patched ROM image
-  cache format version 5). The primary party range (`ptr + 0x197F8`) and shadow party range
+  cache format version 6). The primary party range (`ptr + 0x197F8`) and shadow party range
   (`ptr + 0x5FC1C`, six slots each) are excluded. Every match is overwritten with the friend's
   exact 220 committed bytes from the journal. The game's trade starts (`VAR_GO = 1`) only after
   the commit is durable on disk and acknowledged. The game keeps updating the party for a moment
@@ -424,7 +424,7 @@ the game's real IR battle runs byte-identically over Ryubound's relay.
   bridge reads `VAR_CHOICE`: only `CHOICE_TRADE` (1) runs the trade flow; `CHOICE_BATTLE` (2)
   hands the waiting script to the battle runtime; B (`0xFFFE`) ends the script as before. The
   menu/wait texts are the extra entries appended to `/a/0/0/3` file 208 (ids from the patch
-  report). The ROM cache format is version 5.
+  report). The ROM cache format is version 6.
 * **Invite and accept.** Choosing `Combatir` sends a relay battle `invite` to the friend and
   shows the game's waiting message. The friend accepts either with the Binder's invite card
   (`Accept` / `Decline`) or by talking to the inviter's ghost and choosing `Combatir` (talking +

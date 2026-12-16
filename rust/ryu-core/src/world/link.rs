@@ -105,12 +105,13 @@ const CALL_SELECT_NONE: u16 = 0;
 const WAIT_SLEEP_FRAMES: u16 = 15;
 /// The 0 marker `WorkCmpConst` compares [`VAR_PICKED`] against, and the running [`VAR_GO`].
 const WAIT_GO_RUNNING: u16 = 0;
-/// The list menu's position and frame (`ListMenuAnchorTopLeft(x, y, cursor, flags, resultVar)`).
-const MENU_X: u16 = 1;
-const MENU_Y: u16 = 1;
+/// The list menu's position and frame: `ListMenuAnchorTopLeft(x: u8, y: u8, cursor: u16,
+/// flags: u8, resultVar: u16)` — the byte layout that ran live (pvp-spike.md, spike 5).
+const MENU_X: u8 = 1;
+const MENU_Y: u8 = 1;
 const MENU_CURSOR: u16 = 0;
 /// List menu flags: nonzero enables B cancel, which writes `0xFFFE` to the result variable.
-const MENU_FLAGS_B_CANCEL: u16 = 1;
+const MENU_FLAGS_B_CANCEL: u8 = 1;
 /// `ListMenuAdd` description marker: no description.
 const MENU_NO_DESCRIPTION: u16 = 0xFFFF;
 /// `SystemMessageAsync` position for the bottom message box.
@@ -225,11 +226,13 @@ impl ScriptBuilder {
         self.u16_arg(party_slot_var);
     }
 
-    fn list_menu_anchor_top_left(&mut self, x: u16, y: u16, cursor: u16, flags: u16, result_var: u16) {
+    fn list_menu_anchor_top_left(&mut self, x: u8, y: u8, cursor: u16, flags: u8, result_var: u16) {
         self.op(CMD_LIST_MENU_ANCHOR_TOP_LEFT);
-        for value in [x, y, cursor, flags, result_var] {
-            self.u16_arg(value);
-        }
+        self.code.push(x);
+        self.code.push(y);
+        self.u16_arg(cursor);
+        self.code.push(flags);
+        self.u16_arg(result_var);
     }
 
     fn list_menu_add(&mut self, message: u16, description: u16, value: u16) {
@@ -549,15 +552,15 @@ mod tests {
 
     /// The link menu script, pinned byte for byte. `[28, 29, 30]` are the three appended text
     /// ids; jumps were computed by hand:
-    /// - file 45 delta +15 -> 64 (menu dispatch to the trade body)
-    /// - file 58 delta +69 -> 131 (menu dispatch to the battle wait)
-    /// - file 83 delta +42 -> 129 (trade cancel -> trade end)
-    /// - file 100 delta +19 -> 123 (trade start)
-    /// - file 113 delta +12 -> 129 (trade cancel -> trade end)
-    /// - file 119 delta -36 -> 87 (trade wait loop)
-    /// - file 150 delta -17 -> 137 (battle wait loop)
+    /// - file 42 delta +15 -> 61 (menu dispatch to the trade body)
+    /// - file 55 delta +69 -> 128 (menu dispatch to the battle wait)
+    /// - file 80 delta +42 -> 126 (trade cancel -> trade end)
+    /// - file 97 delta +19 -> 120 (trade start)
+    /// - file 110 delta +12 -> 126 (trade cancel -> trade end)
+    /// - file 116 delta -36 -> 84 (trade wait loop)
+    /// - file 147 delta -17 -> 134 (battle wait loop)
     const EXPECTED_LINK_SCRIPT: &str = "0200000013fd\
-        ae00 0100 0100 0000 0100 2280\
+        ae00 01 01 0000 01 2280\
         af00 1c00 ffff 0100\
         af00 1d00 ffff 0200\
         b000\
@@ -584,23 +587,39 @@ mod tests {
         3600\
         0200";
 
+    /// The 75-byte menu script that ran live in odd/spikes/pvp-spike.md "Spike 5" (choice var
+    /// 0x8010 there; Intercambiar just halted).
+    const SPIKE5_MENU_SCRIPT: &str = "0200000013fdae00010100000110 80af001c00ffff0100af001d00ffff0200b0001900108002001f000102000000020035001e00020003000f001900218000001f0001efffffff36000200";
+
+    #[test]
+    fn the_link_menu_uses_the_argument_layout_that_ran_live() {
+        let spike = hex(SPIKE5_MENU_SCRIPT);
+        let script = link_script_file([28, 29, 30]);
+        // Header + menu (anchor, two entries, show): the spike's bytes with the choice var 0x8022.
+        let mut menu = spike[..33].to_vec();
+        menu[13..15].copy_from_slice(&VAR_CHOICE.to_le_bytes());
+        assert_eq!(&script[..33], menu.as_slice(), "menu header bytes");
+        // The Combatir branch (wait text, loop on VAR_GO, close, halt) is the spike's tail.
+        assert_eq!(&script[script.len() - 27..], &spike[48..], "battle branch bytes");
+    }
+
     #[test]
     fn the_link_script_file_is_exactly_the_expected_menu_bytes() {
         let script = link_script_file([28, 29, 30]);
         assert_eq!(script, hex(EXPECTED_LINK_SCRIPT));
-        assert_eq!(script.len(), 158);
+        assert_eq!(script.len(), 155);
         // Header: one relative offset entry and the 0xFD13 end marker, code at 6.
         assert_eq!(&script[0..4], &2u32.to_le_bytes());
         assert_eq!(&script[4..6], &0xFD13u16.to_le_bytes());
         // The jumps pinned above, checked against the file offsets.
         let deltas = [
-            (45usize, 15i32, 64usize),
-            (58, 69, 131),
-            (83, 42, 129),
-            (100, 19, 123),
-            (113, 12, 129),
-            (119, -36, 87),
-            (150, -17, 137),
+            (42usize, 15i32, 61usize),
+            (55, 69, 128),
+            (80, 42, 126),
+            (97, 19, 120),
+            (110, 12, 126),
+            (116, -36, 84),
+            (147, -17, 134),
         ];
         for (operand, delta, target) in deltas {
             let stored = i32::from_le_bytes(script[operand..operand + 4].try_into().unwrap());
@@ -618,7 +637,7 @@ mod tests {
             starts.push(at);
             let op = u16::from_le_bytes(script[at..at + 2].try_into().unwrap());
             let len = match op {
-                0x00ae => 2 + 5 * 2,
+                0x00ae => 2 + 1 + 1 + 2 + 1 + 2,
                 0x00af => 2 + 3 * 2,
                 0x00b0 | 0x0036 | 0x0002 => 2,
                 0x0019 => 2 + 2 * 2,
@@ -647,13 +666,13 @@ mod tests {
         assert_eq!(
             jumps,
             vec![
-                (42, 64),
-                (55, 131),
-                (80, 129),
-                (97, 123),
-                (110, 129),
-                (117, 87),
-                (147, 137),
+                (39, 61),
+                (52, 128),
+                (77, 126),
+                (94, 120),
+                (107, 126),
+                (114, 84),
+                (144, 134),
             ]
         );
         for (start, target) in jumps {
@@ -668,7 +687,7 @@ mod tests {
     fn the_link_script_keeps_the_trade_body_bytes_identical() {
         let menu = link_script_file([28, 29, 30]);
         let trade = trade_script_file();
-        assert_eq!(&menu[64..131], &trade[6..], "the L13 trade body is unchanged");
+        assert_eq!(&menu[61..128], &trade[6..], "the L13 trade body is unchanged");
     }
 
     // ---------------------------------------------------------------- trade offer records
