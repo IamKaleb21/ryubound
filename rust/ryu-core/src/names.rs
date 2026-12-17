@@ -108,16 +108,13 @@ pub fn decode_gen5_text(buf: &[u8]) -> Vec<String> {
 }
 
 /// Encrypts one string for a Gen 5 message-bank entry `msg_id`, matching [`decode_gen5_text`]:
-/// UTF-16 code units with spaces as `0xFFFE` and a `0xFFFF` terminator, each word XORed with a
-/// key that starts at `((msg_id + 3) * 0x2983) & 0xFFFF` and rotates left by 3 before the next
-/// word. Returns the encrypted words in storage order.
+/// UTF-16 code units (a space is U+0020; `0xFFFE` is the game's line break and is never written)
+/// and a `0xFFFF` terminator, each word XORed with a key that starts at
+/// `((msg_id + 3) * 0x2983) & 0xFFFF` and rotates left by 3 before the next word. Returns the
+/// encrypted words in storage order.
 pub fn encode_gen5_text(msg_id: u16, text: &str) -> Result<Vec<u8>, String> {
     let mut words: Vec<u16> = Vec::with_capacity(text.len() + 1);
     for c in text.chars() {
-        if c == ' ' {
-            words.push(0xfffe);
-            continue;
-        }
         let code = u32::from(c);
         if code == 0xffff || code == 0xfffe || code == 0xf000 {
             return Err(format!("cannot encode U+{code:04X} in Gen 5 text"));
@@ -4181,7 +4178,7 @@ mod tests {
     #[test]
     fn encode_gen5_text_uses_the_message_key_and_space_code() {
         assert_eq!(encode_gen5_text(0, "").unwrap(), hex_bytes("7683"));
-        assert_eq!(encode_gen5_text(0, "A B").unwrap(), hex_bytes("c87cb51b1d2206ed"));
+        assert_eq!(encode_gen5_text(0, "A B").unwrap(), hex_bytes("c87c6be41d2206ed"));
         assert_eq!(
             encode_gen5_text(28, "Intercambiar").unwrap(),
             hex_bytes("9406863635b768ba1fd00d83151bcddb64dd5fe8d641c80d2f92")
@@ -4192,8 +4189,26 @@ mod tests {
         );
         assert_eq!(
             encode_gen5_text(30, "Esperando a tu amigo...").unwrap(),
-            hex_bytes("a65969cfa678d6c6ec3590ace3670f3c36e331e519d6384c419ed9f199725d6b8e5973cfb178dcc6b035dfaca36794c3")
+            hex_bytes("a65969cfa678d6c6ec3590ace3670f3c36e3ef1a19d6e6b3419ed9f1478d5d6b8e5973cfb178dcc6b035dfaca36794c3")
         );
+    }
+
+    #[test]
+    fn encode_gen5_text_writes_a_space_not_the_line_break_code() {
+        // 0xFFFE is a line break in Gen 5 message text: "Esperando a tu amigo..." showed as
+        // "Esperando" / "a" in the game's message box.
+        let msg_id = 30u16;
+        let bytes = encode_gen5_text(msg_id, "a b").unwrap();
+        let mut key = ((u32::from(msg_id) + 3).wrapping_mul(0x2983) & 0xffff) as u16;
+        let words: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| {
+                let word = u16::from_le_bytes([pair[0], pair[1]]) ^ key;
+                key = key.rotate_left(3);
+                word
+            })
+            .collect();
+        assert_eq!(words, vec![0x61, 0x20, 0x62, 0xffff]);
     }
 
     #[test]
