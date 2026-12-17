@@ -914,6 +914,9 @@ mod tests {
     }
 
     const SCRIPT_ARCHIVE_AT: usize = 0x10000;
+    /// Free padding the fixture leaves after the script archive before the text archive, so a
+    /// grown link script still fits its own slot.
+    const SCRIPT_TEXT_GAP: usize = 0x400;
 
     fn default_script_archive() -> Vec<u8> {
         let files = default_script_files();
@@ -944,7 +947,7 @@ mod tests {
         let tail_end = tail_at + tail.len();
         let script_end = script_at + script_archive.len();
         let after_script = script_end.max(tail_end).max(0x4000);
-        let text_at = (after_script + 0x1ff) & !0x1ff;
+        let text_at = ((after_script + 0x1ff) & !0x1ff) + SCRIPT_TEXT_GAP;
         let text_end = text_at + text_archive.len();
         assert!(archive_end <= tail_at, "fixture: archive overlaps the tail file");
         assert!(tail_end <= image_len, "fixture: tail file past the image");
@@ -1274,7 +1277,7 @@ mod tests {
     fn a_rom_with_no_free_gap_that_fits_is_refused() {
         let script_len = default_script_archive().len();
         let script_end = SCRIPT_ARCHIVE_AT + script_len;
-        let text_at = (script_end + 0x1ff) & !0x1ff;
+        let text_at = ((script_end + 0x1ff) & !0x1ff) + SCRIPT_TEXT_GAP;
         let image_len = text_at + default_text_archive().len();
         let mut rom = build_rom_with_script(
             &sample_files(),
@@ -1759,6 +1762,11 @@ mod tests {
         assert_eq!(new_text_files.len(), old_text_files.len());
         let decoded = names::decode_gen5_text(new_text_files[SCRIPT_TEXT_FILE_INDEX]);
         assert_eq!(decoded.len(), 31, "28 old entries plus 3 appended");
+        assert_eq!(
+            decoded[usize::from(crate::world::link::SAVE_MESSAGE_SAVING)],
+            "Guardando... No apagues la consola.",
+            "the actual ROM's autosave message survives the link-text append"
+        );
         assert_eq!(&decoded[..28], old_text_decoded.as_slice(), "old 28 entries unchanged");
         assert_eq!(&decoded[28..], LINK_TEXTS.as_slice(), "the three link texts");
         for (index, (old, new)) in old_text_files.iter().zip(new_text_files.iter()).enumerate() {

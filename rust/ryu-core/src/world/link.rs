@@ -52,6 +52,14 @@ pub const VAR_GO: u16 = 0x8021;
 /// Local variable the link menu writes the chosen entry's value to (`0xFFFE` on B cancel).
 pub const VAR_CHOICE: u16 = 0x8022;
 
+/// Local variable `SaveDataWrite` writes its result to (`1` = saved, `0` = failed). Scratch in
+/// our script context (the live spike ran the save sequence with this var; nothing else uses it).
+pub const VAR_SAVE_RESULT: u16 = 0x8029;
+
+/// Message id in bank 208 for `Guardando... No apagues la consola.` (the bank's save text; the
+/// link texts are appended with later ids, so this id stays valid).
+pub const SAVE_MESSAGE_SAVING: u16 = 4;
+
 /// [`VAR_CHOICE`] value: `Intercambiar` (run the trade body).
 pub const CHOICE_TRADE: u16 = 1;
 
@@ -96,6 +104,9 @@ const CMD_LIST_MENU_ADD: u16 = 0x00AF;
 const CMD_LIST_MENU_SHOW: u16 = 0x00B0;
 const CMD_SYSTEM_MESSAGE_ASYNC: u16 = 0x0035;
 const CMD_SYSTEM_MESSAGE_CLOSE: u16 = 0x0036;
+const CMD_MESSAGE_SET_LOADING_SPINNER: u16 = 0x0037;
+const CMD_SE_STOP: u16 = 0x00A7;
+const CMD_SAVE_DATA_WRITE: u16 = 0x0137;
 
 /// The comparison code `VMJumpIf` takes for equality.
 const CMP_EQ: u8 = 1;
@@ -116,6 +127,10 @@ const MENU_FLAGS_B_CANCEL: u8 = 1;
 const MENU_NO_DESCRIPTION: u16 = 0xFFFF;
 /// `SystemMessageAsync` position for the bottom message box.
 const MESSAGE_POSITION_BOTTOM: u16 = 2;
+/// `MessageSetLoadingSpinner` argument the game's own save script passes.
+const LOADING_SPINNER_ON: u16 = 0;
+/// Frames the game's own save script sleeps before writing (`VMSleep 1`).
+const SAVE_SLEEP_FRAMES: u16 = 1;
 /// The script file's offset table terminator.
 const SCRIPT_OFFSET_TABLE_END: u16 = 0xFD13;
 /// Bytes before the code: one 4-byte relative offset entry and the 2-byte table terminator.
@@ -129,8 +144,8 @@ enum Target {
     Loop,
     /// Trade start (`FieldTradeStart`).
     Trade,
-    /// Trade end / halt.
-    End,
+    /// Cancel end: halt without saving (the player backed out or cancelled the trade).
+    CancelEnd,
     /// Start of the L13 trade body inside the link menu script.
     TradeBody,
     /// Start of the battle wait branch.
@@ -144,7 +159,7 @@ struct ScriptBuilder {
     code: Vec<u8>,
     loop_at: Option<usize>,
     trade_at: Option<usize>,
-    end_at: Option<usize>,
+    cancel_end_at: Option<usize>,
     trade_body_at: Option<usize>,
     battle_at: Option<usize>,
     battle_loop_at: Option<usize>,
@@ -157,7 +172,7 @@ impl ScriptBuilder {
             code: Vec::new(),
             loop_at: None,
             trade_at: None,
-            end_at: None,
+            cancel_end_at: None,
             trade_body_at: None,
             battle_at: None,
             battle_loop_at: None,
@@ -208,7 +223,7 @@ impl ScriptBuilder {
         match target {
             Target::Loop => self.loop_at = Some(at),
             Target::Trade => self.trade_at = Some(at),
-            Target::End => self.end_at = Some(at),
+            Target::CancelEnd => self.cancel_end_at = Some(at),
             Target::TradeBody => self.trade_body_at = Some(at),
             Target::Battle => self.battle_at = Some(at),
             Target::BattleLoop => self.battle_loop_at = Some(at),
@@ -256,26 +271,55 @@ impl ScriptBuilder {
         self.op(CMD_SYSTEM_MESSAGE_CLOSE);
     }
 
+    fn message_set_loading_spinner(&mut self, value: u16) {
+        self.op(CMD_MESSAGE_SET_LOADING_SPINNER);
+        self.u16_arg(value);
+    }
+
+    fn save_data_write(&mut self, result_var: u16) {
+        self.op(CMD_SAVE_DATA_WRITE);
+        self.u16_arg(result_var);
+    }
+
+    fn se_stop(&mut self) {
+        self.op(CMD_SE_STOP);
+    }
+
     fn halt(&mut self) {
         self.op(CMD_HALT);
     }
 
+    /// The game's own save sequence from `System_Global_SaveGame`, verified live by the
+    /// autosave spike: saving message, short sleep, loading spinner, `SaveDataWrite`, sound
+    /// stop, message close. Runs after `FieldTradeStart` returns (party already updated).
+    fn emit_auto_save(&mut self) {
+        self.system_message_async(SAVE_MESSAGE_SAVING, MESSAGE_POSITION_BOTTOM);
+        self.sleep(SAVE_SLEEP_FRAMES);
+        self.message_set_loading_spinner(LOADING_SPINNER_ON);
+        self.save_data_write(VAR_SAVE_RESULT);
+        self.se_stop();
+        self.system_message_close();
+    }
+
     /// The L13 trade body: `CallPokemonSelect`, cancel check, wait on [`VAR_GO`], then
-    /// `FieldTradeStart` and halt.
+    /// `FieldTradeStart`, the game's own save sequence and halt. Cancelled paths jump straight
+    /// to the cancel halt without saving.
     fn emit_trade_body(&mut self) {
         self.call_pokemon_select(CALL_SELECT_NONE, VAR_PICKED, VAR_SLOT, CALL_SELECT_NONE);
         self.work_cmp_const(VAR_PICKED, WAIT_GO_RUNNING);
-        self.jump_if_eq(Target::End);
+        self.jump_if_eq(Target::CancelEnd);
         self.bind(Target::Loop);
         self.sleep(WAIT_SLEEP_FRAMES);
         self.work_cmp_const(VAR_GO, VAR_GO_TRADE);
         self.jump_if_eq(Target::Trade);
         self.work_cmp_const(VAR_GO, VAR_GO_CANCEL);
-        self.jump_if_eq(Target::End);
+        self.jump_if_eq(Target::CancelEnd);
         self.jump(Target::Loop);
         self.bind(Target::Trade);
         self.field_trade_start(TRADE_OFFER_INDEX, VAR_SLOT);
-        self.bind(Target::End);
+        self.emit_auto_save();
+        self.halt();
+        self.bind(Target::CancelEnd);
         self.halt();
     }
 
@@ -284,7 +328,7 @@ impl ScriptBuilder {
             let position = match target {
                 Target::Loop => self.loop_at,
                 Target::Trade => self.trade_at,
-                Target::End => self.end_at,
+                Target::CancelEnd => self.cancel_end_at,
                 Target::TradeBody => self.trade_body_at,
                 Target::Battle => self.battle_at,
                 Target::BattleLoop => self.battle_loop_at,
@@ -304,7 +348,8 @@ impl ScriptBuilder {
 /// The bytes of the L13 trade script (its own file, before the link menu; odd task L13).
 ///
 /// `CallPokemonSelect(0, VAR_PICKED, VAR_SLOT, 0)`; if `VAR_PICKED == 0` end; loop
-/// `{ Sleep 15; VAR_GO == 1 -> FieldTradeStart(24, VAR_SLOT) then end; VAR_GO == 2 -> end }`.
+/// `{ Sleep 15; VAR_GO == 1 -> FieldTradeStart(24, VAR_SLOT), the game's save sequence, end;
+/// VAR_GO == 2 -> end }`. The cancel end halts without saving.
 #[cfg(test)]
 pub(crate) fn trade_script_file() -> Vec<u8> {
     let mut script = ScriptBuilder::new();
@@ -316,9 +361,9 @@ pub(crate) fn trade_script_file() -> Vec<u8> {
 ///
 /// The list menu offers `Intercambiar` ([`CHOICE_TRADE`]) and `Combatir` ([`CHOICE_BATTLE`]) and
 /// writes the choice to [`VAR_CHOICE`] (B cancel yields `0xFFFE`, which falls through to halt).
-/// Choice 1 runs the unchanged L13 trade body; choice 2 shows the waiting text and waits, `Sleep
-/// 15` at a time, until [`VAR_GO`] is nonzero, then closes the message and halts. `text_ids` are
-/// the message ids of [`LINK_TEXTS`] in that order.
+/// Choice 1 runs the L13 trade body (which ends with the game's save sequence); choice 2 shows
+/// the waiting text and waits, `Sleep 15` at a time, until [`VAR_GO`] is nonzero, then closes the
+/// message and halts. `text_ids` are the message ids of [`LINK_TEXTS`] in that order.
 pub(crate) fn link_script_file(text_ids: [u16; 3]) -> Vec<u8> {
     let [trade_text, battle_text, wait_text] = text_ids;
     let mut script = ScriptBuilder::new();
@@ -476,18 +521,63 @@ mod tests {
         digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
     }
 
-    /// The script file bytes spike 2 ran and observed (`odd/spikes/link-spike.md`, "Spike 2").
-    const SPIKE_TRADE_SCRIPT: &str = "0200000013fd\
+    /// One decoded script instruction: file offset, opcode and raw argument bytes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Instruction {
+        at: usize,
+        op: u16,
+        args: Vec<u8>,
+    }
+
+    /// Walks the instruction stream from the first code byte after the header.
+    fn instructions(script: &[u8]) -> Vec<Instruction> {
+        let mut out = Vec::new();
+        let mut at = 6usize;
+        while at < script.len() {
+            let op = u16::from_le_bytes(script[at..at + 2].try_into().unwrap());
+            let len = match op {
+                0x00ae => 9, // ListMenuAnchorTopLeft
+                0x00af => 8, // ListMenuAdd
+                0x00b0 | 0x0036 | 0x0002 | 0x00a7 => 2, // show, message close, halt, SEStop
+                0x0019 | 0x0035 | 0x01b4 => 6, // cmp, SystemMessageAsync, FieldTradeStart
+                0x0037 | 0x0137 | 0x0003 => 4, // spinner, SaveDataWrite, sleep
+                0x001f => 7, // jump_if
+                0x001e => 6, // jump
+                0x0107 => 10, // CallPokemonSelect
+                other => panic!("unexpected opcode 0x{other:04X} at {at}"),
+            };
+            out.push(Instruction {
+                at,
+                op,
+                args: script[at + 2..at + len].to_vec(),
+            });
+            at += len;
+        }
+        assert_eq!(at, script.len(), "the walk ends exactly at the file end");
+        out
+    }
+
+    /// The trade script bytes: the spike 2 body (`odd/spikes/link-spike.md`) plus the autosave
+    /// sequence from `odd/spikes/autosave-spike.md` after `FieldTradeStart`, then the trade halt
+    /// and the cancel halt.
+    const EXPECTED_TRADE_SCRIPT: &str = "0200000013fd\
         0701 0000 1080 2080 0000\
         1900 1080 0000\
-        1f 00 01 2a000000\
+        1f 00 01 42000000\
         0300 0f00\
         1900 2180 0100\
         1f 00 01 13000000\
         1900 2180 0200\
-        1f 00 01 0c000000\
+        1f 00 01 24000000\
         1e00 dcffffff\
         b401 1800 2080\
+        3500 0400 0200\
+        0300 0100\
+        3700 0000\
+        3701 2980\
+        a700\
+        3600\
+        0200\
         0200";
 
     #[test]
@@ -501,12 +591,164 @@ mod tests {
         assert_eq!(VAR_CHOICE, 0x8022);
         assert_eq!(VAR_GO_TRADE, 1);
         assert_eq!(VAR_GO_CANCEL, 2);
+        assert_eq!(VAR_SAVE_RESULT, 0x8029);
+        assert_eq!(SAVE_MESSAGE_SAVING, 4);
         assert_eq!(CHOICE_TRADE, 1);
         assert_eq!(CHOICE_BATTLE, 2);
         assert_eq!(UNUSED_SCRIPT_10250.to_vec(), hex("0200000013fd2e0030002f0002000000"));
         assert_eq!(SCRIPT_TEXT_PATH, "a/0/0/3");
         assert_eq!(SCRIPT_TEXT_FILE_INDEX, 208);
         assert_eq!(LINK_TEXTS, ["Intercambiar", "Combatir", "Esperando a tu amigo..."]);
+    }
+
+    #[test]
+    fn the_trade_path_saves_after_the_trade_and_before_its_halt() {
+        // Opcodes from the B2W2 command table (`odd/spikes/autosave-spike.md`, section 1).
+        const OP_SYSTEM_MESSAGE_ASYNC: u16 = 0x0035;
+        const OP_SLEEP: u16 = 0x0003;
+        const OP_SPINNER: u16 = 0x0037;
+        const OP_SAVE_DATA_WRITE: u16 = 0x0137;
+        const OP_SE_STOP: u16 = 0x00a7;
+        const OP_SYSTEM_MESSAGE_CLOSE: u16 = 0x0036;
+        const OP_HALT: u16 = 0x0002;
+        const OP_FIELD_TRADE_START: u16 = 0x01b4;
+        let expected: Vec<(u16, Vec<u8>)> = vec![
+            (OP_SYSTEM_MESSAGE_ASYNC, vec![4, 0, 2, 0]), // "Guardando...", bottom box
+            (OP_SLEEP, vec![1, 0]),
+            (OP_SPINNER, vec![0, 0]),
+            (OP_SAVE_DATA_WRITE, vec![0x29, 0x80]), // result var 0x8029
+            (OP_SE_STOP, vec![]),
+            (OP_SYSTEM_MESSAGE_CLOSE, vec![]),
+            (OP_HALT, vec![]),
+        ];
+        for script in [link_script_file([28, 29, 30]), trade_script_file()] {
+            let code = instructions(&script);
+            let starts: Vec<usize> = code
+                .iter()
+                .enumerate()
+                .filter(|(_, instruction)| instruction.op == OP_FIELD_TRADE_START)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(starts.len(), 1, "exactly one trade start");
+            let trade = starts[0];
+            assert_eq!(
+                code[trade].args,
+                vec![0x18, 0x00, 0x20, 0x80],
+                "offer 24 and VAR_SLOT"
+            );
+            let after: Vec<(u16, Vec<u8>)> = code[trade + 1..trade + 1 + expected.len()]
+                .iter()
+                .map(|instruction| (instruction.op, instruction.args.clone()))
+                .collect();
+            assert_eq!(after, expected, "the save sequence follows FieldTradeStart");
+            assert_eq!(
+                code[trade + 1 + expected.len()].op,
+                OP_HALT,
+                "the trade path halts right after the save"
+            );
+            assert_eq!(
+                code.iter()
+                    .filter(|instruction| instruction.op == OP_SAVE_DATA_WRITE)
+                    .count(),
+                1,
+                "only the trade path saves"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_selection_halts_without_saving() {
+        const OP_WORK_CMP_CONST: u16 = 0x0019;
+        const OP_JUMP_IF: u16 = 0x001f;
+        const OP_SAVE_DATA_WRITE: u16 = 0x0137;
+        const OP_HALT: u16 = 0x0002;
+        let arg_pair = |a: u16, b: u16| vec![a as u8, (a >> 8) as u8, b as u8, (b >> 8) as u8];
+        let script = link_script_file([28, 29, 30]);
+        let code = instructions(&script);
+        let save_at = code
+            .iter()
+            .find(|instruction| instruction.op == OP_SAVE_DATA_WRITE)
+            .expect("the trade path saves")
+            .at;
+        let mut checked = 0;
+        for (index, instruction) in code.iter().enumerate() {
+            if instruction.op != OP_JUMP_IF {
+                continue;
+            }
+            let Some(previous) = index.checked_sub(1).and_then(|prev| code.get(prev)) else {
+                continue;
+            };
+            if previous.op != OP_WORK_CMP_CONST {
+                continue;
+            }
+            let is_cancel = previous.args == arg_pair(VAR_PICKED, 0)
+                || previous.args == arg_pair(VAR_GO, VAR_GO_CANCEL);
+            if !is_cancel {
+                continue;
+            }
+            let delta = i32::from_le_bytes(instruction.args[1..5].try_into().unwrap());
+            let target = (instruction.at + 7) as i32 + delta;
+            let landing = code
+                .iter()
+                .find(|candidate| candidate.at == target as usize)
+                .expect("the cancel jump lands on an instruction start");
+            assert_eq!(landing.op, OP_HALT, "a cancel lands on a halt");
+            assert!(
+                (target as usize) > save_at,
+                "the cancel halt skips the save at {save_at}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "both cancel checks were verified");
+    }
+
+    /// Encrypts `entries` into a one-language Gen 5 text bank (the `/a/0/0/3` message format).
+    fn one_language_text_bank(entries: &[&str]) -> Vec<u8> {
+        let table_end = 4 + entries.len() * 8;
+        let mut table = Vec::new();
+        let mut strings = Vec::new();
+        for (id, text) in entries.iter().enumerate() {
+            let encoded = crate::names::encode_gen5_text(id as u16, text).expect("encode");
+            let offset = table_end + strings.len();
+            table.extend_from_slice(&(offset as u32).to_le_bytes());
+            table.extend_from_slice(&((encoded.len() / 2) as u16).to_le_bytes());
+            table.extend_from_slice(&0u16.to_le_bytes());
+            strings.extend_from_slice(&encoded);
+        }
+        let block_size = table_end + strings.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&strings);
+        out
+    }
+
+    #[test]
+    fn the_save_text_ids_still_resolve_after_the_link_texts_are_appended() {
+        const SAVE_TEXT_SAVING: u16 = 4;
+        let mut entries: Vec<String> = (0..28).map(|id| format!("msg {id}")).collect();
+        entries[4] = "Guardando... No apagues la consola.".into();
+        entries[5] = "<player> ha guardado la partida.".into();
+        entries[7] = "Error al guardar.".into();
+        entries[10] = "Guardando muchos datos... No apagues la consola.".into();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let (bank, ids) =
+            crate::names::append_gen5_text_bank(&one_language_text_bank(&refs), &LINK_TEXTS)
+                .expect("append the link texts");
+        assert_eq!(ids, vec![28, 29, 30], "the link texts get ids after the bank");
+        let decoded = crate::names::decode_gen5_text(&bank);
+        assert_eq!(&decoded[..28], entries.as_slice(), "the old 28 entries are unchanged");
+        assert_eq!(&decoded[28..], LINK_TEXTS.as_slice(), "the appended link texts");
+        assert_eq!(decoded[usize::from(SAVE_TEXT_SAVING)], entries[4]);
+        assert!(
+            ids.iter().all(|&id| id > 10),
+            "the link texts do not shadow the save messages 4/5/7/10"
+        );
     }
 
     #[test]
@@ -521,10 +763,10 @@ mod tests {
     }
 
     #[test]
-    fn the_trade_script_file_is_exactly_the_bytes_the_spike_ran() {
+    fn the_trade_script_file_is_exactly_the_expected_trade_bytes() {
         let script = trade_script_file();
-        assert_eq!(script, hex(SPIKE_TRADE_SCRIPT));
-        assert_eq!(script.len(), 73);
+        assert_eq!(script, hex(EXPECTED_TRADE_SCRIPT));
+        assert_eq!(script.len(), 97);
         // One relative offset entry, the 0xFD13 end marker, then the code at 0 + 4 + 2.
         assert_eq!(&script[0..4], &2u32.to_le_bytes());
         assert_eq!(&script[4..6], &0xFD13u16.to_le_bytes());
@@ -542,7 +784,7 @@ mod tests {
         let code = 4 + entry;
         assert!(code >= 6 && code < script.len() as i32);
         // Every VM jump operand is relative to the end of its instruction and lands in the file.
-        for (at, relative) in [(25usize, 0x2a), (42, 0x13), (55, 0x0c), (61, -0x24)] {
+        for (at, relative) in [(25usize, 0x42), (42, 0x13), (55, 0x24), (61, -0x24)] {
             let delta = i32::from_le_bytes(script[at..at + 4].try_into().unwrap());
             assert_eq!(delta, relative, "jump at {at}");
             let target = (at + 4) as i32 + delta;
@@ -553,10 +795,10 @@ mod tests {
     /// The link menu script, pinned byte for byte. `[28, 29, 30]` are the three appended text
     /// ids; jumps were computed by hand:
     /// - file 42 delta +15 -> 61 (menu dispatch to the trade body)
-    /// - file 55 delta +69 -> 128 (menu dispatch to the battle wait)
-    /// - file 80 delta +42 -> 126 (trade cancel -> trade end)
+    /// - file 55 delta +93 -> 152 (menu dispatch to the battle wait)
+    /// - file 80 delta +66 -> 150 (trade cancel -> cancel halt, no save)
     /// - file 97 delta +19 -> 120 (trade start)
-    /// - file 110 delta +12 -> 126 (trade cancel -> trade end)
+    /// - file 110 delta +36 -> 150 (trade cancel -> cancel halt, no save)
     /// - file 116 delta -36 -> 84 (trade wait loop)
     /// - file 147 delta -17 -> 134 (battle wait loop)
     const EXPECTED_LINK_SCRIPT: &str = "0200000013fd\
@@ -567,18 +809,25 @@ mod tests {
         1900 2280 0100\
         1f00 01 0f000000\
         1900 2280 0200\
-        1f00 01 45000000\
+        1f00 01 5d000000\
         0200\
         0701 0000 1080 2080 0000\
         1900 1080 0000\
-        1f00 01 2a000000\
+        1f00 01 42000000\
         0300 0f00\
         1900 2180 0100\
         1f00 01 13000000\
         1900 2180 0200\
-        1f00 01 0c000000\
+        1f00 01 24000000\
         1e00 dcffffff\
         b401 1800 2080\
+        3500 0400 0200\
+        0300 0100\
+        3700 0000\
+        3701 2980\
+        a700\
+        3600\
+        0200\
         0200\
         3500 1e00 0200\
         0300 0f00\
@@ -607,19 +856,19 @@ mod tests {
     fn the_link_script_file_is_exactly_the_expected_menu_bytes() {
         let script = link_script_file([28, 29, 30]);
         assert_eq!(script, hex(EXPECTED_LINK_SCRIPT));
-        assert_eq!(script.len(), 155);
+        assert_eq!(script.len(), 179);
         // Header: one relative offset entry and the 0xFD13 end marker, code at 6.
         assert_eq!(&script[0..4], &2u32.to_le_bytes());
         assert_eq!(&script[4..6], &0xFD13u16.to_le_bytes());
         // The jumps pinned above, checked against the file offsets.
         let deltas = [
             (42usize, 15i32, 61usize),
-            (55, 69, 128),
-            (80, 42, 126),
+            (55, 93, 152),
+            (80, 66, 150),
             (97, 19, 120),
-            (110, 12, 126),
+            (110, 36, 150),
             (116, -36, 84),
-            (147, -17, 134),
+            (171, -17, 158),
         ];
         for (operand, delta, target) in deltas {
             let stored = i32::from_le_bytes(script[operand..operand + 4].try_into().unwrap());
@@ -639,10 +888,10 @@ mod tests {
             let len = match op {
                 0x00ae => 2 + 1 + 1 + 2 + 1 + 2,
                 0x00af => 2 + 3 * 2,
-                0x00b0 | 0x0036 | 0x0002 => 2,
+                0x00b0 | 0x0036 | 0x0002 | 0x00a7 => 2,
                 0x0019 => 2 + 2 * 2,
                 0x001f => 2 + 1 + 4,
-                0x0003 => 2 + 2,
+                0x0003 | 0x0037 | 0x0137 => 2 + 2,
                 0x0107 => 2 + 4 * 2,
                 0x01b4 => 2 + 2 * 2,
                 0x0035 => 2 + 2 * 2,
@@ -667,12 +916,12 @@ mod tests {
             jumps,
             vec![
                 (39, 61),
-                (52, 128),
-                (77, 126),
+                (52, 152),
+                (77, 150),
                 (94, 120),
-                (107, 126),
+                (107, 150),
                 (114, 84),
-                (144, 134),
+                (168, 158),
             ]
         );
         for (start, target) in jumps {
@@ -687,7 +936,11 @@ mod tests {
     fn the_link_script_keeps_the_trade_body_bytes_identical() {
         let menu = link_script_file([28, 29, 30]);
         let trade = trade_script_file();
-        assert_eq!(&menu[61..128], &trade[6..], "the L13 trade body is unchanged");
+        assert_eq!(
+            &menu[61..menu.len() - 27],
+            &trade[6..],
+            "the L13 trade body is unchanged"
+        );
     }
 
     // ---------------------------------------------------------------- trade offer records
