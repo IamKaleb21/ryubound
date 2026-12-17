@@ -15,10 +15,11 @@ use super::pos::{
     OBJECT_UID, OBJECT_WORLD_X, OBJECT_WORLD_Y,
 };
 
-/// Friends who sent no position in this many emulated frames (~10 s at 60 fps) leave their slot;
-/// an unchanged friend is kept alive by the `pos` heartbeat, and a relay `presence` can end the
-/// ghost sooner.
-pub const RECENT_FRAMES: u64 = 600;
+/// Friends who sent no position in this many emulated frames (~10 min at 60 fps) leave their slot.
+/// A friend in a menu, a battle or a cutscene sends no position, so their ghost stays where they
+/// last stood; a friend who leaves the room is removed at once by the relay `presence`, and this
+/// is only the backstop for a silent one.
+pub const RECENT_FRAMES: u64 = 36_000;
 
 /// Walking speed: one tile per 16 emulated frames.
 pub const WALK_SPEED: f64 = 1.0 / 16.0;
@@ -432,17 +433,17 @@ mod tests {
             driver.slots(200),
             [Some("ana".into()), Some("bea".into()), Some("carla".into())]
         );
-        // ana expires after 10 s of silence (last seen frame 0); dani is recent and takes the free
-        // slot; the others stay.
+        // ana expires after the silence backstop (last seen frame 0); dani is recent and takes the
+        // free slot; the others stay.
         driver.observe_pos("bea", friend(443, 1.0, 1.0, 240), 500);
         driver.observe_pos("carla", friend(443, 1.0, 1.0, 240), 500);
         driver.observe_pos("dani", friend(443, 1.0, 1.0, 240), 500);
         assert_eq!(
-            driver.slots(601),
+            driver.slots(RECENT_FRAMES + 1),
             [Some("dani".into()), Some("bea".into()), Some("carla".into())]
         );
         // Long silence leaves every slot empty.
-        assert_eq!(driver.slots(1201), [None, None, None]);
+        assert_eq!(driver.slots(RECENT_FRAMES + 501), [None, None, None]);
     }
 
     #[test]
@@ -550,11 +551,21 @@ mod tests {
     }
 
     #[test]
-    fn a_friend_expires_after_ten_seconds_or_immediately_when_presence_says_left() {
+    fn a_quiet_friend_stays_at_their_last_position_until_presence_says_left() {
         let mut driver = GhostDriver::new();
         driver.observe_pos("ana", friend(443, 10.0, 10.0, 239), 0);
-        assert_eq!(driver.step(600, Some(443)).shown, vec!["ana".to_string()]);
-        assert!(driver.step(601, Some(443)).shown.is_empty(), "expired after 10 s");
+        // A friend in a menu or a battle sends no position; their ghost stays where they stood.
+        let later = driver.step(3 * 60 * 60, Some(443));
+        assert_eq!(later.shown, vec!["ana".to_string()], "still shown after 3 quiet minutes");
+        assert_ne!(
+            (write_of(&later.writes, 0xc0).x, write_of(&later.writes, 0xc0).y),
+            (SENTINEL_TILE, SENTINEL_TILE)
+        );
+        assert_eq!(driver.step(RECENT_FRAMES, Some(443)).shown, vec!["ana".to_string()]);
+        assert!(
+            driver.step(RECENT_FRAMES + 1, Some(443)).shown.is_empty(),
+            "a friend silent for the whole backstop is dropped"
+        );
 
         driver.observe_pos("ana", friend(443, 10.0, 10.0, 239), 700);
         assert_eq!(driver.step(700, Some(443)).shown, vec!["ana".to_string()]);
