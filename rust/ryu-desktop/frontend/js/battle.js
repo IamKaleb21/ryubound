@@ -28,12 +28,16 @@ export function normalizeBattle(raw) {
   };
 }
 
-/** Apply one `battle` or `battles` message; malformed or unchanged messages return `current`. */
-export function applyBattle(current, message) {
+/**
+ * Apply one `battle` or `battles` message; malformed or unchanged messages return `current`.
+ * Battles whose id is in `dismissed` (cards the player closed) are ignored.
+ */
+export function applyBattle(current, message, dismissed = []) {
   if (!message || typeof message !== 'object') return current;
+  const closed = (battle) => dismissed.includes(battle.id);
   if (message.type === 'battle') {
     const battle = normalizeBattle(message.battle);
-    if (!battle) return current;
+    if (!battle || closed(battle)) return current;
     if (current && sameBattle(current, battle)) return current;
     return battle;
   }
@@ -42,7 +46,7 @@ export function applyBattle(current, message) {
     let next = null;
     for (const raw of message.battles) {
       const battle = normalizeBattle(raw);
-      if (battle) next = battle;
+      if (battle && !closed(battle)) next = battle;
     }
     if (next === null) return current === null ? current : null;
     if (current && sameBattle(current, next)) return current;
@@ -71,6 +75,9 @@ export function battleActions(battle) {
   }
   if (canBattleCancel(battle)) {
     return [{ action: 'cancel', label: 'Cancel' }];
+  }
+  if (battleDone(battle)) {
+    return [{ action: 'dismiss', label: 'Dismiss' }];
   }
   return [];
 }

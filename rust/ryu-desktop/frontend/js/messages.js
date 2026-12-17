@@ -102,7 +102,7 @@ export function apply(state, message) {
     }
     case 'battle':
     case 'battles': {
-      const battle = applyBattle(state.battle ?? null, message);
+      const battle = applyBattle(state.battle ?? null, message, state.dismissedBattles ?? []);
       return battle === (state.battle ?? null) ? state : { ...state, battle };
     }
     default:

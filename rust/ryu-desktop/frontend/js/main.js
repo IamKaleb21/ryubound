@@ -27,6 +27,7 @@ import { createPanel } from './panel.js';
 import { createSettings } from './settings.js';
 import { apply, commandError, initial } from './messages.js';
 import { dismissTrade } from './trades.js';
+import { battleDone } from './battle.js';
 import {
   battleMessages,
   emptyInfo,
@@ -93,6 +94,11 @@ const panel = createPanel(document.getElementById('panel'), {
   },
   battleCancel: (id) => {
     api.battleCancel(id).catch(refused('battle_cancel', 'Battle'));
+  },
+  battleDismiss: (id) => {
+    if (!battleDone(state.battle) || state.battle.id !== id) return;
+    state = { ...state, battle: null, dismissedBattles: [...(state.dismissedBattles ?? []), id] };
+    panel.render(state);
   },
   onInputChange: () => syncInput(),
 });

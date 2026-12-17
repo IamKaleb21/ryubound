@@ -94,8 +94,35 @@ test('the invite card offers Accept/Decline and waiting or battle offer Cancel',
     const battle = normalizeBattle(view({ phase }));
     assert.equal(canBattleCancel(battle), false, phase);
     assert.equal(canBattleAnswer(battle), false, phase);
-    assert.deepEqual(battleActions(battle), []);
+    assert.deepEqual(battleActions(battle), [{ action: 'dismiss', label: 'Dismiss' }], phase);
   }
+  for (const phase of ['ended', 'declined']) {
+    const incoming = normalizeBattle(view({ phase, role: 'accepter' }));
+    assert.deepEqual(battleActions(incoming), [{ action: 'dismiss', label: 'Dismiss' }], phase);
+  }
+});
+
+test('a dismissed battle card stays gone until a new battle arrives', () => {
+  let state = apply(initial('imkaleb21'), { type: 'battle', battle: view({ phase: 'ended' }) });
+  state = { ...state, battle: null, dismissedBattles: ['b1'] };
+  const again = apply(state, { type: 'battle', battle: view({ phase: 'ended' }) });
+  assert.equal(again.battle, null, 'the same finished battle does not come back');
+  const listed = apply(state, { type: 'battles', battles: [view({ phase: 'ended' })] });
+  assert.equal(listed.battle, null, 'nor through a battles snapshot');
+  const next = apply(state, {
+    type: 'battle',
+    battle: view({ id: 'b2', phase: 'invited', role: 'accepter' }),
+  });
+  assert.equal(next.battle.id, 'b2', 'a new invite shows');
+  assert.equal(applyBattle(null, { type: 'battle', battle: view() }, ['b1']), null);
+});
+
+test('the panel has one function per name (an inner card must not shadow the fight cards)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../js/panel.js', import.meta.url), 'utf8');
+  const names = [...source.matchAll(/function\s+([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1]);
+  const twice = names.filter((name, index) => names.indexOf(name) !== index);
+  assert.deepEqual(twice, []);
 });
 
 test('the copy names the friend and the lost-friend move hint is exact', () => {

@@ -82,7 +82,7 @@ export function createPanel(root, actions = {}) {
     lastKey = key;
     drawTrainer(model, state);
     drawParty(model);
-    drawFight(model);
+    drawFight(model, state);
     drawRoom(model);
     drawTrades(model, state);
     drawBattles(state);
@@ -178,17 +178,18 @@ export function createPanel(root, actions = {}) {
     el.partyEmpty.hidden = model.party.length > 0;
   }
 
-  function drawFight(model) {
+  function drawFight(model, state) {
     const { fight } = model;
     if (!fight) {
       // In a fight whose field has not been read (or one that just ended): nothing stays on the
-      // spread that a previous message put there.
-      el.fightLabel.textContent = 'Battle';
+      // spread that a previous message put there. A link battle is never read; it says who with.
+      const link = state?.battle?.phase === 'battle' ? state.battle : null;
+      el.fightLabel.textContent = link ? 'Link battle' : 'Battle';
       el.fightPlace.textContent = model.you.place ?? '';
       el.duel.replaceChildren();
       el.moves.replaceChildren();
       el.movesEmpty.hidden = false;
-      el.movesEmpty.textContent = 'The fight has not been read yet.';
+      el.movesEmpty.textContent = link ? battleText(link) : 'The fight has not been read yet.';
       el.throwBlock.hidden = true;
       el.switchNote.textContent = '';
       el.switchRow.replaceChildren();
@@ -347,10 +348,10 @@ export function createPanel(root, actions = {}) {
       return;
     }
     el.battles.hidden = false;
-    el.battles.replaceChildren(battleCard(battle));
+    el.battles.replaceChildren(friendBattleCard(battle));
   }
 
-  function battleCard(battle) {
+  function friendBattleCard(battle) {
     const card = document.createElement('article');
     card.className = `tradecard battlecard is-${battle.phase}`;
     card.setAttribute('data-battle-id', battle.id);
@@ -399,6 +400,7 @@ export function createPanel(root, actions = {}) {
           if (action === 'accept') actions.battleAccept?.(battle.id);
           else if (action === 'decline') actions.battleDecline?.(battle.id);
           else if (action === 'cancel') actions.battleCancel?.(battle.id);
+          else if (action === 'dismiss') actions.battleDismiss?.(battle.id);
         });
         row.append(button);
       }
