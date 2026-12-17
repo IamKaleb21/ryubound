@@ -1,6 +1,8 @@
 //! Binder recovery events from the journal: at session start committed/written entries of this save
 //! become `trade` events again (save reminder, or an error for a missing given PID / duplicate
 //! received PID), and a prepared-but-uncommitted entry shows the waiting-for-partner error.
+//! Entries superseded by a later committed/written/saved trade of what they received are not
+//! republished.
 
 use serde_json::{Value, json};
 
@@ -88,6 +90,9 @@ pub fn recovery_trades(
     entries_for_save(entries, identity)
         .into_iter()
         .filter_map(|entry| {
+            if super::executor::is_superseded(entries, identity, &entry) {
+                return None;
+            }
             let has_given = party_pids.contains(&entry.given_pid);
             let has_received = party_pids.contains(&entry.received_pid);
             let mut trade = base_trade(&entry, party_pids, tables);
@@ -242,5 +247,57 @@ mod tests {
         };
         let entries = vec![saved, entry("other", other)];
         assert!(recovery_trades(&entries, &identity(), &[0x2222], None).is_empty());
+    }
+
+    #[test]
+    fn a_superseded_written_entry_is_not_republished_and_the_journal_is_untouched() {
+        use crate::launcher::scratch::TempDir;
+        use crate::trade::journal::Journal;
+
+        let dir = TempDir::new("recovery-superseded");
+        let journal = Journal::new(dir.file("trades.jsonl"));
+        let mut a = entry("a", identity());
+        a.phase = JournalPhase::Written;
+        let mut b = entry("b", identity());
+        b.phase = JournalPhase::Written;
+        b.given_pid = 0x2222;
+        b.given_bytes = hex_encode(&slot_bytes(0x2222, 25));
+        b.received_pid = 0x1111;
+        b.received_bytes = hex_encode(&slot_bytes(0x1111, 25));
+        journal.append(&a).expect("a");
+        journal.append(&b).expect("b");
+
+        let before = std::fs::read(journal.path()).expect("journal bytes");
+        let entries = journal.entries().expect("entries");
+        let trades = recovery_trades(&entries, &identity(), &[0x1111], None);
+        let ids: Vec<&str> = trades
+            .iter()
+            .filter_map(|trade| trade["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["b"], "A was superseded by B and is not republished");
+        assert_eq!(entries, vec![a, b], "the journal entries are untouched");
+        assert_eq!(
+            std::fs::read(journal.path()).expect("journal bytes"),
+            before,
+            "the journal file is untouched"
+        );
+    }
+
+    #[test]
+    fn trade_verifier_other_trainer_does_not_supersede_a_legacy_entry() {
+        let active = identity();
+        let mut legacy = active.clone();
+        legacy.name.clear();
+        let mut a = entry("a", legacy);
+        a.phase = JournalPhase::Written;
+        let mut b = entry("b", active.clone());
+        b.phase = JournalPhase::Written;
+        b.given_pid = a.received_pid;
+        b.given_bytes = a.received_bytes.clone();
+        b.received_pid = 0x3333;
+        b.received_bytes = hex_encode(&slot_bytes(b.received_pid, 25));
+        b.save.name = "Other".into();
+        let cards = recovery_trades(&[a, b], &active, &[0x1111], None);
+        assert_eq!(cards.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a"]);
     }
 }

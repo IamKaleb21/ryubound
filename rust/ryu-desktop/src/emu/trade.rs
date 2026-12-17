@@ -84,6 +84,7 @@ pub struct TradeRuntime {
     identity: Option<SaveIdentity>,
     recovery_done: bool,
     duplicate_notified: std::collections::HashSet<String>,
+    superseded_notified: HashSet<String>,
     stable: StableGate,
     enforcer: Enforcer,
     save_gate: SaveGate,
@@ -167,6 +168,7 @@ impl TradeRuntime {
             identity: None,
             recovery_done: false,
             duplicate_notified: std::collections::HashSet::new(),
+            superseded_notified: HashSet::new(),
             stable: StableGate::new(),
             enforcer: Enforcer::new(),
             save_gate: SaveGate::new(),
@@ -570,7 +572,7 @@ impl TradeRuntime {
         );
         if stable {
             if self.enforcer.due(frame) {
-                refresh |= self.enforce(emu, feed, hub);
+                refresh |= self.enforce(emu, feed, hub, now);
             }
             refresh |= self.execute_confirmed(emu, feed, hub, now);
             self.publish_recovery(emu, hub);
@@ -605,7 +607,7 @@ impl TradeRuntime {
     /// right party state now, and let the settle window decide later whether the save is final.
     pub fn on_battery_save(&mut self, emu: &Emulator, frame: u64) {
         let identity = self.current_identity(emu);
-        let entries = match self.journal.entries() {
+        let all_entries = match self.journal.entries() {
             Ok(entries) => entries,
             Err(err) => {
                 eprintln!("trade: cannot read the journal on save: {err}");
@@ -613,7 +615,7 @@ impl TradeRuntime {
             }
         };
         let entries = match &identity {
-            Some(identity) => entries_for_save(&entries, identity),
+            Some(identity) => entries_for_save(&all_entries, identity),
             None => Vec::new(),
         };
         let save_bytes = self.read_save_file();
@@ -622,7 +624,9 @@ impl TradeRuntime {
             matches!(
                 entry.phase,
                 JournalPhase::Committed | JournalPhase::Written
-            )
+            ) && identity.as_ref().is_some_and(|identity| {
+                !executor::is_superseded(&all_entries, identity, entry)
+            })
         }) {
             let Some(bytes) = save_bytes.as_ref() else {
                 break;
@@ -668,25 +672,37 @@ impl TradeRuntime {
             }) else {
                 continue;
             };
+            let active = identity.clone().unwrap_or_else(|| entry.save.clone());
+            if executor::is_superseded(&entries, &active, entry) {
+                continue;
+            }
             let Some(bytes) = save_bytes.as_ref() else {
                 eprintln!("trade: {id} not marked saved: the save file is not readable");
                 continue;
             };
             match executor::save_eligible(bytes, entry) {
-                SaveVerdict::Eligible => match self.journal.mark(&id, JournalPhase::Saved) {
-                    Ok(()) => {
-                        // A trade recovered from the journal is not live in the engine: close
-                        // its card here, the engine only reports its own trades.
-                        let live = self.engine.has_trade(&id);
-                        let effects = self.engine.mark_saved(&id);
-                        self.apply_effects(emu, hub, effects, self.started.elapsed());
-                        if !live {
-                            self.publish_saved_entry(emu, hub, &id);
+                SaveVerdict::Eligible => {
+                    for settled_id in executor::chain_settled_ids(&entries, &active, entry) {
+                        match self.journal.mark(&settled_id, JournalPhase::Saved) {
+                            Ok(()) => {
+                                // A trade recovered from the journal is not live in the engine:
+                                // close its card here, the engine only reports its own trades.
+                                let live = self.engine.has_trade(&settled_id);
+                                let effects = self.engine.mark_saved(&settled_id);
+                                self.apply_effects(emu, hub, effects, self.started.elapsed());
+                                if !live {
+                                    self.publish_saved_entry(emu, hub, &settled_id);
+                                }
+                                eprintln!(
+                                    "trade: saved {settled_id} after the battery save settled"
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("trade: cannot mark {settled_id} saved: {err}")
+                            }
                         }
-                        eprintln!("trade: saved {id} after the battery save settled");
                     }
-                    Err(err) => eprintln!("trade: cannot mark {id} saved: {err}"),
-                },
+                }
                 SaveVerdict::Ineligible => eprintln!(
                     "trade: {id} not marked saved: the flushed save does not hold the received PID without the given one"
                 ),
@@ -910,9 +926,15 @@ impl TradeRuntime {
         let Some(identity) = self.current_identity(emu) else {
             return;
         };
-        let Ok(Some(entry)) = self.journal.latest(id) else {
+        let Ok(entries) = self.journal.entries() else {
             return;
         };
+        let Some(entry) = entries.iter().find(|entry| entry.id == id).cloned() else {
+            return;
+        };
+        if executor::is_superseded(&entries, &identity, &entry) {
+            return;
+        }
         let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
             return;
         };
@@ -1001,6 +1023,15 @@ impl TradeRuntime {
         let identity = self.current_identity(emu);
         let mut refresh = false;
         for job in jobs {
+            if let Ok(entries) = self.journal.entries()
+                && let Some(entry) = entries.iter().find(|entry| entry.id == job.id).cloned()
+            {
+                let active = identity.as_ref().unwrap_or(&entry.save);
+                if executor::is_superseded(&entries, active, &entry) {
+                    refresh |= self.close_superseded(emu, hub, &entry, now);
+                    continue;
+                }
+            }
             let plan = {
                 let view = ram_view(emu);
                 executor::plan_write(
@@ -1107,7 +1138,13 @@ impl TradeRuntime {
         refresh
     }
 
-    fn enforce(&mut self, emu: &mut Emulator, feed: &mut Option<Feed>, hub: &Hub) -> bool {
+    fn enforce(
+        &mut self,
+        emu: &mut Emulator,
+        feed: &mut Option<Feed>,
+        hub: &Hub,
+        now: Duration,
+    ) -> bool {
         let Some(identity) = self.current_identity(emu) else {
             return false;
         };
@@ -1119,16 +1156,23 @@ impl TradeRuntime {
             }
         };
         let mut refresh = false;
-        let candidates: Vec<Entry> = entries_for_save(&entries, &identity)
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry.phase,
-                    JournalPhase::Committed | JournalPhase::Written
-                )
-            })
-            .filter(|entry| !self.engine.awaiting_protocol_write(&entry.id))
-            .collect();
+        let mut candidates: Vec<Entry> = Vec::new();
+        for entry in entries_for_save(&entries, &identity) {
+            if !matches!(
+                entry.phase,
+                JournalPhase::Committed | JournalPhase::Written
+            ) {
+                continue;
+            }
+            if executor::is_superseded(&entries, &identity, &entry) {
+                refresh |= self.close_superseded(emu, hub, &entry, now);
+                continue;
+            }
+            if self.engine.awaiting_protocol_write(&entry.id) {
+                continue;
+            }
+            candidates.push(entry);
+        }
         for entry in candidates {
             if entry.phase == JournalPhase::Committed {
                 let pids = executor::party_pids(ram_view(emu).data, self.layout).unwrap_or_default();
@@ -1140,8 +1184,14 @@ impl TradeRuntime {
                 }
                 self.duplicate_notified.remove(&entry.id);
             }
-            let plan =
-                executor::reconcile_plan(ram_view(emu).data, self.layout, &entry, self.tables.as_ref());
+            let plan = executor::reconcile_chain_plan(
+                ram_view(emu).data,
+                self.layout,
+                &entries,
+                &identity,
+                &entry,
+                self.tables.as_ref(),
+            );
             match plan {
                 Ok(Some(plan)) => {
                     let result = {
@@ -1184,6 +1234,39 @@ impl TradeRuntime {
             }
         }
         refresh
+    }
+
+    /// Close the Binder card of an earlier link: a live written trade finishes like a saved one, a
+    /// live in-doubt trade is failed, and a recovered card is closed once with a saved page.
+    fn close_superseded(
+        &mut self,
+        emu: &Emulator,
+        hub: &Hub,
+        entry: &Entry,
+        now: Duration,
+    ) -> bool {
+        if self.engine.has_trade(&entry.id) {
+            let mut effects = self.engine.mark_saved(&entry.id);
+            if effects.is_empty() {
+                effects = self
+                    .engine
+                    .fail(&entry.id, executor::SUPERSEDED_ERROR.to_string(), now);
+            }
+            if effects.is_empty() {
+                return false;
+            }
+            self.apply_effects(emu, hub, effects, now);
+            return true;
+        }
+        if !self.superseded_notified.insert(entry.id.clone()) {
+            return false;
+        }
+        let Some(pids) = executor::party_pids(ram_view(emu).data, self.layout) else {
+            return false;
+        };
+        let trade = recovery::saved_trade(entry, &pids, self.tables.as_ref());
+        hub.publish_text(json!({ "type": "trade", "trade": trade }).to_string());
+        true
     }
 }
 
