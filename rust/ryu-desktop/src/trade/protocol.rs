@@ -19,6 +19,11 @@ pub const SLOT_COUNT: usize = 6;
 pub const RESEND_EVERY: Duration = Duration::from_secs(2);
 /// How long a trade may go without progress while negotiating before it fails.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
+/// How long an offer waits for the friend to pick a Pokémon (they may still be walking to the
+/// ghost or in a menu); matches the in-game bridge's wait (`shared::ingame::WAIT_TIMEOUT_FRAMES`).
+pub const PICK_WINDOW: Duration = Duration::from_secs(120);
+/// The refusal reason sent when the Pokémon to receive is already in this side's party.
+pub const REFUSAL_DUPLICATE: &str = "duplicate";
 
 /// Which side of the trade this app is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -180,6 +185,10 @@ struct Trade {
     commit_pending: bool,
     abort_pending: bool,
     last_status: Option<Duration>,
+    /// Why this side refused, told to the partner in an `aborted` status answer.
+    refusal: Option<&'static str>,
+    /// The reason the partner gave in its `aborted` status answer.
+    peer_refusal: Option<String>,
 }
 
 impl Trade {
@@ -233,9 +242,18 @@ struct Recovered {
 }
 
 fn status_answer_effect(to: &str, id: &str, state: &str) -> Effect {
+    refusal_answer_effect(to, id, state, None)
+}
+
+/// A status answer that also tells the partner why this side refused, when it knows.
+fn refusal_answer_effect(to: &str, id: &str, state: &str, reason: Option<&str>) -> Effect {
+    let mut trade = json!({ "kind": "status", "id": id, "state": state });
+    if let Some(reason) = reason {
+        trade["reason"] = json!(reason);
+    }
     Effect::Relay {
         to: to.to_string(),
-        body: json!({ "trade": { "kind": "status", "id": id, "state": state } }),
+        body: json!({ "trade": trade }),
     }
 }
 
@@ -470,6 +488,8 @@ impl Engine {
             commit_pending: false,
             abort_pending: false,
             last_status: None,
+            refusal: None,
+            peer_refusal: None,
         };
         let mut body = json!({
             "kind": "offer",
@@ -624,7 +644,10 @@ impl Engine {
         };
         if kind == "status" {
             return match obj.get("state").and_then(Value::as_str) {
-                Some(state) => self.receive_status_answer(from, id, state, now),
+                Some(state) => {
+                    let reason = obj.get("reason").and_then(Value::as_str);
+                    self.receive_status_answer(from, id, state, reason, now)
+                }
                 None => self.receive_status_request(from, id, now),
             };
         }
@@ -658,7 +681,7 @@ impl Engine {
             }
             if trade.phase == Phase::Failed {
                 if kind == "data" && trade.own_aborted {
-                    return vec![status_answer_effect(from, id, "aborted")];
+                    return vec![refusal_answer_effect(from, id, "aborted", trade.refusal)];
                 }
                 return Vec::new();
             }
@@ -725,7 +748,8 @@ impl Engine {
                 effects.push(status_answer_effect(from, id, "unknown"));
                 return effects;
             };
-            return vec![status_answer_effect(from, id, state)];
+            let reason = if state == "aborted" { self.trades[index].refusal } else { None };
+            return vec![refusal_answer_effect(from, id, state, reason)];
         }
         if let Some(rec) = self.recovered.iter().find(|r| r.note.id == id) {
             if from != rec.note.partner {
@@ -746,11 +770,15 @@ impl Engine {
         from: &str,
         id: &str,
         state: &str,
+        reason: Option<&str>,
         now: Duration,
     ) -> Vec<Effect> {
         if let Some(trade) = self.trades.iter_mut().find(|t| t.id == id) {
             if from != trade.partner {
                 return Vec::new();
+            }
+            if state == "aborted" && reason.is_some() && trade.peer_refusal.is_none() {
+                trade.peer_refusal = reason.map(str::to_string);
             }
             if !trade.own_prepared
                 || trade.own_committed
@@ -879,6 +907,8 @@ impl Engine {
             commit_pending: false,
             abort_pending: false,
             last_status: None,
+            refusal: None,
+            peer_refusal: None,
         };
         let mut effects = vec![trade.ack("offer")];
         trade.page(&mut effects);
@@ -994,6 +1024,7 @@ impl Engine {
         }
         if party_pids.contains(&announced_pid) {
             let mut effects = Vec::new();
+            trade.refusal = Some(REFUSAL_DUPLICATE);
             fail_trade(
                 trade,
                 "the Pokémon to receive is already in your party".to_string(),
@@ -1082,12 +1113,14 @@ impl Engine {
         {
             trade.own_aborted = true;
             trade.abort_pending = false;
-            fail_trade(
-                trade,
-                "the partner did not prepare the trade".to_string(),
-                now,
-                &mut effects,
-            );
+            let error = match trade.peer_refusal.as_deref() {
+                Some(REFUSAL_DUPLICATE) => format!(
+                    "{} already has the Pokémon you offered in their party",
+                    trade.partner
+                ),
+                _ => "the partner did not prepare the trade".to_string(),
+            };
+            fail_trade(trade, error, now, &mut effects);
         }
         if let Some(rec) = self.recovered.iter_mut().find(|r| r.note.id == id) {
             rec.note.state = JournalState::Aborted;
@@ -1189,8 +1222,10 @@ impl Engine {
     pub fn tick(&mut self, now: Duration) -> Vec<Effect> {
         let mut effects = Vec::new();
         for trade in &mut self.trades {
-            let stalled = now.saturating_sub(trade.last_progress) >= GIVE_UP_AFTER;
-            if stalled
+            let idle = now.saturating_sub(trade.last_progress);
+            let stalled = idle >= GIVE_UP_AFTER;
+            let limit = if trade.phase == Phase::Offered { PICK_WINDOW } else { GIVE_UP_AFTER };
+            if idle >= limit
                 && matches!(trade.phase, Phase::Offered | Phase::Answered)
                 && !trade.own_prepared
                 && !trade.own_data_acked
@@ -1647,22 +1682,51 @@ mod tests {
     }
 
     #[test]
-    fn a_trade_without_progress_fails_after_the_bounded_time() {
+    fn an_offer_waits_two_minutes_for_the_friend_to_pick_on_both_sides() {
         let mut proposer = Engine::new(None);
+        let mut partner = Engine::new(None);
         let t0 = Duration::from_millis(0);
-        proposer
+        let effects = proposer
             .offer("t1".into(), "ana".into(), mon(1, 0), t0)
             .expect("offer");
-        assert!(pages(&proposer.tick(Duration::from_secs(29))).is_empty());
-        let effects = proposer.tick(Duration::from_secs(30));
+        partner.receive("bob", &message_of(&effects, "offer"), t0);
+
+        let before = Duration::from_secs(119);
+        assert!(pages(&proposer.tick(before)).is_empty(), "the proposer still waits at 119 s");
+        assert!(pages(&partner.tick(before)).is_empty(), "the partner can still pick at 119 s");
+        assert_eq!(phase_of(&proposer, "t1"), Phase::Offered);
+        assert_eq!(phase_of(&partner, "t1"), Phase::Offered);
+
+        let effects = proposer.tick(PICK_WINDOW);
         let view = pages(&effects).into_iter().next().expect("a failed event");
         assert_eq!(view.phase, Phase::Failed);
         assert!(view.error.as_deref().unwrap_or("").contains("timed out"), "{view:?}");
         assert_eq!(phase_of(&proposer, "t1"), Phase::Failed);
+        assert_eq!(pages(&partner.tick(PICK_WINDOW))[0].phase, Phase::Failed);
         assert!(
-            relays(&proposer.tick(Duration::from_secs(34))).is_empty(),
+            relays(&proposer.tick(PICK_WINDOW + Duration::from_secs(4))).is_empty(),
             "a failed trade stops sending"
         );
+    }
+
+    #[test]
+    fn an_answered_trade_still_fails_after_thirty_seconds_without_progress() {
+        let mut proposer = Engine::new(None);
+        let mut partner = Engine::new(None);
+        let t0 = Duration::from_millis(0);
+        let effects = proposer
+            .offer("t1".into(), "ana".into(), mon(1, 0), t0)
+            .expect("offer");
+        partner.receive("bob", &message_of(&effects, "offer"), t0);
+        let effects = partner.answer("t1", mon(2, 1), t0).expect("answer");
+        proposer.receive("ana", &message_of(&effects, "answer"), t0);
+        assert_eq!(phase_of(&proposer, "t1"), Phase::Answered);
+
+        assert!(pages(&proposer.tick(Duration::from_secs(29))).is_empty());
+        let effects = proposer.tick(GIVE_UP_AFTER);
+        let view = pages(&effects).into_iter().next().expect("a failed event");
+        assert_eq!(view.phase, Phase::Failed);
+        assert!(view.error.as_deref().unwrap_or("").contains("timed out"), "{view:?}");
     }
 
     #[test]
@@ -2213,6 +2277,44 @@ mod tests {
             view.error.as_deref().unwrap_or("").contains("already in your party"),
             "{view:?}"
         );
+    }
+
+    #[test]
+    fn the_partner_learns_that_the_trade_was_refused_as_a_duplicate() {
+        let (mut proposer, mut partner, data_p, data_q) = to_data_exchange();
+        let t = Duration::from_secs(1);
+        let effects = partner.receive("bob", &data_p, t);
+        assert!(prepare_of(&effects).is_some(), "the partner prepares");
+        partner.prepared("t1", t);
+        proposer.set_party_pids(&[0x1111, 0x2222]);
+        proposer.receive("ana", &data_q, t);
+        assert_eq!(phase_of(&proposer, "t1"), Phase::Failed);
+
+        let request = json!({ "trade": { "kind": "status", "id": "t1" } });
+        let answer = status_answer_of(&proposer.receive("ana", &request, t), "aborted");
+        assert_eq!(answer["trade"]["reason"], "duplicate");
+
+        let effects = partner.receive("bob", &answer, t);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Abort { .. })), "{effects:?}");
+        let effects = partner.journal_aborted("t1", t);
+        let view = pages(&effects).into_iter().next().expect("failed event");
+        assert_eq!(view.phase, Phase::Failed);
+        assert_eq!(
+            view.error.as_deref(),
+            Some("bob already has the Pokémon you offered in their party")
+        );
+    }
+
+    #[test]
+    fn an_abort_without_a_reason_keeps_the_generic_text() {
+        let (_proposer, mut partner, data_p, _data_q) = to_data_exchange();
+        let t = Duration::from_secs(1);
+        partner.receive("bob", &data_p, t);
+        partner.prepared("t1", t);
+        let answer = json!({ "trade": { "kind": "status", "id": "t1", "state": "aborted" } });
+        partner.receive("bob", &answer, t);
+        let view = pages(&partner.journal_aborted("t1", t)).into_iter().next().expect("failed");
+        assert_eq!(view.error.as_deref(), Some("the partner did not prepare the trade"));
     }
 
     #[test]
