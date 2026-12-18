@@ -4,7 +4,6 @@
 //! bench tap, the backup directory, the player name, the room) are decided here and tested here.
 
 use crate::emu;
-use crate::launcher::addr;
 use crate::launcher::launch::Play;
 
 /// The emulator configuration for one session.
@@ -23,7 +22,7 @@ pub fn emu_config(play: &Play) -> emu::Config {
         player: play.name.clone(),
         relay: Some(crate::emu::net::RelayConfig {
             url: play.relay_url.clone(),
-            room: addr::ROOM.to_string(),
+            room: play.room.clone(),
             player: play.name.clone(),
         }),
         trade: None,
@@ -44,6 +43,7 @@ mod tests {
             rom: PathBuf::from("/games/boundless.nds"),
             sav: Some(PathBuf::from("/games/boundless.sav")),
             name: "Misty".to_string(),
+            room: "boundless".to_string(),
             relay_url: if host {
                 "ws://127.0.0.1:7878/ws".to_string()
             } else {
@@ -74,6 +74,14 @@ mod tests {
 
         let joining = emu_config(&play(false)).relay.expect("a relay");
         assert_eq!(joining.url, "ws://192.168.1.5:7878/ws");
+    }
+
+    #[test]
+    fn the_room_code_from_the_form_reaches_the_relay_config() {
+        let mut plan = play(true);
+        plan.room = "K7Q2M9X4RT8P".to_string();
+        let relay = emu_config(&plan).relay.expect("a relay");
+        assert_eq!(relay.room, "K7Q2M9X4RT8P");
     }
 
     #[test]

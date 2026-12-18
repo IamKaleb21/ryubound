@@ -6,6 +6,18 @@ import { fixture } from './fixture.js';
 
 const tauri = globalThis.window ? window.__TAURI__ : undefined;
 
+/** A room code for the browser-only fixture page, where the Rust generator is not reachable. */
+function fallbackRoom() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(12);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('');
+}
+
 /** `true` when the page runs inside the app (commands are real). */
 export const inTauri = Boolean(tauri && tauri.core && tauri.core.invoke);
 
@@ -19,6 +31,7 @@ export const api = {
   remember: (form) => call('remember', { form }, undefined),
   checkRom: (path) => call('check_rom', { path }, undefined),
   hostAddress: () => call('host_address', undefined, fixture.info.host_address),
+  generateRoom: () => call('generate_room', undefined, fallbackRoom),
   startGame: (form) => call('start_game', { form }, fixture.started),
   stopGame: () => call('stop_game', undefined, undefined),
   setKey: (key, down) => call('set_key', { key, down }, undefined),

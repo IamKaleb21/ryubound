@@ -155,6 +155,7 @@ fn main() -> Result<(), String> {
             remember,
             check_rom,
             host_address,
+            generate_room,
             start_game,
             stop_game,
             trade_offer,
@@ -663,7 +664,9 @@ fn launcher_info() -> LauncherInfo {
     let room_page = if config.host {
         let host = launcher::netip::lan_ipv4()
             .map_or_else(|| "localhost".to_string(), |ip| ip.to_string());
-        launcher::addr::page(&host, launcher::addr::DEFAULT_PORT)
+        let room = launcher::room::validate(&config.room)
+            .unwrap_or_else(|_| launcher::room::DEFAULT.to_string());
+        launcher::addr::page(&host, launcher::addr::DEFAULT_PORT, &room)
     } else {
         // A joining player watches the friend's page; an unreadable address falls back to this one.
         launcher::launch::teams_page(&config)
@@ -700,6 +703,12 @@ fn check_rom(path: String) -> Result<(), String> {
 #[tauri::command]
 fn host_address() -> String {
     launcher::netip::host_url(launcher::netip::lan_ipv4(), launcher::addr::DEFAULT_PORT)
+}
+
+/// A fresh random room code for the launcher's Generate button.
+#[tauri::command]
+fn generate_room() -> String {
+    launcher::room::generate()
 }
 
 /// What the page needs to open a game: the loopback socket its frames and messages arrive on.

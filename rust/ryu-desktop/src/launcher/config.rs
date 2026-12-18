@@ -19,6 +19,9 @@ pub struct Config {
     pub sav: Option<PathBuf>,
     /// The player name sent to the relay.
     pub name: String,
+    /// The room code both players type; old configs load with `boundless`.
+    #[serde(default = "default_room")]
+    pub room: String,
     /// `true` = Create room (this machine hosts the relay), `false` = Join.
     pub host: bool,
     /// The friend's address, as typed (kept verbatim; normalized before Play).
@@ -34,12 +37,17 @@ fn default_shared_world() -> bool {
     true
 }
 
+fn default_room() -> String {
+    crate::launcher::room::DEFAULT.to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             rom: None,
             sav: None,
             name: default_name(),
+            room: default_room(),
             host: false,
             join: String::new(),
             shared_world: true,
@@ -233,6 +241,10 @@ impl Config {
             push_str(&mut out, "sav", &sav.to_string_lossy());
         }
         push_str(&mut out, "name", &self.name);
+        // The default ("boundless") stays out so old files keep their shape.
+        if self.room != crate::launcher::room::DEFAULT {
+            push_str(&mut out, "room", &self.room);
+        }
         out.push_str("host = ");
         out.push_str(if self.host { "true\n" } else { "false\n" });
         push_str(&mut out, "join", &self.join);
@@ -279,6 +291,11 @@ impl Config {
                 "name" => {
                     if let Some(name) = parse_string(value) {
                         config.name = name;
+                    }
+                }
+                "room" => {
+                    if let Some(room) = parse_string(value) {
+                        config.room = room;
                     }
                 }
                 "join" => {
@@ -395,6 +412,7 @@ mod tests {
             rom: Some(PathBuf::from("/games/boundless.nds")),
             sav: Some(PathBuf::from("/games/boundless.sav")),
             name: "Ash".to_string(),
+            room: crate::launcher::room::DEFAULT.to_string(),
             host: true,
             join: "192.168.1.5:7878".to_string(),
             shared_world: true,
@@ -503,6 +521,40 @@ mod tests {
             Config::from_toml("name = \"Ash\"\nshared_world = \"yes\"\n").shared_world,
             "a wrong type falls back to the default"
         );
+    }
+
+    #[test]
+    fn an_old_config_without_a_room_loads_with_the_default_room() {
+        let config = Config::from_toml(EGUI_A_SAMPLE);
+        assert_eq!(config.room, "boundless");
+        assert_eq!(Config::default().room, "boundless");
+        assert!(
+            !Config::default().to_toml().contains("room"),
+            "the default stays out of the file"
+        );
+    }
+
+    #[test]
+    fn a_custom_room_round_trips_and_is_persisted() {
+        let mut config = sample();
+        config.room = "K7Q2M9X4RT8P".to_string();
+        let text = config.to_toml();
+        assert!(text.contains("room = \"K7Q2M9X4RT8P\""), "{text}");
+        assert_eq!(Config::from_toml(&text), config);
+    }
+
+    #[test]
+    fn a_page_form_without_a_room_deserializes_with_the_default_room() {
+        let form: Config = serde_json::from_str(
+            r#"{"rom":null,"sav":null,"name":"Ash","host":true,"join":""}"#,
+        )
+        .expect("a form without room must deserialize");
+        assert_eq!(form.room, "boundless");
+        let custom: Config = serde_json::from_str(
+            r#"{"rom":null,"sav":null,"name":"Ash","room":"K7Q2M9X4RT8P","host":true,"join":""}"#,
+        )
+        .expect("explicit room");
+        assert_eq!(custom.room, "K7Q2M9X4RT8P");
     }
 
     #[test]

@@ -14,6 +14,7 @@ export const fixture = {
       rom: '/home/kesha/games/Boundless Black 2.nds',
       sav: '/home/kesha/games/Boundless Black 2.sav',
       name: 'Kesha',
+      room: 'boundless',
       host: true,
       join: '',
     },
@@ -32,7 +33,7 @@ export const fixture = {
 /** The empty launcher: what a first run looks like before anything is chosen. */
 export const emptyInfo = {
   ...fixture.info,
-  config: { rom: null, sav: null, name: 'Player', host: false, join: '' },
+  config: { rom: null, sav: null, name: 'Player', room: 'boundless', host: false, join: '' },
   host_address: null,
 };
 

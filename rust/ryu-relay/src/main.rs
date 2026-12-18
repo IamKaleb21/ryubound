@@ -8,14 +8,27 @@ const DEFAULT_BIND: &str = "0.0.0.0:7878";
 const USAGE: &str = "\
 usage: ryu-relay [--bind <addr>]
 
-  --bind <addr>   address to listen on (default 0.0.0.0:7878)
+  --bind <addr>   address to listen on (default 0.0.0.0:7878, or $RYU_RELAY_BIND)
   -h, --help      print this help
+
+Limits are read from the environment (defaults):
+  RYU_RELAY_MAX_PLAYERS (8)               players per room
+  RYU_RELAY_MAX_ROOMS (64)                active rooms at once
+  RYU_RELAY_MAX_CONNECTIONS (128)         concurrent connections overall
+  RYU_RELAY_MAX_CONNECTIONS_PER_IP (16)   concurrent connections per client IP
+  RYU_RELAY_HELLO_TIMEOUT_SECS (10)       seconds a new socket has to send hello
+  RYU_RELAY_IDLE_TIMEOUT_SECS (120)       seconds a joined connection may stay silent
+  RYU_RELAY_TRUST_PROXY (false)           trust CF-Connecting-IP / X-Forwarded-For
 
 The relay serves the live team page at /?room=<id> and the WebSocket at /ws.";
 
 #[tokio::main]
 async fn main() {
-    let bind = match parse_args(std::env::args().skip(1)) {
+    let default_bind = std::env::var("RYU_RELAY_BIND")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BIND.to_string());
+    let bind = match parse_args_with_default(std::env::args().skip(1), &default_bind) {
         Ok(Some(bind)) => bind,
         Ok(None) => {
             println!("{USAGE}");
@@ -35,7 +48,15 @@ async fn main() {
         }
     };
 
-    if let Err(err) = server::serve(addr).await {
+    let limits = match ryu_relay::limits::Limits::from_env() {
+        Ok(limits) => limits,
+        Err(err) => {
+            eprintln!("ryu-relay: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(err) = server::serve_with(addr, limits).await {
         eprintln!("ryu-relay: {err}");
         std::process::exit(1);
     }
@@ -51,8 +72,17 @@ fn resolve(bind: &str) -> Result<SocketAddr, String> {
 }
 
 /// `Ok(None)` means the caller asked for help.
+#[cfg(test)]
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<String>, String> {
-    let mut bind = DEFAULT_BIND.to_string();
+    parse_args_with_default(args, DEFAULT_BIND)
+}
+
+/// `parse_args` with the default bind when no `--bind` is given (`$RYU_RELAY_BIND` or the built-in).
+fn parse_args_with_default(
+    args: impl Iterator<Item = String>,
+    default_bind: &str,
+) -> Result<Option<String>, String> {
+    let mut bind = default_bind.to_string();
     let mut args = args;
 
     while let Some(arg) = args.next() {
@@ -90,6 +120,18 @@ mod tests {
     #[test]
     fn defaults_to_the_documented_bind() {
         assert_eq!(parse_args(args(&[])), Ok(Some(DEFAULT_BIND.to_string())));
+    }
+
+    #[test]
+    fn an_environment_default_bind_is_used_without_a_flag() {
+        assert_eq!(
+            parse_args_with_default(args(&[]), "127.0.0.1:7000"),
+            Ok(Some("127.0.0.1:7000".to_string()))
+        );
+        assert_eq!(
+            parse_args_with_default(args(&["--bind", "127.0.0.1:9000"]), "127.0.0.1:7000"),
+            Ok(Some("127.0.0.1:9000".to_string()))
+        );
     }
 
     #[test]

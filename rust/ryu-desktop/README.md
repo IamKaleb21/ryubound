@@ -152,17 +152,24 @@ deleted; new backups go to `~/.local/share/ryubound/backups`.
 rom = "/games/Boundless Black 2.nds"
 sav = "/games/Boundless Black 2.sav"
 name = "Kesha"
+room = "K7Q2M9X4RT8P"
 host = true
 join = ""
 ```
 
+`room` is the room code both players type; it is left out when it is the default `boundless`, so
+older config files keep loading with that room. The launcher trims and validates it (3 to 32
+letters, digits, `-` or `_`); **Generate** makes a random 12-character code from an unambiguous
+alphabet, and the code is sent in `hello` and used in the room page URL.
 `host = true` means "Create room": the app hosts the relay on `0.0.0.0:7878` and shows the address
 friends type. `host = false` means "Join" and `join` holds their address (`192.168.1.5`,
-`host:port`, or a full `ws://…/ws`). `shared_world = false` turns the shared world off for new
+`host:port`, a full `ws://…/ws`, or `wss://ryubound.imkaleb.dpdns.org` for the public relay, which
+defaults to port 443). `shared_world = false` turns the shared world off for new
 sessions (it is on by default; the key is left out when true, so older config files keep loading
 with it on). The game always talks to the relay over `ws://127.0.0.1:7878/ws`
 when it hosts, so a session is the same code either way. The relay's own page (a browser tab,
-`http://<address>:7878/?room=boundless`) shows the same teams.
+`http://<address>:7878/?room=<code>` or `https://ryubound.imkaleb.dpdns.org/?room=<code>`) shows
+the same teams.
 
 ## Restyle the front
 
@@ -195,7 +202,7 @@ follows.
 | `index.html` | the two screens: `#launcher` and `#game` (canvas + `#panel`) |
 | `style.css` | the theme variables, then the layout |
 | `js/main.js` | boot, the screen switch, the layout hotkeys, the query switches (`?fixture=`, `?bench=`, `?png=`, `?layout=…`) |
-| `js/launcher.js` | the form, the native file dialog, Create room / Join, Play |
+| `js/launcher.js`, `js/room.js` | the form, the native file dialog, room code, Create room / Join, Play |
 | `js/game.js` | the WebGL2 canvas (one quad per screen), the frame socket, keys and touch, the numbers |
 | `js/layout.js` | where each screen goes and what a click on it means — pure, and tested |
 | `js/settings.js` | the layout menu: the popover, its controls, its keys |

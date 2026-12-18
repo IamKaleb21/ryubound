@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::limits::Limits;
+
 /// Identifier of one WebSocket connection.
 pub type ConnId = u64;
 
@@ -42,10 +44,17 @@ pub enum Reply {
 }
 
 /// Where the hub keeps the last state of every player.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Hub {
     rooms: BTreeMap<String, Room>,
     next_id: ConnId,
+    limits: Limits,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +63,8 @@ struct Room {
     states: BTreeMap<String, Value>,
     /// Live connections per player name (one player may open several tabs).
     online: BTreeMap<String, usize>,
+    /// Every live connection joined to the room, viewers included.
+    live: usize,
 }
 
 #[derive(Serialize)]
@@ -92,7 +103,21 @@ struct PosEnvelope<'a> {
 
 impl Hub {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(Limits::default())
+    }
+
+    /// A hub with the given limits (the server shares them with `Limits::default()` for LAN play).
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            rooms: BTreeMap::new(),
+            next_id: 0,
+            limits,
+        }
+    }
+
+    /// The limits this hub enforces.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// Allocate a connection handle. Ids are never reused.
@@ -152,17 +177,52 @@ impl Hub {
             }
         };
 
+        // Limits are checked before anything changes, so a rejected client leaves no trace.
+        let starting_room = self.rooms.get(room).is_none_or(|existing| existing.live == 0);
+        if starting_room {
+            let active = self
+                .rooms
+                .values()
+                .filter(|existing| existing.live > 0)
+                .count();
+            if active >= self.limits.max_rooms {
+                return vec![Reply::ToSender(error_text(&format!(
+                    "the relay is full: at most {} rooms can be active at once",
+                    self.limits.max_rooms
+                )))];
+            }
+        }
+        if let Some(name) = &player {
+            let online = self
+                .rooms
+                .get(room)
+                .map_or(0, |existing| existing.online.len());
+            let already_online = self
+                .rooms
+                .get(room)
+                .is_some_and(|existing| existing.online.contains_key(name));
+            if !already_online && online >= self.limits.max_players_per_room {
+                return vec![Reply::ToSender(error_text(&format!(
+                    "room is full: at most {} players can play in a room",
+                    self.limits.max_players_per_room
+                )))];
+            }
+        }
+
         client.room = Some(room.to_string());
         client.player = player.clone();
 
-        let became_online = match &player {
-            Some(name) => {
-                let room = self.rooms.entry(room.to_string()).or_default();
-                let count = room.online.entry(name.clone()).or_insert(0);
-                *count += 1;
-                *count == 1
+        let became_online = {
+            let entry = self.rooms.entry(room.to_string()).or_default();
+            entry.live += 1;
+            match &player {
+                Some(name) => {
+                    let count = entry.online.entry(name.clone()).or_insert(0);
+                    *count += 1;
+                    *count == 1
+                }
+                None => false,
             }
-            None => false,
         };
 
         let mut replies = Vec::new();
@@ -259,30 +319,33 @@ impl Hub {
 
     /// Forget a connection. Player state stays; presence is rebroadcast when it changes.
     pub fn leave(&mut self, client: &Client) -> Vec<Reply> {
-        let (Some(room), Some(player)) = (&client.room, &client.player) else {
+        let Some(room_name) = &client.room else {
             return Vec::new();
         };
 
-        let went_offline = match self.rooms.get_mut(room) {
-            Some(room) => match room.online.get_mut(player) {
-                Some(count) => {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        room.online.remove(player);
-                        true
-                    } else {
-                        false
-                    }
+        let mut went_offline = false;
+        let mut empty = false;
+        if let Some(room) = self.rooms.get_mut(room_name) {
+            room.live = room.live.saturating_sub(1);
+            if let Some(player) = &client.player
+                && let Some(count) = room.online.get_mut(player)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    room.online.remove(player);
+                    went_offline = true;
                 }
-                None => false,
-            },
-            None => false,
-        };
+            }
+            empty = room.live == 0 && room.states.is_empty();
+        }
+        if empty {
+            self.rooms.remove(room_name);
+        }
 
         if went_offline {
             vec![Reply::ToRoom {
-                room: room.clone(),
-                text: self.presence_text(room),
+                room: room_name.clone(),
+                text: self.presence_text(room_name),
             }]
         } else {
             Vec::new()
@@ -1010,6 +1073,154 @@ mod tests {
                 error_message(&replies).contains("pos requires an object"),
                 "{message}"
             );
+        }
+    }
+
+    fn limited(max_players_per_room: usize, max_rooms: usize) -> Hub {
+        Hub::with_limits(Limits {
+            max_players_per_room,
+            max_rooms,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn a_full_room_rejects_a_new_player_and_changes_nothing() {
+        let mut hub = limited(2, 64);
+        let mut ana = join(&mut hub, "r", "ana");
+        let _beto = join(&mut hub, "r", "beto");
+        let mut carlos = hub.connect();
+
+        let replies = hub.handle(
+            &mut carlos,
+            &json!({"type": "hello", "room": "r", "player": "carlos"}).to_string(),
+        );
+
+        let message = error_message(&replies);
+        assert!(message.contains("full"), "{message}");
+        assert!(message.contains('2'), "{message}");
+        assert_eq!(carlos.room, None, "the rejected client stays unjoined");
+        assert_eq!(
+            hub.online("r"),
+            vec!["ana".to_string(), "beto".to_string()]
+        );
+        assert_eq!(hub.last_state("r", "carlos"), None);
+        let replies = hub.handle(
+            &mut ana,
+            &json!({"type": "state", "zone": "A"}).to_string(),
+        );
+        assert_eq!(
+            snapshot(&replies)["players"],
+            json!({"ana": {"type": "state", "zone": "A"}}),
+            "the room still holds only the two players"
+        );
+    }
+
+    #[test]
+    fn a_player_already_in_a_full_room_can_open_another_tab() {
+        let mut hub = limited(2, 64);
+        join(&mut hub, "r", "ana");
+        join(&mut hub, "r", "beto");
+        let mut second = hub.connect();
+
+        let replies = hub.handle(
+            &mut second,
+            &json!({"type": "hello", "room": "r", "player": "ana"}).to_string(),
+        );
+
+        assert_eq!(second.room.as_deref(), Some("r"));
+        assert_eq!(snapshot(&replies)["room"], "r");
+        assert_eq!(hub.online("r"), vec!["ana".to_string(), "beto".to_string()]);
+    }
+
+    #[test]
+    fn a_room_freed_by_a_player_leave_accepts_a_new_player() {
+        let mut hub = limited(2, 64);
+        let _ana = join(&mut hub, "r", "ana");
+        let beto = join(&mut hub, "r", "beto");
+        hub.leave(&beto);
+        let mut carlos = hub.connect();
+
+        let replies = hub.handle(
+            &mut carlos,
+            &json!({"type": "hello", "room": "r", "player": "carlos"}).to_string(),
+        );
+
+        assert_eq!(carlos.room.as_deref(), Some("r"));
+        assert_eq!(snapshot(&replies)["players"], json!({}));
+        assert_eq!(
+            hub.online("r"),
+            vec!["ana".to_string(), "carlos".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_viewer_does_not_take_a_player_slot_in_a_full_room() {
+        let mut hub = limited(1, 64);
+        join(&mut hub, "r", "ana");
+        let mut viewer = hub.connect();
+
+        let replies = hub.handle(
+            &mut viewer,
+            &json!({"type": "hello", "room": "r"}).to_string(),
+        );
+
+        let parts = render(&replies);
+        assert_eq!(
+            parts[0].1,
+            json!({"type": "presence", "room": "r", "online": ["ana"]})
+        );
+        assert_eq!(viewer.room.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn the_room_limit_blocks_new_rooms_and_frees_when_one_empties() {
+        let mut hub = limited(8, 2);
+        let _ana = join(&mut hub, "one", "ana");
+        let beto = join(&mut hub, "two", "beto");
+        let mut carlos = hub.connect();
+
+        let replies = hub.handle(
+            &mut carlos,
+            &json!({"type": "hello", "room": "three", "player": "carlos"}).to_string(),
+        );
+        let message = error_message(&replies);
+        assert!(message.contains("full"), "{message}");
+        assert!(message.contains('2'), "{message}");
+        assert_eq!(carlos.room, None);
+
+        // An already active room still accepts players while the cap is reached.
+        let mut dave = hub.connect();
+        let replies = hub.handle(
+            &mut dave,
+            &json!({"type": "hello", "room": "one", "player": "dave"}).to_string(),
+        );
+        assert_eq!(snapshot(&replies)["room"], "one");
+
+        // Leaving an empty room frees its slot for a new room.
+        hub.leave(&beto);
+        let mut erin = hub.connect();
+        let replies = hub.handle(
+            &mut erin,
+            &json!({"type": "hello", "room": "three", "player": "erin"}).to_string(),
+        );
+        assert_eq!(snapshot(&replies)["room"], "three");
+        assert_eq!(erin.room.as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn any_room_id_is_accepted_and_nothing_restricts_characters() {
+        let mut hub = limited(8, 64);
+        let long = "z".repeat(100);
+        for room in ["a/b?c=d", "ñandú room", long.as_str()] {
+            let mut client = hub.connect();
+            let replies = hub.handle(
+                &mut client,
+                &json!({"type": "hello", "room": room, "player": "p"}).to_string(),
+            );
+            let snap = snapshot(&replies);
+            assert_eq!(snap["room"], room);
+            assert_eq!(client.room.as_deref(), Some(room));
         }
     }
 

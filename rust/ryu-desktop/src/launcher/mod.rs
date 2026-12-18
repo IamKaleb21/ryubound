@@ -11,6 +11,7 @@ pub mod launch;
 pub mod netip;
 pub mod relay;
 pub mod rom;
+pub mod room;
 pub mod session;
 
 /// Scratch directories for tests: under the system temp dir, removed on drop.

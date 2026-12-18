@@ -8,7 +8,7 @@ A member of the `rust/` Cargo workspace (edition 2024). GPL-3.0-or-later.
 ## Run
 
 ```bash
-cargo run --release                 # listens on 0.0.0.0:7878
+cargo run --release                 # listens on 0.0.0.0:7878 (or $RYU_RELAY_BIND)
 cargo run --release -- --bind 127.0.0.1:9000
 ```
 
@@ -19,11 +19,44 @@ http://localhost:7878/?room=main
 ```
 
 The page is embedded in the binary (`static/index.html` via `include_str!`), so the relay is a single executable.
-`GET /` serves it and `GET /ws` is the WebSocket.
+`GET /` serves it and `GET /ws` is the WebSocket. The page is static and the relay has no room listing
+endpoint: a room is only reached by knowing its `?room=<code>` / its `hello` room id, so the room
+code is what protects it.
+
+## Limits
+
+For a publicly exposed relay every bound can be configured by environment variable; the defaults
+stay generous for LAN play. Invalid values refuse to start with a message naming the variable.
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `RYU_RELAY_MAX_PLAYERS` | `8` | named players online in one room (a second tab of a player already there is allowed) |
+| `RYU_RELAY_MAX_ROOMS` | `64` | active rooms at once (a room counts while at least one connection is joined; an empty room with no stored state is dropped on leave) |
+| `RYU_RELAY_MAX_CONNECTIONS` | `128` | concurrent WebSocket connections overall |
+| `RYU_RELAY_MAX_CONNECTIONS_PER_IP` | `16` | concurrent connections from one client IP |
+| `RYU_RELAY_HELLO_TIMEOUT_SECS` | `10` | seconds a new socket has to send `hello` |
+| `RYU_RELAY_IDLE_TIMEOUT_SECS` | `120` | seconds a joined connection may stay silent (a desktop client pings every 15 s, so it stays alive) |
+| `RYU_RELAY_TRUST_PROXY` | `false` | use `CF-Connecting-IP` / the first `X-Forwarded-For` address as the client IP; leave off unless a trusted proxy (Cloudflare + Traefik) is in front |
+| `RYU_RELAY_BIND` | `0.0.0.0:7878` | listen address when `--bind` is not given |
+
+The client IP for the per-IP cap is always the socket peer unless `RYU_RELAY_TRUST_PROXY` is enabled;
+spoofed forwarding headers are ignored otherwise. Every limit violation is answered with the normal
+error envelope (`{"type": "error", "message": "..."}`), which the desktop Binder shows, and the
+socket is closed. Rooms are never enumerated by the relay; any non-empty room id is accepted.
+
+## Deploy
+
+`deploy/` holds the multi-stage `Dockerfile` (build context `rust/`), the VPS `compose.yml` with the
+Traefik labels (Host `ryubound.imkaleb.dpdns.org`, `websecure`, `letsencrypt`, Cloudflare-only
+`ipallowlist`, external `dokploy-network`, no published ports) and the deploy notes, including how
+players Join `wss://ryubound.imkaleb.dpdns.org` with a room code. See `deploy/README.md`.
 
 ## Protocol
 
 A client sends `hello` first, then any number of `state` messages. Everything is a JSON object with a `type`.
+The `room` is any non-empty id; the desktop launcher sends its room code (the default is `boundless`)
+and the relay never lists rooms. A room holds at most the players limit and the relay holds at most
+the room/connection limits (see [Limits](#limits)).
 
 Player joining a room:
 
@@ -111,15 +144,17 @@ the connection stays open:
 
 `/?room=<id>` connects as a viewer and renders one card per player: level, HP bar, `dead` marked as a greyed crossed
 out row (a `†` in the slot), `zone`, `badges`, and whether the player is online. Missing fields render as `—`.
-Deaths are never linked between players: each player's `dead` flags are shown exactly as sent.
+Deaths are never linked between players: each player's `dead` flags are shown exactly as sent. The page is
+one static HTML file and never lists rooms; without the room code it has nothing to show.
 
 ## Tests
 
 ```bash
-cargo test                            # room unit tests + WebSocket integration tests
+cargo test                            # limits/room unit tests + WebSocket integration tests
 cargo clippy --all-targets -- -D warnings
 ```
 
-`src/room.rs` is the pure hub (rooms, hello/state, snapshots, presence) with no I/O. `tests/relay.rs` starts the real
-server on an ephemeral port and drives two clients with `tokio-tungstenite`, proving that a second player's state
-reaches the first one.
+`src/room.rs` is the pure hub (rooms, hello/state, snapshots, presence) with no I/O; `src/limits.rs` holds the
+bounds and their env parsing. `tests/relay.rs` starts the real server on an ephemeral port and drives clients with
+`tokio-tungstenite`, proving state/presence/pos/to, the room and connection limits, the trusted-proxy header rule,
+the hello/idle deadlines and that the page never lists rooms.

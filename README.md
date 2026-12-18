@@ -9,15 +9,18 @@ Rust: no Electron, no Node, no bundler.
 
 ## Features
 
-- **One window**: the launcher (ROM, save, name, Create room / Join), the game, and the Binder
-  panel around it. The front end is plain HTML, CSS and ES modules, so it can be restyled without
-  a build step.
+- **One window**: the launcher (ROM, save, name, room code, Create room / Join), the game, and the
+  Binder panel around it. The front end is plain HTML, CSS and ES modules, so it can be restyled
+  without a build step.
 - **The Binder**: trainer card, party (level, HP, types, ability, nature, moves, held item,
   fainted marks), the current place and badges, the next level cap, and the battle spread with
   move effectiveness and catch odds.
-- **Play together**: one player creates a room; the app hosts a small WebSocket relay
-  (`rust/ryu-relay`) and shows the address friends type. Everyone's party, place, badges and
-  battle state show up on the room's pages, and friends can watch in a browser too.
+- **Play together**: both players enter the same room code (Generate makes a random one) and either
+  join a friend's room over the internet at `wss://ryubound.imkaleb.dpdns.org`, or one player picks
+  Create room so the app hosts a small WebSocket relay (`rust/ryu-relay`) on the local network and
+  shows the address friends type. Everyone's party, place, badges and battle state show up on the
+  room's pages, and friends can watch in a browser too. The relay never lists rooms; without the
+  code nobody can see or join a room (deploy notes: `rust/ryu-relay/deploy/README.md`).
 - **Save safety**: a timestamped copy of the `.sav` is written before every session, and the save
   is written back atomically while playing and on exit.
 - **Display options**: vertical, horizontal or hybrid screen layouts, integer scaling, filtering,
@@ -62,7 +65,8 @@ to `feat/windows` and from **Actions → Windows build → Run workflow**):
    older Windows, install it from
    <https://developer.microsoft.com/microsoft-edge/webview2/>.
 4. On the launcher pick your Boundless Black 2 ROM (`.nds`) and your save (`.sav`), or **New
-   game**; enter your name, choose Create room or Join, and press **Play**.
+   game**; enter your name and the room code (Generate makes one to share), choose Create room or
+   Join (the public relay is `wss://ryubound.imkaleb.dpdns.org`), and press **Play**.
 
 The zip contains no ROM, BIOS, save or user data. The emulator core
 (`melondsds_libretro.dll`, from the [JesseTG/melonds-ds](https://github.com/JesseTG/melonds-ds)
@@ -107,8 +111,11 @@ The relay and the front-end tests build and run on their own:
 
 ```sh
 cd rust/ryu-relay && cargo run --release        # http://localhost:7878/?room=main
-cd rust/ryu-desktop/frontend && node --test     # the panel and layout rules
+cd rust/ryu-desktop/frontend && node --test     # the room code, panel and layout rules
 ```
+
+The relay's limits and room-code behaviour are documented in `rust/ryu-relay/README.md`; the
+Dockerfile, compose file and VPS notes are in `rust/ryu-relay/deploy/`.
 
 The direct spike mode skips the launcher:
 

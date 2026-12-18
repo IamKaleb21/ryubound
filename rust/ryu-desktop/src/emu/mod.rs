@@ -147,7 +147,8 @@ fn relay_from_env(player: &str) -> Option<net::RelayConfig> {
         .filter(|url| !url.is_empty())?;
     Some(net::RelayConfig {
         url,
-        room: std::env::var("RYU_ROOM").unwrap_or_else(|_| "boundless".into()),
+        room: std::env::var("RYU_ROOM")
+            .unwrap_or_else(|_| crate::launcher::room::DEFAULT.into()),
         player: std::env::var("RYU_PLAYER").unwrap_or_else(|_| player.to_string()),
     })
 }

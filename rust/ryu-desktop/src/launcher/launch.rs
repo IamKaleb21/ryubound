@@ -13,6 +13,8 @@ pub struct Play {
     pub rom: PathBuf,
     pub sav: Option<PathBuf>,
     pub name: String,
+    /// The room both players meet in (trimmed, validated).
+    pub room: String,
     /// The relay this session talks to (always `Some`: hosting uses `127.0.0.1`).
     pub relay_url: String,
     /// `true` when this machine also hosts the relay.
@@ -44,6 +46,8 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
         return Err("Enter your name.".to_string());
     }
 
+    let room = super::room::validate(&cfg.room)?;
+
     let sav = match &cfg.sav {
         Some(sav) => {
             if !sav.is_file() {
@@ -57,7 +61,7 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
     let relay_url = if cfg.host {
         host_relay_url(addr::DEFAULT_PORT)
     } else {
-        addr::parse(&cfg.join)?.url
+        addr::parse(&cfg.join, &room)?.url
     };
 
     Ok(Play {
@@ -65,6 +69,7 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
         rom: rom_path,
         sav,
         name,
+        room,
         relay_url,
         host: cfg.host,
         backup_dir: backup_dir.to_path_buf(),
@@ -74,12 +79,13 @@ pub fn plan(cfg: &Config, core: &Path, backup_dir: &Path) -> Result<Play, String
 
 /// The Teams page for the current form: the host's page, or the friend's.
 pub fn teams_page(cfg: &Config) -> String {
+    let room = super::room::validate(&cfg.room).unwrap_or_else(|_| super::room::DEFAULT.to_string());
     if !cfg.host
-        && let Ok(friend) = addr::parse(&cfg.join)
+        && let Ok(friend) = addr::parse(&cfg.join, &room)
     {
         return friend.page;
     }
-    addr::page("localhost", addr::DEFAULT_PORT)
+    addr::page("localhost", addr::DEFAULT_PORT, &room)
 }
 
 #[cfg(test)]
@@ -96,6 +102,7 @@ mod tests {
             rom: Some(rom_path),
             sav: None,
             name: "Misty".to_string(),
+            room: "boundless".to_string(),
             host: true,
             join: String::new(),
             shared_world: true,
@@ -224,6 +231,54 @@ mod tests {
             teams_page(&config),
             "http://192.168.1.5:8000/?room=boundless"
         );
+    }
+
+    #[test]
+    fn a_custom_room_flows_into_the_plan_and_the_page_url() {
+        let dir = TempDir::new("plan-room");
+        let (mut config, core) = form(&dir);
+        config.room = "  K7Q2M9X4RT8P ".to_string();
+        let play = plan(&config, &core, &backup(&dir)).expect("plan");
+        assert_eq!(play.room, "K7Q2M9X4RT8P");
+        assert_eq!(
+            teams_page(&config),
+            "http://localhost:7878/?room=K7Q2M9X4RT8P"
+        );
+        config.host = false;
+        config.join = "192.168.1.5:8000".to_string();
+        assert_eq!(
+            teams_page(&config),
+            "http://192.168.1.5:8000/?room=K7Q2M9X4RT8P"
+        );
+    }
+
+    #[test]
+    fn an_invalid_room_code_is_refused_before_play() {
+        let dir = TempDir::new("plan-bad-room");
+        let (mut config, core) = form(&dir);
+        config.room = "   ".to_string();
+        assert_eq!(
+            plan(&config, &core, &backup(&dir)).unwrap_err(),
+            "Enter a room code."
+        );
+        config.room = "room name".to_string();
+        assert_eq!(
+            plan(&config, &core, &backup(&dir)).unwrap_err(),
+            "Room code can only use letters, digits, - and _."
+        );
+        config.room = "ab".to_string();
+        assert_eq!(
+            plan(&config, &core, &backup(&dir)).unwrap_err(),
+            "Room code must be 3 to 32 characters long."
+        );
+    }
+
+    #[test]
+    fn an_invalid_room_falls_back_to_the_default_for_the_page_link() {
+        let dir = TempDir::new("plan-bad-room-page");
+        let (mut config, _core) = form(&dir);
+        config.room = "bad room!".to_string();
+        assert_eq!(teams_page(&config), "http://localhost:7878/?room=boundless");
     }
 
     #[test]

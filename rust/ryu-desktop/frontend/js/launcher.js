@@ -1,6 +1,7 @@
 // The launcher screen: the remembered form, the native file dialogs, the room and the Play button.
 
 import { api } from './api.js';
+import { DEFAULT_ROOM, validateRoom } from './room.js';
 
 const ROM_FILTER = [{ name: 'Nintendo DS ROM', extensions: ['nds'] }];
 const SAV_FILTER = [{ name: 'Battery save', extensions: ['sav'] }];
@@ -19,6 +20,8 @@ export function createLauncher({ onPlay }) {
     savNew: document.getElementById('sav-new'),
     savPath: document.getElementById('sav-path'),
     name: document.getElementById('name'),
+    room: document.getElementById('room'),
+    roomGenerate: document.getElementById('room-generate'),
     hostRow: document.getElementById('host-row'),
     joinRow: document.getElementById('join-row'),
     modeSwitch: document.getElementById('mode-switch'),
@@ -35,7 +38,7 @@ export function createLauncher({ onPlay }) {
     status: document.getElementById('status'),
   };
 
-  const form = { rom: null, sav: null, name: '', host: true, join: '' };
+  const form = { rom: null, sav: null, name: '', room: DEFAULT_ROOM, host: true, join: '' };
   let romName = 'Boundless Black 2';
   let romCode = 'IMWE';
   let info = null;
@@ -49,14 +52,16 @@ export function createLauncher({ onPlay }) {
       rom: info.config.rom,
       sav: info.config.sav,
       name: info.config.name,
+      room: info.config.room || DEFAULT_ROOM,
       host: info.config.host,
       join: info.config.join,
     });
     el.name.value = form.name;
+    el.room.value = form.room;
     el.join.value = form.join;
     el.configPath.textContent = info.config_path;
     el.backupPath.textContent = info.backup_dir;
-    el.roomPage.textContent = info.room_page || 'http://localhost:7878/?room=boundless';
+    updateRoomPage();
     el.backupNote.textContent =
       `A copy of the save is kept in ${info.backup_dir} before every session — there is no undo in the game.`;
     el.romHint.textContent = `Only ${romName} (game code ${romCode}) is accepted.`;
@@ -89,6 +94,23 @@ export function createLauncher({ onPlay }) {
 
   function save() {
     api.remember({ ...form }).catch((err) => console.error('remember', err));
+  }
+
+  /** The room page in the footer follows the room code the form holds now. */
+  function updateRoomPage() {
+    const base = (info && info.room_page) || `http://localhost:7878/?room=${DEFAULT_ROOM}`;
+    const room = form.room.trim();
+    if (!room) {
+      el.roomPage.textContent = base;
+      return;
+    }
+    try {
+      const url = new URL(base);
+      url.searchParams.set('room', room);
+      el.roomPage.textContent = url.toString();
+    } catch {
+      el.roomPage.textContent = base;
+    }
   }
 
   function say(text, kind = '') {
@@ -149,6 +171,25 @@ export function createLauncher({ onPlay }) {
   });
   el.join.addEventListener('change', save);
 
+  el.room.addEventListener('input', () => {
+    form.room = el.room.value;
+    updateRoomPage();
+  });
+  el.room.addEventListener('change', save);
+
+  el.roomGenerate.addEventListener('click', async () => {
+    try {
+      form.room = await api.generateRoom();
+    } catch (err) {
+      say(String(err), 'error');
+      return;
+    }
+    el.room.value = form.room;
+    updateRoomPage();
+    save();
+    say('Room code generated — share it with your friend.', 'ok');
+  });
+
   for (const radio of document.querySelectorAll('input[name="mode"]')) {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
@@ -191,6 +232,15 @@ export function createLauncher({ onPlay }) {
       el.name.focus();
       return;
     }
+    const room = validateRoom(el.room.value);
+    if (room.error) {
+      say(room.error, 'error');
+      el.room.focus();
+      return;
+    }
+    form.room = room.value;
+    el.room.value = form.room;
+    updateRoomPage();
     if (!form.host && !form.join) {
       say("Enter your friend's address, or create a room instead.", 'error');
       el.join.focus();
