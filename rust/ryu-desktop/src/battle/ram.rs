@@ -57,6 +57,23 @@ pub const RING_SLOT_SIZE: u32 = 128;
 pub const RING_BYTES: usize = (RING_SLOTS * RING_SLOT_SIZE) as usize;
 /// One NetSystem packet in the rings.
 pub const PACKET_SIZE: usize = 100;
+/// The game's NetSystem receive ring capacity in bytes: the literal `0xC0` at
+/// `sNetSystem + 0x4C + netId*0x10 + 4` in every dump. Its push helper (`0x0203DFD0`) requires
+/// `free > size` before copying a packet payload in, otherwise it sets the connection error flag
+/// (`sNetSystem+0x1E9`).
+pub const NET_RECV_RING_BYTES: usize = 192;
+/// Most packet payload bytes that may be handed to the game in one emulated frame: the strict
+/// `free > size` check leaves one byte of headroom below the ring capacity.
+pub const RECV_RING_FRAME_BUDGET: usize = NET_RECV_RING_BYTES - 1;
+
+/// The payload bytes the game pushes into its receive ring for `packet`: the packet's size byte
+/// plus `0xFF` when the long-payload flag (bit 3 of the flags byte) is set — the same size math
+/// as the game's recv callback (`0x203F3C0`). Observed long party-sync fragments (`0xC02`) are
+/// 93 bytes with flags 2; the largest packet seen in captures is 93 bytes.
+#[must_use]
+pub fn packet_recv_bytes(packet: &[u8; PACKET_SIZE]) -> usize {
+    usize::from(packet[2]) + if packet[4] & 0x08 != 0 { 0xff } else { 0 }
+}
 
 /// Event-push hook stub `stub4d.s` / `stub4d.bin`.
 pub const EV_STUB_ADDR: u32 = 0x023F_D000;
@@ -607,12 +624,46 @@ pub fn in_ring_room(ram: &[u8]) -> u32 {
 
 /// Take from the front of `queue` (in sequence order) as many packets as the IN ring has room
 /// for, and return their writes. The rest stays queued for a later frame.
-pub fn take_deliverable(ram: &[u8], queue: &mut Vec<(u32, [u8; PACKET_SIZE])>) -> Vec<RamWrite> {
+///
+/// `remaining_bytes` is this frame's budget of the game's receive ring; the caller refills it
+/// once per emulated frame. It is decremented by [`packet_recv_bytes`] for each packet taken.
+pub fn take_deliverable(
+    ram: &[u8],
+    queue: &mut Vec<(u32, [u8; PACKET_SIZE])>,
+    remaining_bytes: &mut usize,
+) -> Vec<RamWrite> {
     let room = (in_ring_room(ram) as usize).min(queue.len());
     if room == 0 {
         return Vec::new();
     }
-    let batch: Vec<_> = queue.drain(..room).collect();
+    let mut take = 0usize;
+    let mut used = 0usize;
+    for (_, packet) in queue.iter().take(room) {
+        let bytes = packet_recv_bytes(packet);
+        if used + bytes <= *remaining_bytes {
+            used += bytes;
+            take += 1;
+        } else if take == 0
+            && bytes > RECV_RING_FRAME_BUDGET
+            && *remaining_bytes == RECV_RING_FRAME_BUDGET
+        {
+            // The head alone exceeds the whole frame budget. No observed battle packet is that
+            // large; withholding it forever would block every later packet, so hand it to the
+            // game alone on this otherwise empty frame instead. The game's strict ring check
+            // (`free > size`) then reports the connection error rather than the link stalling
+            // silently with a growing queue.
+            used = bytes;
+            take = 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    if take == 0 {
+        return Vec::new();
+    }
+    *remaining_bytes = (*remaining_bytes).saturating_sub(used);
+    let batch: Vec<_> = queue.drain(..take).collect();
     in_ring_writes(&batch)
 }
 
@@ -1022,22 +1073,166 @@ mod tests {
         let mut ram = vec![0u8; RAM_LEN];
         let mut queue: Vec<(u32, [u8; PACKET_SIZE])> = (0..20).map(|seq| (seq, packet(seq))).collect();
         assert_eq!(in_ring_room(&ram), RING_SLOTS);
-        let writes = take_deliverable(&ram, &mut queue);
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
         apply(&mut ram, &writes);
         assert_eq!(get32(&ram, IN_SEQ_ADDR), 16, "only what fits");
         assert_eq!(queue.len(), 4, "the rest waits");
         assert_eq!(in_ring_room(&ram), 0);
-        assert!(take_deliverable(&ram, &mut queue).is_empty(), "no room: nothing written");
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        assert!(
+            take_deliverable(&ram, &mut queue, &mut budget).is_empty(),
+            "no room: nothing written"
+        );
         // The game read 10 of them: 10 slots are free again.
         put32(&mut ram, IN_READ_ADDR, 10);
         assert_eq!(in_ring_room(&ram), 10);
-        let writes = take_deliverable(&ram, &mut queue);
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
         apply(&mut ram, &writes);
         assert_eq!(get32(&ram, IN_SEQ_ADDR), 20);
         assert!(queue.is_empty());
         // Seq 16..19 went to slots 0..3 (already read); slots 10..15 still hold 10..15 unread.
         assert_eq!(ram[off(IN_RING_ADDR)], 16);
         assert_eq!(ram[off(IN_RING_ADDR + 10 * RING_SLOT_SIZE)], 10);
+    }
+
+    fn sized_packet(seq: u32, size: u8, flags: u8) -> [u8; PACKET_SIZE] {
+        let mut packet = [0u8; PACKET_SIZE];
+        packet[0] = seq as u8;
+        packet[2] = size;
+        packet[4] = flags;
+        packet
+    }
+
+    fn in_slot(ram: &[u8], seq: u32) -> [u8; PACKET_SIZE] {
+        let at = off(IN_RING_ADDR + (seq % RING_SLOTS) * RING_SLOT_SIZE);
+        ram[at..at + PACKET_SIZE].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_frames_recv_budget_fits_two_93_byte_fragments_and_keeps_the_third_queued() {
+        // The bug: 3 x 93-byte party-sync fragments = 279 B in one frame exceeded the game's
+        // 192-byte receive ring (free > size), so the game raised its connection error. 2 x 93 =
+        // 186 fits; the third waits for the next frame's fresh budget.
+        assert_eq!(NET_RECV_RING_BYTES, 192);
+        assert_eq!(RECV_RING_FRAME_BUDGET, 191);
+        let long = |seq| sized_packet(seq, 93, 2);
+        let mut ram = vec![0u8; RAM_LEN];
+        let mut queue: Vec<(u32, [u8; PACKET_SIZE])> = (0..3).map(|seq| (seq, long(seq))).collect();
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 2, "two fragments delivered");
+        assert_eq!(queue, vec![(2, long(2))], "the third stays queued, in order");
+        assert_eq!(budget, RECV_RING_FRAME_BUDGET - 186);
+        assert_eq!(in_slot(&ram, 0), long(0));
+        assert_eq!(in_slot(&ram, 1), long(1));
+        assert!(ram[off(IN_RING_ADDR + 2 * RING_SLOT_SIZE)..off(IN_RING_ADDR + 2 * RING_SLOT_SIZE) + PACKET_SIZE]
+            .iter()
+            .all(|b| *b == 0), "slot 2 untouched");
+
+        // Next frame with a fresh budget takes the third.
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 3);
+        assert!(queue.is_empty());
+        assert_eq!(in_slot(&ram, 2), long(2));
+        assert_eq!(budget, RECV_RING_FRAME_BUDGET - 93);
+    }
+
+    #[test]
+    fn a_mixed_burst_fits_exactly_and_preserves_sequence_order() {
+        let mut ram = vec![0u8; RAM_LEN];
+        let packets = vec![
+            (0, sized_packet(0, 93, 2)),
+            (1, sized_packet(1, 5, 1)),
+            (2, sized_packet(2, 93, 2)),
+            (3, sized_packet(3, 5, 1)),
+        ];
+        let mut queue = packets.clone();
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        // 93 + 5 + 93 = 191 exactly fills the frame; the fourth packet waits.
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 3);
+        assert_eq!(queue, vec![packets[3]]);
+        assert_eq!(budget, 0);
+        for (seq, packet) in packets.iter().take(3) {
+            assert_eq!(in_slot(&ram, *seq), *packet, "packet {seq} in order");
+        }
+
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 4);
+        assert!(queue.is_empty());
+        assert_eq!(in_slot(&ram, 3), packets[3].1);
+    }
+
+    #[test]
+    fn the_slot_limit_and_the_byte_budget_hold_together() {
+        // Enough slots, not enough bytes: 20-byte packets stop at 9 (180 B <= 191).
+        let packet = |seq| sized_packet(seq, 20, 0);
+        let mut ram = vec![0u8; RAM_LEN];
+        let mut queue: Vec<_> = (0..20).map(|seq| (seq, packet(seq))).collect();
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 9);
+        assert_eq!(queue.len(), 11);
+        assert_eq!(in_ring_room(&ram), RING_SLOTS - 9);
+        assert_eq!(budget, RECV_RING_FRAME_BUDGET - 180);
+
+        // Enough bytes, not enough slots: small packets stop at the 16-slot ring.
+        let small = |seq| sized_packet(seq, 5, 0);
+        let mut ram = vec![0u8; RAM_LEN];
+        let mut queue: Vec<_> = (0..20).map(|seq| (seq, small(seq))).collect();
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 16, "only 16 slots");
+        assert_eq!(queue.len(), 4);
+        assert_eq!(budget, RECV_RING_FRAME_BUDGET - 16 * 5);
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        assert!(take_deliverable(&ram, &mut queue, &mut budget).is_empty());
+    }
+
+    #[test]
+    fn an_oversized_head_is_delivered_alone_instead_of_wedging_the_queue() {
+        // No observed battle packet exceeds 93 bytes. If one ever did (long flag plus a size byte
+        // over 191), withholding it forever would block every later packet; deliver it alone on
+        // an otherwise empty frame instead, so the game reports its connection error rather than
+        // the link stalling silently with a growing queue.
+        let mut ram = vec![0u8; RAM_LEN];
+        let oversized = sized_packet(0, 0x20, 0x08); // 0x20 + 0xff = 287 bytes
+        assert!(packet_recv_bytes(&oversized) > RECV_RING_FRAME_BUDGET);
+        let next = sized_packet(1, 5, 0);
+        let mut queue = vec![(0, oversized), (1, next)];
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 1, "only the oversized head");
+        assert_eq!(queue, vec![(1, next)]);
+        assert_eq!(budget, 0, "no budget left this frame");
+        assert_eq!(in_slot(&ram, 0), oversized);
+
+        // The packet behind it waits for the next frame, in order.
+        let mut budget = RECV_RING_FRAME_BUDGET;
+        let writes = take_deliverable(&ram, &mut queue, &mut budget);
+        apply(&mut ram, &writes);
+        assert_eq!(get32(&ram, IN_SEQ_ADDR), 2);
+        assert!(queue.is_empty());
+        assert_eq!(in_slot(&ram, 1), next);
+    }
+
+    #[test]
+    fn the_payload_bytes_follow_the_games_size_byte_and_long_flag() {
+        assert_eq!(packet_recv_bytes(&sized_packet(0, 93, 2)), 93);
+        assert_eq!(packet_recv_bytes(&sized_packet(0, 5, 1)), 5);
+        assert_eq!(packet_recv_bytes(&sized_packet(0, 0x20, 0x08)), 0x20 + 0xff);
+        assert_eq!(packet_recv_bytes(&sized_packet(0, 0, 0)), 0);
     }
 
     #[test]

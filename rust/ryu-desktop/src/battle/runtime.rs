@@ -44,6 +44,10 @@ pub struct BattleRuntime {
     out_lost: bool,
     in_ring: InRing,
     ready_in: Vec<(u32, [u8; PACKET_SIZE])>,
+    /// Remaining receive-ring byte budget for the current emulated frame.
+    in_bytes_remaining: usize,
+    /// The emulated frame the byte budget was last refilled for (paused ticks keep it).
+    in_budget_frame: Option<u64>,
     pages_seen: u64,
     was_active: bool,
 }
@@ -84,6 +88,8 @@ impl BattleRuntime {
             out_lost: false,
             in_ring: InRing::new(),
             ready_in: Vec::new(),
+            in_bytes_remaining: ram::RECV_RING_FRAME_BUDGET,
+            in_budget_frame: None,
             pages_seen: 0,
             was_active: false,
         }
@@ -143,7 +149,11 @@ impl BattleRuntime {
         }
         let writes = {
             let view = ram_view(emu);
-            ram::take_deliverable(view.data, &mut self.ready_in)
+            ram::take_deliverable(
+                view.data,
+                &mut self.ready_in,
+                &mut self.in_bytes_remaining,
+            )
         };
         for write in writes {
             if let Err(err) = write_ram(emu, write.addr, &write.bytes) {
@@ -223,6 +233,7 @@ impl BattleRuntime {
                             self.out_last = 0;
                             self.in_ring = InRing::new();
                             self.ready_in.clear();
+                            self.in_bytes_remaining = ram::RECV_RING_FRAME_BUDGET;
                             eprintln!(
                                 "battle: pre-event writes in place for {} (netId {}, field task hook at 0x{slot:08X})",
                                 self.player,
@@ -313,6 +324,13 @@ impl BattleRuntime {
         frame: u64,
         friend_present: &dyn Fn(&str) -> bool,
     ) {
+        // One pump runs per emulated frame; refill the game's receive-ring byte budget here. A
+        // paused tick keeps the frame number unchanged and does not refill, so packets held while
+        // paused still fit one poll when the game resumes.
+        if self.in_budget_frame != Some(frame) {
+            self.in_budget_frame = Some(frame);
+            self.in_bytes_remaining = ram::RECV_RING_FRAME_BUDGET;
+        }
         let mut pending_packets: Vec<(u32, [u8; PACKET_SIZE])> = Vec::new();
         for text in relay_texts {
             match net::classify_incoming(text) {
@@ -482,6 +500,8 @@ impl BattleRuntime {
             self.out_last = 0;
             self.in_ring = InRing::new();
             self.ready_in.clear();
+            self.in_bytes_remaining = ram::RECV_RING_FRAME_BUDGET;
+            self.in_budget_frame = None;
         }
         self.was_active = active;
 
