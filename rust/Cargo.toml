@@ -1,3 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["ryu-core", "ryu-relay", "ryu-desktop"]
+exclude = ["vendor"]
+
+# retro-rs 0.7.1 assumes the libretro C enums are u32, which bindgen produces on Linux; on MSVC they
+# are i32 and the crate does not compile. vendor/retro-rs is 0.7.1 with casts at those spots.
+[patch.crates-io]
+retro-rs = { path = "vendor/retro-rs" }
