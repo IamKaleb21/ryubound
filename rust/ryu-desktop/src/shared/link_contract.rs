@@ -70,6 +70,12 @@ pub fn read_offer_record_from_path(path: &Path, index: usize) -> Result<OfferRec
     Ok(OfferRecord { species, trainer_id: offer.tid_low16 })
 }
 
+/// The trainer display name the ROM's trade offer record `index` gives the in-game animation
+/// (its `trainer_message` in `TEXT_BANK_TRADE_NAMES`), read from the source ROM file.
+pub fn read_trainer_name_from_path(path: &Path, index: usize) -> Result<String, String> {
+    ryu_core::world::link::trade_trainer_name_from_file(path, index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

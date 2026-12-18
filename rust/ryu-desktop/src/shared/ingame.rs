@@ -358,7 +358,8 @@ pub enum GameEffect {
     /// Cancel the trade before prepare (step 1's cancel rules still apply).
     Cancel { id: String },
     /// VAR_GO=1 was written: start overwriting the received copies with the committed bytes.
-    BeginInject { id: String, slot: u8 },
+    /// `friend` is the partner whose display name the game's trade animation names.
+    BeginInject { id: String, slot: u8, friend: String },
     /// The script ended: verify the party slot (or fall back to the executor raw write).
     Verify { id: String, slot: u8 },
     /// The link menu chose Combatir: stop trading and let the battle bridge take the waiting
@@ -659,15 +660,17 @@ impl GameBridge {
                     return vec![GameEffect::SetGo(VAR_GO_CANCEL), GameEffect::Release { id }];
                 }
                 if trade.committed {
+                    let begin = GameEffect::BeginInject {
+                        id: id.clone(),
+                        slot,
+                        friend: friend.clone(),
+                    };
                     self.state = BridgeState::Trading {
                         friend,
                         slot,
-                        trade_id: id.clone(),
+                        trade_id: id,
                     };
-                    return vec![
-                        GameEffect::SetGo(VAR_GO_TRADE),
-                        GameEffect::BeginInject { id, slot },
-                    ];
+                    return vec![GameEffect::SetGo(VAR_GO_TRADE), begin];
                 }
                 if !obs.friend_present || frame.saturating_sub(since) >= WAIT_TIMEOUT_FRAMES {
                     let mut effects = vec![GameEffect::SetGo(VAR_GO_CANCEL)];
@@ -796,6 +799,213 @@ fn u32_ram(ram: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([ram[at], ram[at + 1], ram[at + 2], ram[at + 3]])
 }
 
+/// A `PlayerInfo.name[8]` field holds at most 7 UTF-16 code units plus a `0xFFFF` terminator
+/// (the game's `wcharsncpy(..., 8)`).
+pub const PARTNER_NAME_UNITS: usize = 7;
+
+/// Frames after VAR_GO=1 before the friend's name is written into the trade trainer: after the
+/// game's `InitSide` branch (frames 49-60 in the spike) and before `ShowMessage` copies the
+/// partner into the wordSet (frames ~960-1020).
+pub const TRAINER_NAME_WRITE_FRAMES: u64 = 120;
+
+/// Encode `name` into the game's 8-unit UTF-16 trainer name field: at most 7 code units
+/// (never splitting a surrogate pair), U+FFFF/U+FFFE/U+F000 stripped, at least one unit left,
+/// then a `0xFFFF` terminator and `0xFFFF` padding. `None` when nothing usable remains.
+#[must_use]
+pub fn encode_partner_name(name: &str) -> Option<[u16; 8]> {
+    let mut field = [0xffffu16; 8];
+    let mut len = 0usize;
+    for c in name.chars() {
+        let mut buf = [0u16; 2];
+        let encoded = c.encode_utf16(&mut buf);
+        if encoded
+            .iter()
+            .any(|&unit| matches!(unit, 0xffff | 0xfffe | 0xf000))
+        {
+            continue;
+        }
+        if len + encoded.len() > PARTNER_NAME_UNITS {
+            break;
+        }
+        field[len..len + encoded.len()].copy_from_slice(encoded);
+        len += encoded.len();
+    }
+    if len == 0 {
+        return None;
+    }
+    // The remaining slots stay `0xFFFF`: the terminator at `len` and the padding after it.
+    Some(field)
+}
+
+/// The primary and shadow party byte ranges in main RAM, from the party block pointer.
+fn party_ranges(ram: &[u8]) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    let ptr_at = (PTY_PTR_ADDR - DS_RAM_START) as usize;
+    if ptr_at + 4 > ram.len() {
+        return ranges;
+    }
+    let ptr = u32_ram(ram, ptr_at);
+    if (DS_RAM_START..DS_RAM_END).contains(&ptr) {
+        for offset in [PARTY_PRIMARY_OFFSET, PARTY_SHADOW_OFFSET] {
+            if let Some(start) = ptr.checked_add(offset)
+                && let Some(end) = start.checked_add(ram::PARTY_SLOT_LEN as u32 * 6)
+            {
+                ranges.push((start, end));
+            }
+        }
+    }
+    ranges
+}
+
+/// Bytes of the `PlayerInfo.name[8]` field.
+const PLAYER_INFO_NAME_BYTES: u32 = 16;
+/// Offsets in the trade trainer's `PlayerInfo` (spike section 1: after the name field).
+const PLAYER_INFO_ID_OFFSET: usize = 0x10;
+const PLAYER_INFO_PROFILE_ID_OFFSET: usize = 0x14;
+const PLAYER_INFO_REGION_OFFSET: usize = 0x1A;
+const PLAYER_INFO_GENDER_OFFSET: usize = 0x1D;
+/// The bytes of a `PlayerInfo` the signature reads (up to and including `gender`).
+const PLAYER_INFO_SIGNATURE_SPAN: usize = PLAYER_INFO_GENDER_OFFSET + 1;
+/// `region` (a u8, followed by the u8 `version`) the game's `PlayerInfo_Init` writes (spike
+/// section 1: `region = 2`).
+const PLAYER_INFO_REGION: u8 = 2;
+/// `gender` the reused trade record 24 sets from its `trainer_gender` (word 20 = 1).
+const TRADE_TRAINER_GENDER: u8 = 1;
+
+/// Whether the 8-unit name field at `at` holds `pattern` (name units + `0xFFFF` terminator;
+/// the padding after the terminator is the game's own) and is followed by the trade trainer's
+/// `PlayerInfo` signature.
+fn signed_trainer_name_at(ram: &[u8], at: usize, pattern: &[u16; 8], len: usize) -> bool {
+    if at + PLAYER_INFO_SIGNATURE_SPAN > ram.len() {
+        return false;
+    }
+    for (i, &unit) in pattern[..=len].iter().enumerate() {
+        if u16_ram(ram, at + i * 2) != unit {
+            return false;
+        }
+    }
+    u32_ram(ram, at + PLAYER_INFO_ID_OFFSET) == 0
+        && u32_ram(ram, at + PLAYER_INFO_PROFILE_ID_OFFSET) == 0
+        && ram[at + PLAYER_INFO_REGION_OFFSET] == PLAYER_INFO_REGION
+        && ram[at + PLAYER_INFO_GENDER_OFFSET] == TRADE_TRAINER_GENDER
+}
+
+/// Plan the 16-byte write of the friend's name into the trade trainer's `PlayerInfo.name[8]`:
+/// scan main RAM for `expected` as an 8-unit name field (chars + `0xFFFF` terminator) whose
+/// following `PlayerInfo` signature matches (`id` and `profileId` 0, `region` 2, `gender` 1,
+/// the offer record's trainer gender), outside the party ranges. Exactly one match is required;
+/// zero or several keep the ROM name, as does an unencodable friend name.
+#[must_use]
+pub fn plan_trainer_name_write(ram: &[u8], expected: &str, friend: &str) -> Option<RamWrite> {
+    let encoded = encode_partner_name(friend)?;
+    let expected = encode_partner_name(expected)?;
+    let len = expected.iter().position(|&unit| unit == 0xffff)?;
+    let ranges = party_ranges(ram);
+    let mut found: Option<usize> = None;
+    let mut at = 0usize;
+    while at + PLAYER_INFO_SIGNATURE_SPAN <= ram.len() {
+        if u16_ram(ram, at) == expected[0]
+            && signed_trainer_name_at(ram, at, &expected, len)
+        {
+            let addr = DS_RAM_START + at as u32;
+            let end = addr.checked_add(PLAYER_INFO_NAME_BYTES)?;
+            let in_party = ranges
+                .iter()
+                .any(|&(start, stop)| addr < stop && end > start);
+            if !in_party {
+                if found.is_some() {
+                    return None; // ambiguous: keep the ROM name
+                }
+                found = Some(at);
+            }
+        }
+        at += 2;
+    }
+    let at = found?;
+    Some(RamWrite {
+        addr: DS_RAM_START + at as u32,
+        bytes: encoded.into_iter().flat_map(u16::to_le_bytes).collect(),
+    })
+}
+
+/// Every 8-unit name field holding `expected` in main RAM, described with the `PlayerInfo`
+/// fields the signature reads (for the log line when the override keeps the ROM name).
+#[must_use]
+pub fn trainer_name_candidates(ram: &[u8], expected: &str) -> Vec<String> {
+    let Some(pattern) = encode_partner_name(expected) else {
+        return Vec::new();
+    };
+    let Some(len) = pattern.iter().position(|&unit| unit == 0xffff) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + PLAYER_INFO_SIGNATURE_SPAN <= ram.len() {
+        if (0..=len).all(|i| u16_ram(ram, at + i * 2) == pattern[i]) {
+            out.push(format!(
+                "0x{:08X} id={} profile={} region={} gender={}",
+                DS_RAM_START + at as u32,
+                u32_ram(ram, at + PLAYER_INFO_ID_OFFSET),
+                u32_ram(ram, at + PLAYER_INFO_PROFILE_ID_OFFSET),
+                ram[at + PLAYER_INFO_REGION_OFFSET],
+                ram[at + PLAYER_INFO_GENDER_OFFSET],
+            ));
+        }
+        at += 2;
+    }
+    out
+}
+
+/// One-shot step of the trade trainer name override.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TradeTrainerName {
+    finished: bool,
+}
+
+/// What the trade trainer name override does this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrainerNameStep {
+    /// Not in the write window yet, or already handled.
+    Wait,
+    /// Write this 16-byte name field once.
+    Write(RamWrite),
+    /// The scan window closed without exactly one match: keep the ROM name.
+    KeepOriginal,
+}
+
+impl TradeTrainerName {
+    /// Advance one frame: from `started + TRAINER_NAME_WRITE_FRAMES` through
+    /// `started + SCAN_FRAMES` plan the write; the first unique match finishes it, and a window
+    /// that closes unmatched reports `KeepOriginal` once.
+    pub fn step(
+        &mut self,
+        frame: u64,
+        started: u64,
+        ram: &[u8],
+        expected: &str,
+        friend: &str,
+    ) -> TrainerNameStep {
+        if self.finished {
+            return TrainerNameStep::Wait;
+        }
+        let elapsed = frame.saturating_sub(started);
+        if elapsed > SCAN_FRAMES {
+            self.finished = true;
+            return TrainerNameStep::KeepOriginal;
+        }
+        if elapsed < TRAINER_NAME_WRITE_FRAMES {
+            return TrainerNameStep::Wait;
+        }
+        match plan_trainer_name_write(ram, expected, friend) {
+            Some(write) => {
+                self.finished = true;
+                TrainerNameStep::Write(write)
+            }
+            None => TrainerNameStep::Wait,
+        }
+    }
+}
+
 /// The received-Pokémon scan: every 220-byte window in main RAM that decrypts with a valid
 /// checksum to `offer.species` and `offer.trainer_id` (low 16 bits of the OT id) outside the
 /// primary and shadow party ranges becomes a write of `received` over it.
@@ -810,17 +1020,7 @@ pub fn plan_received_writes(
         return out;
     }
     let (a, b) = crypt_stream_tables();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    let ptr = u32_ram(ram, (PTY_PTR_ADDR - DS_RAM_START) as usize);
-    if (DS_RAM_START..DS_RAM_END).contains(&ptr) {
-        for offset in [PARTY_PRIMARY_OFFSET, PARTY_SHADOW_OFFSET] {
-            if let Some(start) = ptr.checked_add(offset)
-                && let Some(end) = start.checked_add(ram::PARTY_SLOT_LEN as u32 * 6)
-            {
-                ranges.push((start, end));
-            }
-        }
-    }
+    let ranges = party_ranges(ram);
     let mut at = 0usize;
     while at + 220 <= ram.len() {
         let addr = DS_RAM_START + at as u32;
@@ -1821,7 +2021,8 @@ mod tests {
                 GameEffect::SetGo(1),
                 GameEffect::BeginInject {
                     id: "t_new".into(),
-                    slot: 0
+                    slot: 0,
+                    friend: "ana".into()
                 }
             ]
         );
@@ -2100,5 +2301,271 @@ mod tests {
             AfterScript::Refuse(_)
         ));
         let _ = (executor::DUPLICATE_ERROR, VAR_PICKED, VAR_SLOT, VAR_GO);
+    }
+
+    // ---------------------------------------------------------------- trade trainer name
+
+    const TRAINER_BASE: u32 = 0x0229_02F0;
+
+    fn name_field_bytes(words: &[u16]) -> Vec<u8> {
+        let mut field = [0xffffu16; 8];
+        field[..words.len()].copy_from_slice(words);
+        field.into_iter().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// Writes the name field the way the live dump held it: units, `0xFFFF` terminator, then
+    /// the leftover `0x0000` / `0xFFFF` padding (never all `0xFFFF`).
+    fn put_trainer_name(ram: &mut [u8], addr: u32, name: &str) {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        assert!(units.len() <= PARTNER_NAME_UNITS);
+        let mut field = [0xffffu16; 8];
+        field[..units.len()].copy_from_slice(&units);
+        if units.len() + 1 < 8 {
+            field[units.len() + 1] = 0;
+        }
+        for (i, unit) in field.iter().enumerate() {
+            put16(ram, addr + i as u32 * 2, *unit);
+        }
+    }
+
+    fn put_player_info_sig(ram: &mut [u8], addr: u32) {
+        put32(ram, addr + 0x10, 0);
+        put32(ram, addr + 0x14, 0);
+        // The live trade trainer (e2e, both ROMs): region u8 2 then version u8 0x17 (B2).
+        put_bytes(ram, addr + 0x1A, &[2, 0x17]);
+        put_bytes(ram, addr + 0x1D, &[1]);
+    }
+
+    fn trainer_ram(addr: u32, name: &str) -> Vec<u8> {
+        let mut ram_bytes = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        put_trainer_name(&mut ram_bytes, addr, name);
+        put_player_info_sig(&mut ram_bytes, addr);
+        ram_bytes
+    }
+
+    #[test]
+    fn the_partner_name_encoder_matches_the_games_name_field() {
+        // ASCII.
+        assert_eq!(
+            encode_partner_name("Beto"),
+            Some([
+                0x42, 0x65, 0x74, 0x6f, 0xffff, 0xffff, 0xffff, 0xffff
+            ])
+        );
+        // Accents stay BMP and within the field.
+        assert_eq!(
+            encode_partner_name("José"),
+            Some([
+                0x4a, 0x6f, 0x73, 0xe9, 0xffff, 0xffff, 0xffff, 0xffff
+            ])
+        );
+        // Exactly 7 units: terminator in the last slot.
+        assert_eq!(
+            encode_partner_name("Maximil"),
+            Some([
+                0x4d, 0x61, 0x78, 0x69, 0x6d, 0x69, 0x6c, 0xffff
+            ])
+        );
+        // Longer than 7: truncated to 7 units.
+        assert_eq!(encode_partner_name("Maximiliano"), encode_partner_name("Maximil"));
+        // A surrogate pair that would cross the 7-unit boundary is dropped whole.
+        assert_eq!(encode_partner_name("abcdefg😀"), encode_partner_name("abcdefg"));
+        assert_eq!(
+            encode_partner_name("abcdefg😀"),
+            Some([0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0xffff])
+        );
+        // A pair that fits exactly stays whole.
+        assert_eq!(
+            encode_partner_name("abcde😀x"),
+            Some([0x61, 0x62, 0x63, 0x64, 0x65, 0xd83d, 0xde00, 0xffff])
+        );
+        // Forbidden code units are stripped; nothing visible left is no name.
+        assert_eq!(encode_partner_name(""), None);
+        assert_eq!(encode_partner_name("\u{F000}"), None);
+        assert_eq!(
+            encode_partner_name("Be\u{F000}to"),
+            encode_partner_name("Beto")
+        );
+    }
+
+    #[test]
+    fn the_trainer_name_scan_plans_the_unique_signed_player_info() {
+        let addr = TRAINER_BASE;
+        let ram_bytes = trainer_ram(addr, "Lilly");
+        let write = plan_trainer_name_write(&ram_bytes, "Lilly", "Beto")
+            .expect("the unique signed PlayerInfo is found");
+        assert_eq!(write.addr, addr);
+        assert_eq!(
+            write.bytes,
+            name_field_bytes(&[0x42, 0x65, 0x74, 0x6f]),
+            "the friend's encoded 8-unit field is written"
+        );
+        // Only the name field changes: the PlayerInfo signature bytes are untouched.
+        let mut after = ram_bytes.clone();
+        put_bytes(&mut after, write.addr, &write.bytes);
+        assert_eq!(
+            u16_ram(&after, off(addr)),
+            0x42,
+            "the write starts at the name field"
+        );
+        assert_eq!(u16_ram(&after, off(addr + 8)), 0xffff);
+        assert_eq!(u16_ram(&after, off(addr + 14)), 0xffff);
+        for (at, len) in [(0x10u32, 4usize), (0x14, 4), (0x1A, 2), (0x1D, 1)] {
+            assert_eq!(
+                after[off(addr + at)..off(addr + at) + len],
+                ram_bytes[off(addr + at)..off(addr + at) + len],
+                "signature offset 0x{at:X} is untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn trainer_encoding_strips_reserved_words_and_never_splits_a_pair() {
+        assert_eq!(encode_partner_name("\u{fffe}\u{ffff}\u{f000}"), None);
+        assert_eq!(encode_partner_name("José\u{ffff}\u{fffe}"), encode_partner_name("José"));
+        assert_eq!(encode_partner_name("abcdef😀"), encode_partner_name("abcdef"));
+    }
+
+    #[test]
+    fn trainer_write_rejects_a_partial_party_overlap() {
+        let ptr = 0x0220_0000;
+        for offset in [PARTY_PRIMARY_OFFSET, PARTY_SHADOW_OFFSET] {
+            let mut data = trainer_ram(ptr + offset - 14, "Lilly");
+            put32(&mut data, PARTY_PTR_ADDR, ptr);
+            assert!(plan_trainer_name_write(&data, "Lilly", "Ana").is_none(), "offset {offset:#x}");
+        }
+    }
+
+    #[test]
+    fn the_trainer_name_scan_needs_exactly_one_signed_match_outside_the_party() {
+        let addr = TRAINER_BASE;
+        let valid = trainer_ram(addr, "Lilly");
+        assert!(plan_trainer_name_write(&valid, "Lilly", "Beto").is_some());
+        // A different expected name (another ROM's trade record) does not match.
+        assert!(plan_trainer_name_write(&valid, "Lyra", "Beto").is_none());
+        // An unencodable friend name never writes.
+        assert!(plan_trainer_name_write(&valid, "Lilly", "").is_none());
+        assert!(plan_trainer_name_write(&valid, "Lilly", "\u{F000}").is_none());
+        // Zero matches.
+        let empty = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        assert!(plan_trainer_name_write(&empty, "Lilly", "Beto").is_none());
+        // Two signed copies: ambiguous, no write.
+        let mut twice = valid.clone();
+        put_trainer_name(&mut twice, 0x0214_1120, "Lilly");
+        put_player_info_sig(&mut twice, 0x0214_1120);
+        assert!(plan_trainer_name_write(&twice, "Lilly", "Beto").is_none());
+        // A name field that continues past "Lilly" is not a match (no terminator there).
+        let mut longer = valid.clone();
+        put16(&mut longer, addr + 5 * 2, 0x78);
+        assert!(plan_trainer_name_write(&longer, "Lilly", "Beto").is_none());
+        // The PlayerInfo signature is required field by field.
+        for (at, bytes) in [
+            (0x10usize, vec![1u8, 0, 0, 0]),
+            (0x14, vec![1, 0, 0, 0]),
+            (0x1A, vec![3, 0]),
+            (0x1D, vec![0]),
+        ] {
+            let mut bad = valid.clone();
+            put_bytes(&mut bad, addr + at as u32, &bytes);
+            assert!(
+                plan_trainer_name_write(&bad, "Lilly", "Beto").is_none(),
+                "signature offset 0x{at:X} must be checked"
+            );
+        }
+        // A signed name field inside the primary or shadow party range is never a target.
+        let ptr = 0x0220_0000u32;
+        for offset in [PARTY_PRIMARY_OFFSET, PARTY_SHADOW_OFFSET] {
+            let inside = ptr + offset + 0x100;
+            let mut ram_bytes = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+            put32(&mut ram_bytes, PARTY_PTR_ADDR, ptr);
+            put_trainer_name(&mut ram_bytes, inside, "Lilly");
+            put_player_info_sig(&mut ram_bytes, inside);
+            assert!(
+                plan_trainer_name_write(&ram_bytes, "Lilly", "Beto").is_none(),
+                "party range at +0x{offset:X} is excluded"
+            );
+            // A second, outside copy is still the unique target (the party copy is ignored).
+            put_trainer_name(&mut ram_bytes, addr, "Lilly");
+            put_player_info_sig(&mut ram_bytes, addr);
+            let write = plan_trainer_name_write(&ram_bytes, "Lilly", "Beto")
+                .expect("the outside copy is the only eligible match");
+            assert_eq!(write.addr, addr);
+        }
+    }
+
+    #[test]
+    fn the_friend_name_is_written_once_inside_the_animation_window() {
+        let ram_bytes = trainer_ram(TRAINER_BASE, "Lilly");
+        let started = 1000u64;
+        let mut state = TradeTrainerName::default();
+        // Not before started+120 (the game's InitSide branch runs around frames 49-60).
+        for elapsed in [0u64, 1, 60, 119] {
+            assert_eq!(
+                state.step(started + elapsed, started, &ram_bytes, "Lilly", "Beto"),
+                TrainerNameStep::Wait,
+                "elapsed {elapsed}"
+            );
+        }
+        let write = match state.step(started + 120, started, &ram_bytes, "Lilly", "Beto") {
+            TrainerNameStep::Write(write) => write,
+            other => panic!("expected the write at started+120, got {other:?}"),
+        };
+        assert_eq!(write.addr, TRAINER_BASE);
+        assert_eq!(write.bytes, name_field_bytes(&[0x42, 0x65, 0x74, 0x6f]));
+        // Once only, for the rest of the window and beyond.
+        for elapsed in [121u64, 200, SCAN_FRAMES, SCAN_FRAMES + 1, 2000] {
+            assert_eq!(
+                state.step(started + elapsed, started, &ram_bytes, "Lilly", "Beto"),
+                TrainerNameStep::Wait,
+                "elapsed {elapsed}"
+            );
+        }
+        // The last scanned frame can still write when the PlayerInfo appears late.
+        let empty = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        let mut late = TradeTrainerName::default();
+        assert_eq!(
+            late.step(started + 119, started, &empty, "Lilly", "Beto"),
+            TrainerNameStep::Wait
+        );
+        assert!(matches!(
+            late.step(started + 340, started, &ram_bytes, "Lilly", "Beto"),
+            TrainerNameStep::Write(_)
+        ));
+    }
+
+    #[test]
+    fn the_window_closes_keeping_the_rom_name_when_no_unique_match_appears() {
+        let empty = vec![0u8; (DS_RAM_END - DS_RAM_START) as usize];
+        let started = 500u64;
+        let mut state = TradeTrainerName::default();
+        for elapsed in [0u64, 119, 120, 300, SCAN_FRAMES] {
+            assert_eq!(
+                state.step(started + elapsed, started, &empty, "Lilly", "Beto"),
+                TrainerNameStep::Wait,
+                "elapsed {elapsed}"
+            );
+        }
+        assert_eq!(
+            state.step(started + SCAN_FRAMES + 1, started, &empty, "Lilly", "Beto"),
+            TrainerNameStep::KeepOriginal
+        );
+        assert_eq!(
+            state.step(started + SCAN_FRAMES + 2, started, &empty, "Lilly", "Beto"),
+            TrainerNameStep::Wait,
+            "the keep-original report happens once"
+        );
+        // Two copies are ambiguous: no write, the ROM name stays.
+        let mut two = trainer_ram(TRAINER_BASE, "Lilly");
+        put_trainer_name(&mut two, 0x0214_1120, "Lilly");
+        put_player_info_sig(&mut two, 0x0214_1120);
+        let mut state = TradeTrainerName::default();
+        assert_eq!(
+            state.step(started + 120, started, &two, "Lilly", "Beto"),
+            TrainerNameStep::Wait
+        );
+        assert_eq!(
+            state.step(started + SCAN_FRAMES + 1, started, &two, "Lilly", "Beto"),
+            TrainerNameStep::KeepOriginal
+        );
     }
 }

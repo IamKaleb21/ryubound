@@ -16,8 +16,8 @@ use super::report;
 use super::{ram_view, write_ram};
 use crate::hub::Hub;
 use crate::shared::ingame::{
-    self, AfterScript, GameBridge, GameEffect, GameObservation, GameTradeObs, TriggerEvent,
-    SCAN_FRAMES,
+    self, AfterScript, GameBridge, GameEffect, GameObservation, GameTradeObs, TrainerNameStep,
+    TriggerEvent, SCAN_FRAMES,
 };
 use crate::shared::link_contract::{self, OfferRecord, TRADE_OFFER_INDEX, VAR_GO};
 use crate::trade::enforce::{Enforcer, SaveGate, StableGate, SAVE_SETTLE_FRAMES};
@@ -49,6 +49,10 @@ impl RamAccess for RealRam<'_> {
 struct GameInject {
     started: u64,
     received: [u8; 220],
+    /// The friend whose display name the trade animation names.
+    friend: String,
+    /// Writes the friend's name into the game's trade trainer `PlayerInfo` once.
+    trainer_name: ingame::TradeTrainerName,
     /// PIDs of the game's received copies the scan overwrote in this animation.
     seen_pids: Vec<u32>,
     /// PIDs in the party when the game's trade started (VAR_GO=1).
@@ -92,6 +96,9 @@ pub struct TradeRuntime {
     started: Instant,
     bridge: GameBridge,
     offer_record: Option<OfferRecord>,
+    /// The name the ROM's trade trainer shows in the animation (`None` when it cannot be read:
+    /// the animation then keeps the game's own name).
+    expected_trainer_name: Option<String>,
     game_deferred: HashSet<String>,
     /// Trades whose commit was made durable (journal append + sync) and acknowledged by the engine
     /// in this session: the only ones that may start the game's trade (VAR_GO=1).
@@ -153,6 +160,15 @@ impl TradeRuntime {
                 None
             }
         };
+        let expected_trainer_name = match link_contract::read_trainer_name_from_path(rom, TRADE_OFFER_INDEX) {
+            Ok(name) => Some(name),
+            Err(err) => {
+                eprintln!(
+                    "trade: cannot read the trade trainer name from the ROM ({err}); the in-game animation keeps the game's own name"
+                );
+                None
+            }
+        };
         eprintln!("trade: journal at {}", journal.path().display());
         TradeRuntime {
             engine,
@@ -176,6 +192,7 @@ impl TradeRuntime {
             started: Instant::now(),
             bridge: GameBridge::new(),
             offer_record,
+            expected_trainer_name,
             game_deferred: HashSet::new(),
             game_committed: HashSet::new(),
             inject: None,
@@ -281,7 +298,11 @@ impl TradeRuntime {
                     Ok(effects) => self.apply_effects(emu, hub, effects, now),
                     Err(err) => eprintln!("trade: in-game cancel refused: {err}"),
                 },
-                GameEffect::BeginInject { id, slot: _ } => {
+                GameEffect::BeginInject {
+                    id,
+                    slot: _,
+                    friend,
+                } => {
                     self.game_deferred.insert(id.clone());
                     let party_before = {
                         let view = ram_view(emu);
@@ -297,7 +318,7 @@ impl TradeRuntime {
                             })
                             .unwrap_or_default()
                     };
-                    self.start_injection(&id, frame, party_before);
+                    self.start_injection(&id, &friend, frame, party_before);
                 }
                 GameEffect::Release { id } => {
                     // A later commit is written by step 1's executor like a Binder trade.
@@ -332,7 +353,7 @@ impl TradeRuntime {
     }
 
     /// Start overwriting the received copies with the committed received bytes.
-    fn start_injection(&mut self, id: &str, frame: u64, party_before: Vec<u32>) {
+    fn start_injection(&mut self, id: &str, friend: &str, frame: u64, party_before: Vec<u32>) {
         if self.offer_record.is_none() {
             eprintln!("trade: no offer record; cannot overwrite the received copies for {id}");
             return;
@@ -352,6 +373,8 @@ impl TradeRuntime {
         self.inject = Some(GameInject {
             started: frame,
             received,
+            friend: friend.to_string(),
+            trainer_name: ingame::TradeTrainerName::default(),
             seen_pids: Vec::new(),
             party_before,
             stable: ingame::StableCopies::default(),
@@ -360,6 +383,7 @@ impl TradeRuntime {
 
     /// Overwrite every matching received copy in RAM while the game's trade screen runs.
     fn scan_injected(&mut self, emu: &mut Emulator, frame: u64) {
+        self.override_trainer_name(emu, frame);
         let Some(inject) = self.inject.as_ref() else {
             return;
         };
@@ -390,6 +414,59 @@ impl TradeRuntime {
             match write_ram(emu, write.addr, &write.bytes) {
                 Ok(()) => eprintln!("trade: overwrote received copy at 0x{:08X}", write.addr),
                 Err(err) => eprintln!("trade: cannot overwrite 0x{:08X}: {err}", write.addr),
+            }
+        }
+    }
+
+    /// Write the friend's name into the game's trade trainer `PlayerInfo` once, inside the
+    /// animation's scan window; a miss keeps the ROM name and never fails the trade.
+    fn override_trainer_name(&mut self, emu: &mut Emulator, frame: u64) {
+        let Some(expected) = self.expected_trainer_name.as_deref() else {
+            return;
+        };
+        let Some(inject) = self.inject.as_mut() else {
+            return;
+        };
+        let step = {
+            let view = ram_view(emu);
+            inject
+                .trainer_name
+                .step(frame, inject.started, view.data, expected, &inject.friend)
+        };
+        match step {
+            TrainerNameStep::Wait => {}
+            TrainerNameStep::KeepOriginal => {
+                let candidates = {
+                    let view = ram_view(emu);
+                    crate::shared::ingame::trainer_name_candidates(view.data, expected)
+                };
+                eprintln!(
+                    "trade: kept the ROM trade name {expected:?} in the animation (no unique trade-trainer PlayerInfo for the friend name {:?}; name fields: {candidates:?})",
+                    inject.friend
+                );
+            }
+            TrainerNameStep::Write(write) => {
+                let friend = inject.friend.clone();
+                let result = write_ram(emu, write.addr, &write.bytes).and_then(|()| {
+                    let view = ram_view(emu);
+                    let back = view
+                        .bytes_at(write.addr, write.bytes.len())
+                        .map(<[u8]>::to_vec);
+                    if back.as_deref() == Some(write.bytes.as_slice()) {
+                        Ok(())
+                    } else {
+                        Err("the written name did not read back".to_string())
+                    }
+                });
+                match result {
+                    Ok(()) => eprintln!(
+                        "trade: the animation names {friend} (trade-trainer PlayerInfo at 0x{:08X})",
+                        write.addr
+                    ),
+                    Err(err) => eprintln!(
+                        "trade: kept the ROM trade name {expected:?} in the animation: cannot write the friend name {friend:?}: {err}"
+                    ),
+                }
             }
         }
     }

@@ -503,6 +503,46 @@ fn trade_offer_in(archive: &[u8], index: usize) -> Result<TradeOffer, String> {
     })
 }
 
+/// The ROM file-system path of the text archive holding the trade names (`TEXT_BANK_TRADE_NAMES`).
+pub const TRADE_NAMES_PATH: &str = "a/0/0/2";
+
+/// Subfile index of `TEXT_BANK_TRADE_NAMES` in [`TRADE_NAMES_PATH`].
+pub const TRADE_NAMES_FILE_INDEX: usize = 37;
+
+/// Reads the trainer display name of trade offer record `index`: the record's `trainer_message`
+/// id (word 26) decoded out of `TEXT_BANK_TRADE_NAMES` ([`TRADE_NAMES_PATH`] file
+/// [`TRADE_NAMES_FILE_INDEX`]), straight from the ROM file at `path`.
+pub fn trade_trainer_name_from_file(
+    path: &std::path::Path,
+    index: usize,
+) -> Result<String, String> {
+    let offer = trade_offer_from_file(path, index)?;
+    let archive = crate::names::nds_file_from_path(path, TRADE_NAMES_PATH)?;
+    let files = crate::names::narc_files(&archive)?;
+    let bank = files.get(TRADE_NAMES_FILE_INDEX).ok_or_else(|| {
+        format!(
+            "trade names file {TRADE_NAMES_FILE_INDEX} is not in {TRADE_NAMES_PATH}: the archive holds {} files",
+            files.len()
+        )
+    })?;
+    let names = crate::names::decode_gen5_text(bank);
+    let id = usize::try_from(offer.trainer_message).map_err(|_| {
+        format!(
+            "trade offer record {index}: trainer message {} is out of range",
+            offer.trainer_message
+        )
+    })?;
+    names
+        .get(id)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "trade offer record {index}: trainer message {id} is not in {TRADE_NAMES_PATH} file {TRADE_NAMES_FILE_INDEX}"
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,8 +1146,131 @@ mod tests {
         assert_eq!(offer.wanted_sex, 2);
         assert_eq!(offer.nickname_message, 48);
         assert_eq!(offer.trainer_message, 49);
+        assert_eq!(
+            trade_trainer_name_from_file(std::path::Path::new(&path), usize::from(TRADE_OFFER_INDEX)),
+            Ok("Lilly".to_string()),
+            "the name the trade animation shows unless the friend's name is written"
+        );
         let mirror = trade_offer(&rom, 25).expect("offer 25");
         assert_eq!(mirror.species, 546);
         assert_eq!(mirror.wanted_species, 548);
+    }
+
+    /// A temporary ROM file, removed when dropped.
+    struct TempRom(std::path::PathBuf);
+
+    impl TempRom {
+        fn new(bytes: &[u8]) -> TempRom {
+            let path = std::env::temp_dir().join(format!(
+                "ryu-link-{}-{}.nds",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::write(&path, bytes).expect("write the test ROM");
+            TempRom(path)
+        }
+    }
+
+    impl Drop for TempRom {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A synthetic ROM with `a/1/6/3` (offers) and `a/0/0/2` (texts; file 37 is the trade-name
+    /// bank): file id 0 is the texts archive and file id 1 the offers archive.
+    fn trade_names_rom(records: &[Vec<u8>], entries: &[&str]) -> Vec<u8> {
+        let offer_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let offers = narc(&offer_refs);
+        let bank = one_language_text_bank(entries);
+        let mut text_files: Vec<&[u8]> = vec![&[]; TRADE_NAMES_FILE_INDEX];
+        text_files.push(&bank);
+        let texts = narc(&text_files);
+        // FNT slots: 0 = root (0xF000), 1 = a, 2 = a/0, 3 = a/1, 4 = a/0/0, 5 = a/1/6.
+        let dirs: [Vec<u8>; 6] = [
+            vec![0x81, b'a', 1, 0, 0],
+            vec![0x81, b'0', 2, 0, 0x81, b'1', 3, 0, 0],
+            vec![0x81, b'0', 4, 0, 0],
+            vec![0x81, b'6', 5, 0, 0],
+            vec![0x01, b'2', 0],
+            vec![0x01, b'3', 0],
+        ];
+        let fnt_size = 6 * 8 + dirs.iter().map(Vec::len).sum::<usize>();
+        let mut fnt = vec![0u8; fnt_size];
+        let mut at = 6 * 8usize;
+        for (slot, dir) in dirs.iter().enumerate() {
+            fnt[slot * 8..slot * 8 + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            let first_file = match slot {
+                4 => 0u16, // a/0/0: file "2" is file id 0
+                5 => 1u16, // a/1/6: file "3" is file id 1
+                _ => 0,
+            };
+            fnt[slot * 8 + 4..slot * 8 + 6].copy_from_slice(&first_file.to_le_bytes());
+            fnt[at..at + dir.len()].copy_from_slice(dir);
+            at += dir.len();
+        }
+        let fnt_at = 0x4000usize;
+        let fat_at = fnt_at + fnt_size;
+        let offers_at = 0x8000usize;
+        let offers_end = offers_at + offers.len();
+        let texts_at = offers_end + 0x40;
+        let texts_end = texts_at + texts.len();
+        let mut out = vec![0u8; texts_end];
+        out[0x40..0x44].copy_from_slice(&(fnt_at as u32).to_le_bytes());
+        out[0x44..0x48].copy_from_slice(&(fnt_size as u32).to_le_bytes());
+        out[0x48..0x4c].copy_from_slice(&(fat_at as u32).to_le_bytes());
+        out[0x4c..0x50].copy_from_slice(&16u32.to_le_bytes());
+        out[fnt_at..fnt_at + fnt_size].copy_from_slice(&fnt);
+        // FAT: file 0 = texts, file 1 = offers.
+        out[fat_at..fat_at + 4].copy_from_slice(&(texts_at as u32).to_le_bytes());
+        out[fat_at + 4..fat_at + 8].copy_from_slice(&(texts_end as u32).to_le_bytes());
+        out[fat_at + 8..fat_at + 12].copy_from_slice(&(offers_at as u32).to_le_bytes());
+        out[fat_at + 12..fat_at + 16].copy_from_slice(&(offers_end as u32).to_le_bytes());
+        out[offers_at..offers_end].copy_from_slice(&offers);
+        out[texts_at..texts_end].copy_from_slice(&texts);
+        out
+    }
+
+    #[test]
+    fn the_trade_trainer_name_comes_from_record_24s_trainer_message() {
+        let records: Vec<Vec<u8>> = (0..26).map(record_bytes).collect();
+        let mut entries: Vec<String> = (0..52).map(|id| format!("text {id}")).collect();
+        entries[48] = "Pettulip".into();
+        entries[49] = "Lilly".into();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let rom = trade_names_rom(&records, &refs);
+        let file = TempRom::new(&rom);
+        assert_eq!(
+            trade_trainer_name_from_file(&file.0, 24),
+            Ok("Lilly".to_string()),
+            "record 24's trainer_message 49 decodes from a/0/0/2 file 37"
+        );
+        // A different record's trainer message is read by the same rule.
+        let mut other: Vec<Vec<u8>> = (0..26).map(record_bytes).collect();
+        let mut words = record_words(25);
+        words[26] = 48;
+        other[25] = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let rom = trade_names_rom(&other, &refs);
+        let file = TempRom::new(&rom);
+        assert_eq!(
+            trade_trainer_name_from_file(&file.0, 25),
+            Ok("Pettulip".to_string())
+        );
+        // A message id past the bank is an error, not a guessed name.
+        let mut words = record_words(24);
+        words[26] = 999;
+        let mut missing = records.clone();
+        missing[24] = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let rom = trade_names_rom(&missing, &refs);
+        let file = TempRom::new(&rom);
+        let err = trade_trainer_name_from_file(&file.0, 24).expect_err("missing message");
+        assert!(err.contains("999"), "names the message id, got: {err}");
+        // A ROM without a/0/0/2 is an error too.
+        let file = TempRom::new(&trade_rom(&records));
+        let err = trade_trainer_name_from_file(&file.0, 24).expect_err("no text archive");
+        assert!(err.contains("a/0/0/2"), "names the archive, got: {err}");
     }
 }
