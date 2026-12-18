@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 //! Ryubound: Boundless Black 2 in one Tauri window — the launcher, the game on a WebGL2 canvas and the
 //! room's teams beside it, all of it one HTML page the user can restyle.
 //!
@@ -20,6 +22,7 @@
 //! Windows' WebView2 for raw payloads of this size.
 
 mod battle;
+mod dirs;
 mod emu;
 mod frame;
 mod hub;
@@ -28,6 +31,7 @@ mod launcher;
 mod log;
 mod pad;
 mod png;
+mod random;
 mod shared;
 mod stats;
 mod trade;
@@ -70,7 +74,8 @@ const APP_SIZE: (f64, f64) = (1180.0, 840.0);
 
 fn main() -> Result<(), String> {
     // Started from the app menu, nothing printed here reaches a terminal: every line of stderr also
-    // goes to `$XDG_STATE_HOME/ryubound/ryubound.log`, so a session's problem can be read afterwards.
+    // goes to the state directory's `ryubound/ryubound.log`, so a session's problem can be read
+    // afterwards.
     match log::install() {
         Ok(path) => eprintln!("ryubound: logging to {}", path.display()),
         Err(err) => eprintln!("ryubound: no log file ({err}); stderr only"),
@@ -562,10 +567,17 @@ fn window_url(args: &Args, server: Option<&ws::Server>, player: Option<&str>) ->
     url
 }
 
-/// The player's name when the CLI starts the game directly: `$RYU_PLAYER`, else `$USER`.
+/// The player's name when the CLI starts the game directly: `$RYU_PLAYER`, else `$USER`/`%USERNAME%`.
 fn direct_player() -> String {
     std::env::var("RYU_PLAYER")
         .or_else(|_| std::env::var("USER"))
+        .or_else(|_| {
+            if cfg!(windows) {
+                std::env::var("USERNAME")
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
         .unwrap_or_else(|_| "player".into())
 }
 
@@ -865,6 +877,7 @@ fn set_shared_world(state: State<'_, Arc<App>>, on: bool) -> Result<(), String> 
 
 /// Quit like a closed window on SIGTERM, SIGINT and SIGHUP (logout, `kill`, Ctrl+C), so the
 /// game's save is written first (see `RunEvent::Exit` in `main`).
+#[cfg(unix)]
 fn quit_on_signals(handle: tauri::AppHandle) -> std::io::Result<()> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
@@ -875,6 +888,31 @@ fn quit_on_signals(handle: tauri::AppHandle) -> std::io::Result<()> {
                 eprintln!("ryubound: signal {signal}, quitting");
                 handle.exit(0);
             }
+        })?;
+    Ok(())
+}
+
+/// On Windows a console Ctrl+C raises SIGINT (and a service stop SIGTERM); poll the flag from a
+/// small thread so the Tauri exit hook still writes the save first.
+#[cfg(not(unix))]
+fn quit_on_signals(handle: tauri::AppHandle) -> std::io::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use signal_hook::consts::{SIGINT, SIGTERM};
+
+    let quit = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, Arc::clone(&quit))?;
+    signal_hook::flag::register(SIGTERM, Arc::clone(&quit))?;
+    std::thread::Builder::new()
+        .name("ryu-signals".into())
+        .spawn(move || {
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("ryubound: interrupt, quitting");
+            handle.exit(0);
         })?;
     Ok(())
 }
@@ -1022,6 +1060,7 @@ fn summarize(
 }
 
 /// Wall-clock CPU ticks (`utime + stime`) of this process from `/proc/self/stat`.
+#[cfg(unix)]
 fn proc_ticks() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // The command name is the only field with spaces in it: everything after it is positional.
@@ -1031,6 +1070,12 @@ fn proc_ticks() -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     Some(utime + stime)
+}
+
+/// Windows has no `/proc`; the bench's CPU number stays zero there.
+#[cfg(not(unix))]
+fn proc_ticks() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

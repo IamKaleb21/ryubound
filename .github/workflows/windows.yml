@@ -1,0 +1,116 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/windows
+
+permissions:
+  contents: read
+
+env:
+  SDL3_VERSION: 3.4.22
+  CORE_VERSION: v1.4.0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Download SDL3 devel package
+        run: |
+          $zip = "SDL3-devel-$env:SDL3_VERSION-VC.zip"
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$env:SDL3_VERSION/$zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\sdl3" -Force
+          $lib = "$env:RUNNER_TEMP\sdl3\SDL3-$env:SDL3_VERSION\lib\x64"
+          if (-not (Test-Path "$lib\SDL3.lib")) { throw "SDL3.lib not found under $lib" }
+          if (-not (Test-Path "$lib\SDL3.dll")) { throw "SDL3.dll not found under $lib" }
+          Add-Content -Path $env:GITHUB_ENV -Value "SDL3_LIB_DIR=$lib" -Encoding utf8
+          Add-Content -Path $env:GITHUB_PATH -Value $lib -Encoding utf8
+
+      - name: Build release
+        working-directory: rust
+        run: cargo build --release --locked -p ryu-desktop
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --locked
+
+      - name: Download melonDS DS core
+        run: |
+          $zip = "melondsds_libretro-win32-x86_64-Release.zip"
+          $url = "https://github.com/JesseTG/melonds-ds/releases/download/$env:CORE_VERSION/$zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "melondsds" -Force
+          $dll = Get-ChildItem -Path "melondsds" -Recurse -Filter "melondsds_libretro.dll" | Select-Object -First 1
+          if (-not $dll) { throw "melondsds_libretro.dll not found in the core archive" }
+          $license = Get-ChildItem -Path "melondsds" -Recurse -Filter "melondsds-LICENSE.txt" | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_ENV -Value "CORE_DLL=$($dll.FullName)" -Encoding utf8
+          if ($license) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CORE_LICENSE=$($license.FullName)" -Encoding utf8
+          }
+
+      - name: Assemble artifact
+        run: |
+          $stage = "dist/Ryubound"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "rust/target/release/ryu-desktop.exe" "$stage/Ryubound.exe"
+          Copy-Item "$env:SDL3_LIB_DIR/SDL3.dll" "$stage/SDL3.dll"
+          Copy-Item $env:CORE_DLL "$stage/melondsds_libretro.dll"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
+          $sdl_license = "$env:RUNNER_TEMP\sdl3\SDL3-$env:SDL3_VERSION\LICENSE.txt"
+          if (Test-Path $sdl_license) { Copy-Item $sdl_license "$stage/SDL3-LICENSE.txt" }
+          if ($env:CORE_LICENSE) { Copy-Item $env:CORE_LICENSE "$stage/melondsds-LICENSE.txt" }
+          $readme = @'
+          Ryubound for Windows (x64)
+          ==========================
+
+          1. Unzip this folder somewhere you can write to.
+          2. Run Ryubound.exe. Keep Ryubound.exe, SDL3.dll and melondsds_libretro.dll together.
+          3. Pick your Boundless Black 2 ROM (.nds) and your save (.sav), or New game, enter
+             your name, choose Create room or Join, and press Play.
+
+          Windows 10 and 11 already include the WebView2 runtime the window needs. On older
+          Windows, install it from https://developer.microsoft.com/microsoft-edge/webview2/.
+
+          No ROM, BIOS or save is included: use your own legally obtained copy. The emulator
+          core (melondsds_libretro.dll) comes from JesseTG/melonds-ds releases (GPL-3) and
+          SDL3.dll from the official SDL3 release; see THIRD_PARTY_NOTICES.md and LICENSE.
+
+          Where things live:
+            config          %APPDATA%\ryubound\config.toml
+            backups         %LOCALAPPDATA%\ryubound\backups
+            trade journal   %LOCALAPPDATA%\ryubound\trades.jsonl
+            ROM cache       %LOCALAPPDATA%\ryubound\rom
+            log             %LOCALAPPDATA%\ryubound\ryubound.log
+            core (optional) next to Ryubound.exe or %LOCALAPPDATA%\ryubound\melondsds_libretro.dll
+
+          The control socket and ryu-ctl are Unix-only and are not part of this build.
+          '@
+          Set-Content -Path "$stage/README-windows.txt" -Value $readme -Encoding utf8
+          Compress-Archive -Path "$stage/*" -DestinationPath "ryubound-windows-x64.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryubound-windows-x64
+          path: ryubound-windows-x64.zip
+          if-no-files-found: error

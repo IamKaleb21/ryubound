@@ -3,14 +3,14 @@
 //!
 //! Started from the app menu, Ryubound's stderr goes nowhere: a panic in a thread, a reader that stops or
 //! a sound clock that cannot keep up disappear with the terminal that is not there. This module tees
-//! file descriptor 2 into `$XDG_STATE_HOME/ryubound/ryubound.log` (`~/.local/state/ryubound/ryubound.log`
-//! by default) and keeps the newest megabyte, leaving the previous one beside it as
-//! `ryubound.log.1`. stderr still
-//! receives every byte.
+//! stderr into the state directory's `ryubound/ryubound.log`
+//! (`$XDG_STATE_HOME/ryubound/ryubound.log` or `~/.local/state/ryubound/ryubound.log` on Unix,
+//! `%LOCALAPPDATA%\ryubound\ryubound.log` on Windows) and keeps the newest megabyte, leaving the
+//! previous one beside it as `ryubound.log.1`. stderr still receives every byte when one exists.
 //!
-//! The redirection itself is Unix (a pipe and `dup2`); elsewhere the app keeps writing to stderr and
-//! [`install`] says why it cannot keep a file. The log is a diagnostic aid, never a reason to refuse
-//! to start: [`install`] returns an error the caller prints and ignores.
+//! The redirection is a pipe and `dup2` on Unix and a pipe plus `SetStdHandle` on Windows. The log is
+//! a diagnostic aid, never a reason to refuse to start: [`install`] returns an error the caller
+//! prints and ignores.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -39,16 +39,26 @@ pub fn dir(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathB
 /// The log file for the running system's environment.
 #[must_use]
 pub fn path_from_env() -> Option<PathBuf> {
-    dir(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-    .map(|dir| dir.join(FILE))
+    let state_dir = match crate::dirs::Os::CURRENT {
+        crate::dirs::Os::Unix => dir(
+            std::env::var_os("XDG_STATE_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        ),
+        crate::dirs::Os::Windows => {
+            crate::dirs::state_home(
+                crate::dirs::Os::Windows,
+                &crate::dirs::Env::process(),
+            )
+            .map(|home| home.join("ryubound"))
+        }
+    };
+    state_dir.map(|dir| dir.join(FILE))
 }
 
 /// Start teeing stderr into the log file and return its path.
 pub fn install() -> Result<PathBuf, String> {
-    let path = path_from_env().ok_or("no XDG_STATE_HOME or HOME to write the log")?;
+    let path = path_from_env()
+        .ok_or("no XDG_STATE_HOME, LOCALAPPDATA or HOME to write the log")?;
     watch(&path)?;
     Ok(path)
 }
@@ -56,7 +66,7 @@ pub fn install() -> Result<PathBuf, String> {
 /// One log file that rotates to `<name>.1` once it holds [`LIMIT`] bytes.
 #[derive(Debug)]
 pub struct Log {
-    file: File,
+    file: Option<File>,
     path: PathBuf,
     size: u64,
     limit: u64,
@@ -65,24 +75,22 @@ pub struct Log {
 impl Log {
     /// Open (or create) the log at `path`, rotating one that is already at its limit.
     pub fn open(path: &Path, limit: u64) -> Result<Log, String> {
+        let limit = limit.max(1);
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        if size >= limit {
+            rotate_file(path).map_err(|err| format!("cannot rotate {}: {err}", path.display()))?;
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-        let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let mut log = Log {
-            file,
+        Ok(Log {
+            file: Some(file),
             path: path.to_path_buf(),
-            size,
-            limit: limit.max(1),
-        };
-        if log.size >= log.limit {
-            log.rotate().map_err(|err| {
-                format!("cannot rotate {}: {err}", log.path.display())
-            })?;
-        }
-        Ok(log)
+            size: if size >= limit { 0 } else { size },
+            limit,
+        })
     }
 
     /// Append bytes, rotating first when they would carry the file past its limit.
@@ -91,24 +99,42 @@ impl Log {
             // A log that cannot rotate is still better than no log: keep writing to it.
             let _ = self.rotate();
         }
-        if self.file.write_all(bytes).is_ok() {
+        if let Some(file) = self.file.as_mut()
+            && file.write_all(bytes).is_ok()
+        {
             self.size = self.size.saturating_add(bytes.len() as u64);
         }
     }
 
     /// Move the log aside as `<name>.1` and start a new one.
     fn rotate(&mut self) -> std::io::Result<()> {
-        let previous = self.path.with_extension("log.1");
-        // The previous run's tail is what it is: replace it.
-        let _ = std::fs::remove_file(&previous);
-        std::fs::rename(&self.path, &previous)?;
-        self.file = OpenOptions::new()
+        // Close the current file first: Windows cannot rename a file that is still open.
+        self.file = None;
+        let moved = rotate_file(&self.path);
+        let reopened = match OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)?;
-        self.size = 0;
-        Ok(())
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.file = Some(file);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        };
+        if moved.is_ok() {
+            self.size = 0;
+        }
+        moved.and(reopened)
     }
+}
+
+/// Move `path` aside as `<name>.1`, replacing the previous run's tail.
+fn rotate_file(path: &Path) -> std::io::Result<()> {
+    let previous = path.with_extension("log.1");
+    // The previous run's tail is what it is: replace it.
+    let _ = std::fs::remove_file(&previous);
+    std::fs::rename(path, &previous)
 }
 
 /// Copy every chunk `source` produces to `stderr` and the log, until the source closes.
@@ -180,10 +206,109 @@ pub fn watch(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Without `dup2` there is nothing to point at the log; stderr keeps everything.
-#[cfg(not(unix))]
+/// Point the Windows standard error handle at a pipe and copy everything written there to the
+/// original stderr (when there is a console) and the log file.
+#[cfg(windows)]
+pub fn watch(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    unsafe extern "system" {
+        fn GetStdHandle(std_handle: u32) -> RawHandle;
+        fn SetStdHandle(std_handle: u32, handle: RawHandle) -> i32;
+        fn GetCurrentProcess() -> RawHandle;
+        fn DuplicateHandle(
+            source_process: RawHandle,
+            source: RawHandle,
+            target_process: RawHandle,
+            target: *mut RawHandle,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        fn CreatePipe(
+            read: *mut RawHandle,
+            write: *mut RawHandle,
+            attributes: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    let log = Log::open(path, LIMIT)?;
+    let mut read: RawHandle = std::ptr::null_mut();
+    let mut write: RawHandle = std::ptr::null_mut();
+    // SAFETY: both handles are owned here; a null SECURITY_ATTRIBUTES makes them non-inheritable.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null_mut(), 0) } == 0 {
+        return Err(format!(
+            "cannot open the log pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let original = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let mut saved: RawHandle = std::ptr::null_mut();
+    // SAFETY: duplicate the process's stderr handle so the tee still reaches a real console when
+    // there is one; a GUI launch has no console, so fall back to the NUL device.
+    let saved_valid = !original.is_null()
+        && original as isize != INVALID_HANDLE_VALUE
+        && unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                original,
+                GetCurrentProcess(),
+                &mut saved,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } != 0;
+    let stderr: File = if saved_valid {
+        // SAFETY: `saved` is a new owned handle returned by DuplicateHandle.
+        unsafe { File::from_raw_handle(saved) }
+    } else {
+        match OpenOptions::new().write(true).open("NUL") {
+            Ok(file) => file,
+            Err(err) => {
+                // Close both pipe ends before giving up.
+                drop(unsafe { File::from_raw_handle(read) });
+                drop(unsafe { File::from_raw_handle(write) });
+                return Err(format!("cannot open NUL for stderr: {err}"));
+            }
+        }
+    };
+    // SAFETY: `read` is owned by this function and handed to the File.
+    let source = unsafe { File::from_raw_handle(read) };
+    if let Err(err) = std::thread::Builder::new()
+        .name("ryu-log".into())
+        .spawn(move || copy_through(source, stderr, log))
+    {
+        // The closure (and with it the read end) was dropped; close the write end too.
+        drop(unsafe { File::from_raw_handle(write) });
+        return Err(format!("cannot start the log thread: {err}"));
+    }
+    // SAFETY: point the process's stderr handle at the pipe's write end; the handle is owned by
+    // the process, not by a File here.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, write) } == 0 {
+        drop(unsafe { File::from_raw_handle(write) });
+        return Err(format!(
+            "cannot point stderr at the log pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Without a stderr redirection there is nothing to point at the log; stderr keeps everything.
+#[cfg(not(any(unix, windows)))]
 pub fn watch(_path: &Path) -> Result<(), String> {
-    Err("keeping a log file needs Unix stderr redirection".to_string())
+    Err("keeping a log file needs a stderr redirection on this platform".to_string())
 }
 
 #[cfg(test)]

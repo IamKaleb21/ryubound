@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code))]
+
 //! Frame and page pictures: a `data:image/png;base64,…` URL saved as the page's own canvas, and
 //! a PNG of one game frame for drivers that look at what the game shows.
 //!
@@ -47,12 +49,10 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 }
 
 /// PNG signature.
-#[cfg(unix)]
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// A PNG (truecolour, 8 bits per channel, no interlacing) of ARGB8888 pixels.
 #[must_use]
-#[cfg(unix)]
 pub fn encode(pixels: &[u32], width: usize, height: usize) -> Vec<u8> {
     let mut raw = Vec::with_capacity(height * (1 + width * 3));
     for y in 0..height {
@@ -74,7 +74,6 @@ pub fn encode(pixels: &[u32], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// One PNG chunk: length, type, data, CRC over type and data.
-#[cfg(unix)]
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -86,7 +85,6 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// A zlib stream whose deflate blocks are stored (BTYPE 00), so no compressor is needed.
-#[cfg(unix)]
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + data.len() / 65_535 * 5 + 16);
     out.extend_from_slice(&[0x78, 0x01]); // CMF/FLG: deflate, 32 K window, no dictionary
@@ -108,7 +106,6 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
 }
 
 /// Adler-32 of `data`, as zlib's trailer wants it.
-#[cfg(unix)]
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for &byte in data {
@@ -119,10 +116,8 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// CRC-32 (the PNG/zlib polynomial), a nibble table at a time.
-#[cfg(unix)]
 struct Crc32(u32);
 
-#[cfg(unix)]
 impl Crc32 {
     fn new() -> Crc32 {
         Crc32(0xFFFF_FFFF)
@@ -179,7 +174,6 @@ mod tests {
     }
 
     /// The chunks of a PNG, in order, with their CRCs checked.
-    #[cfg(unix)]
     fn chunks(png: &[u8]) -> Vec<(String, Vec<u8>)> {
         assert_eq!(png[..8], SIGNATURE, "signature");
         let mut out = Vec::new();
@@ -203,7 +197,6 @@ mod tests {
         out
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_two_by_one_image_has_the_header_a_viewer_reads() {
         let png = encode(&[0xFF11_2233, 0xFFFF_0000], 2, 1);
@@ -224,7 +217,6 @@ mod tests {
         assert_eq!(idat.len(), 7 + 7 + 4, "raw and its trailer");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_tall_row_set_of_a_frame_packs_every_pixel() {
         let (w, h) = (4, 3);

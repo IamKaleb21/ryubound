@@ -49,6 +49,43 @@ The installer builds the release app and installs, for the current user:
 Files from an old `ryu` install are removed only when they belong to it (the old `ryu` launcher
 symlink, menu entry and icon); the old `~/.local/share/ryu/backups` are never touched.
 
+## Install on Windows
+
+A GitHub Actions workflow builds a Windows x64 zip (`.github/workflows/windows.yml`, on pushes
+to `feat/windows` and from **Actions → Windows build → Run workflow**):
+
+1. Open the repository's **Actions** tab, open the latest **Windows build** run and download the
+   `ryubound-windows-x64` artifact (`ryubound-windows-x64.zip`).
+2. Unzip it and keep `Ryubound.exe`, `SDL3.dll` and `melondsds_libretro.dll` together in the
+   same folder.
+3. Run `Ryubound.exe`. Windows 10 and 11 already include the WebView2 runtime the window uses; on
+   older Windows, install it from
+   <https://developer.microsoft.com/microsoft-edge/webview2/>.
+4. On the launcher pick your Boundless Black 2 ROM (`.nds`) and your save (`.sav`), or **New
+   game**; enter your name, choose Create room or Join, and press **Play**.
+
+The zip contains no ROM, BIOS, save or user data. The emulator core
+(`melondsds_libretro.dll`, from the [JesseTG/melonds-ds](https://github.com/JesseTG/melonds-ds)
+`v1.4.0` Windows x86_64 release) and `SDL3.dll` (SDL3 3.4.22) are downloaded by the workflow;
+`LICENSE`, `THIRD_PARTY_NOTICES.md` and their license files ship beside them.
+
+On Windows Ryubound stores its files under `%APPDATA%` and `%LOCALAPPDATA%`:
+
+| what | where |
+| --- | --- |
+| the remembered form | `%APPDATA%\ryubound\config.toml` |
+| backups of the save, taken before each session | `%LOCALAPPDATA%\ryubound\backups` |
+| the trade journal | `%LOCALAPPDATA%\ryubound\trades.jsonl` |
+| the cached patched ROM | `%LOCALAPPDATA%\ryubound\rom` |
+| the log | `%LOCALAPPDATA%\ryubound\ryubound.log` |
+| the core, if not beside the exe | `%LOCALAPPDATA%\ryubound\melondsds_libretro.dll` |
+
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` still override these
+locations on every platform when set. The `ryu-ctl` client and the `--control` Unix socket are
+Unix-only; on Windows they report that they are not supported. To build locally on Windows, put
+the Rust toolchain in place, set `SDL3_LIB_DIR` to the `lib\x64` folder from
+`SDL3-devel-3.4.22-VC.zip` and run `cargo build --release -p ryu-desktop` in `rust/`.
+
 ## Build
 
 ```sh

@@ -172,37 +172,14 @@ pub fn channel() -> (Handle, Inbox) {
     (Handle { tx }, Inbox { rx })
 }
 
-/// A random 128-bit trade id (no time-only ids): 16 bytes from `/dev/urandom`, or a mixed fallback
-/// when the device is unavailable.
+/// A random 128-bit trade id (no time-only ids).
 pub fn new_id() -> String {
     new_prefixed_id('t')
 }
 
 /// A random 128-bit id with the given prefix (`t` for trades, `b` for battles).
 pub fn new_prefixed_id(prefix: char) -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
-    if read.is_err() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let counter = NEXT.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos() as u64);
-        let mut state = nanos
-            ^ (u64::from(std::process::id()) << 32)
-            ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for chunk in bytes.chunks_mut(8) {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let raw = state.to_le_bytes();
-            chunk.copy_from_slice(&raw[..chunk.len()]);
-        }
-    }
-    format!("{prefix}{}", hex_encode(&bytes))
+    format!("{prefix}{}", hex_encode(&crate::random::random_16()))
 }
 
 /// Lowercase hex of `bytes`, two digits per byte.

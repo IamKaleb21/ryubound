@@ -31,9 +31,20 @@ this work).
 
 - Project: melonDS DS (JesseTG/melonds-ds on GitHub)
 - License: GNU General Public License v3.0 (GPL-3)
-- Distribution: **not included in this repository**. The core (`melondsds_libretro.so`) is
-  installed beside the app by the user (or by `rust/packaging/linux/install.sh` from a path the
-  user supplies). Get it from the project's GitHub releases or build it from that project.
+- Distribution: **not included in this repository**. On Linux the core (`melondsds_libretro.so`)
+  is installed beside the app by the user (or by `rust/packaging/linux/install.sh` from a path the
+  user supplies). The Windows CI workflow downloads the `v1.4.0` Windows x86_64 release asset
+  (`melondsds_libretro-win32-x86_64-Release.zip`) and puts `melondsds_libretro.dll` and its
+  license in the CI artifact. Get it from the project's GitHub releases or build it from that
+  project.
+
+## SDL3
+
+- Project: Simple DirectMedia Layer (https://www.libsdl.org, https://github.com/libsdl-org/SDL)
+- License: zlib
+- Distribution: on Windows the CI artifact bundles `SDL3.dll` from the official
+  `SDL3-devel-3.4.22-VC.zip` release; Ryubound links it dynamically. On Linux SDL3 (≥ 3.2) is a
+  system requirement and is not bundled.
 
 ## PokeAPI
 

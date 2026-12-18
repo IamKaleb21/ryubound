@@ -114,22 +114,10 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// A 128-bit token from `/dev/urandom` (the loopback port alone keeps other local users out; the
-/// token keeps another page in this browser from taking the stream).
+/// A 128-bit token (the loopback port alone keeps other local users out; the token keeps another
+/// page in this browser from taking the stream).
 fn random_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok()
-    {
-        return hex(&bytes);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or(0);
-    hex(&nanos.to_le_bytes())
+    hex(&crate::random::random_16())
 }
 
 fn hex(bytes: &[u8]) -> String {

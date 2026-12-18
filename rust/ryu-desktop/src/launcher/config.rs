@@ -47,45 +47,53 @@ impl Default for Config {
     }
 }
 
-/// The current user's name, or `Player` when `$USER` is missing.
+/// The current user's name, or `Player` when `$USER`/`%USERNAME%` is missing.
 #[must_use]
 pub fn default_name() -> String {
     std::env::var("USER")
+        .or_else(|_| {
+            if cfg!(windows) {
+                std::env::var("USERNAME")
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
         .ok()
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Player".to_string())
 }
 
-/// `$XDG_CONFIG_HOME`, or `~/.config` when unset.
+/// `$XDG_CONFIG_HOME`, else `%APPDATA%` on Windows, else `~/.config` when unset.
 #[must_use]
 pub fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    crate::dirs::config_home(crate::dirs::Os::CURRENT, &crate::dirs::Env::process())
         .unwrap_or_else(|| home().join(".config"))
 }
 
-/// `$XDG_DATA_HOME`, or `~/.local/share` when unset.
+/// `$XDG_DATA_HOME`, else `%LOCALAPPDATA%` on Windows, else `~/.local/share` when unset.
 #[must_use]
 pub fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    crate::dirs::data_home(crate::dirs::Os::CURRENT, &crate::dirs::Env::process())
         .unwrap_or_else(|| home().join(".local/share"))
 }
 
-/// `$XDG_CACHE_HOME`, or `~/.cache` when unset.
+/// `$XDG_CACHE_HOME`, else `%LOCALAPPDATA%` on Windows, else `~/.cache` when unset.
 #[must_use]
 pub fn cache_home() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    crate::dirs::cache_home(crate::dirs::Os::CURRENT, &crate::dirs::Env::process())
         .unwrap_or_else(|| home().join(".cache"))
 }
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("USERPROFILE")
+            } else {
+                None
+            }
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }

@@ -4,16 +4,50 @@
 use std::path::{Path, PathBuf};
 
 use super::config;
+use crate::dirs::Os;
 
-/// The core file name.
-pub const CORE_FILE: &str = "melondsds_libretro.so";
+const CORE_UNIX: &str = "melondsds_libretro.so";
+const CORE_WINDOWS: &str = "melondsds_libretro.dll";
+const DEV_CORE_UNIX: &str = "tools/native/linux-x64/melondsds_libretro.so";
+const DEV_CORE_WINDOWS: &str = "tools/native/windows-x64/melondsds_libretro.dll";
 
-/// The core as checked out in this repository, relative to the working directory.
-pub const DEV_CORE: &str = "tools/native/linux-x64/melondsds_libretro.so";
+/// The core file name for an operating system.
+#[must_use]
+pub const fn core_file_for(os: Os) -> &'static str {
+    match os {
+        Os::Unix => CORE_UNIX,
+        Os::Windows => CORE_WINDOWS,
+    }
+}
 
-/// The message shown when no core can be found anywhere.
-pub const MISSING: &str = "The melonDS DS core (melondsds_libretro.so) was not found. \
-Put it next to the ryubound binary or in ~/.local/share/ryubound/.";
+/// The core as checked out in this repository for an operating system, relative to the working
+/// directory.
+#[must_use]
+pub const fn dev_core_for(os: Os) -> &'static str {
+    match os {
+        Os::Unix => DEV_CORE_UNIX,
+        Os::Windows => DEV_CORE_WINDOWS,
+    }
+}
+
+/// The core file name for this build.
+pub const CORE_FILE: &str = core_file_for(Os::CURRENT);
+
+/// The core as checked out in this repository for this build, relative to the working directory.
+pub const DEV_CORE: &str = dev_core_for(Os::CURRENT);
+
+/// The message shown when no core can be found on `os`.
+#[must_use]
+pub fn missing_for(os: Os) -> String {
+    match os {
+        Os::Unix => format!(
+            "The melonDS DS core ({CORE_UNIX}) was not found. Put it next to the ryubound binary or in ~/.local/share/ryubound/."
+        ),
+        Os::Windows => format!(
+            "The melonDS DS core ({CORE_WINDOWS}) was not found. Put it next to Ryubound.exe or in %LOCALAPPDATA%\\ryubound\\."
+        ),
+    }
+}
 
 /// First existing of: `exe_dir/CORE_FILE`, `data_dir/CORE_FILE`, `legacy_data_dir/CORE_FILE`,
 /// `cwd/DEV_CORE`.
@@ -43,13 +77,33 @@ pub fn find() -> Result<PathBuf, String> {
     let data_dir = data.join("ryubound");
     let legacy_data_dir = data.join("ryu");
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    resolve(&exe_dir, &data_dir, &legacy_data_dir, &cwd).ok_or_else(|| MISSING.to_string())
+    resolve(&exe_dir, &data_dir, &legacy_data_dir, &cwd).ok_or_else(|| missing_for(Os::CURRENT))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::launcher::scratch::TempDir;
+
+    #[test]
+    fn the_core_file_name_follows_the_operating_system() {
+        assert_eq!(core_file_for(Os::Unix), "melondsds_libretro.so");
+        assert_eq!(core_file_for(Os::Windows), "melondsds_libretro.dll");
+        assert_eq!(CORE_FILE, core_file_for(Os::CURRENT));
+    }
+
+    #[test]
+    fn the_dev_core_path_follows_the_operating_system() {
+        assert_eq!(
+            dev_core_for(Os::Unix),
+            "tools/native/linux-x64/melondsds_libretro.so"
+        );
+        assert_eq!(
+            dev_core_for(Os::Windows),
+            "tools/native/windows-x64/melondsds_libretro.dll"
+        );
+        assert_eq!(DEV_CORE, dev_core_for(Os::CURRENT));
+    }
 
     #[test]
     fn the_dev_core_is_found_when_it_is_the_only_one() {
@@ -155,7 +209,11 @@ mod tests {
 
     #[test]
     fn the_missing_core_message_names_the_file_and_the_place_to_put_it() {
-        assert!(MISSING.contains(CORE_FILE), "{MISSING}");
-        assert!(MISSING.contains("~/.local/share/ryubound"), "{MISSING}");
+        let unix = missing_for(Os::Unix);
+        assert!(unix.contains("melondsds_libretro.so"), "{unix}");
+        assert!(unix.contains("~/.local/share/ryubound"), "{unix}");
+        let windows = missing_for(Os::Windows);
+        assert!(windows.contains("melondsds_libretro.dll"), "{windows}");
+        assert!(windows.contains("%LOCALAPPDATA%\\ryubound"), "{windows}");
     }
 }
